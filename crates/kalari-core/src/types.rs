@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, KalariError>;
@@ -9,6 +10,9 @@ pub type Result<T> = std::result::Result<T, KalariError>;
 pub enum KalariError {
     #[error("invalid server name '{0}': must match ^[a-z0-9-]+$ (no underscores or uppercase)")]
     InvalidServerName(String),
+
+    #[error("invalid config '{}': {reason}", path.display())]
+    InvalidConfig { path: PathBuf, reason: String },
 
     #[error("storage error: {0}")]
     Storage(String),
