@@ -1,5 +1,6 @@
 pub mod launcher;
 pub mod naming;
+pub mod server;
 
 /// Default MCP protocol version targeted by Kalari v1.
 pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";

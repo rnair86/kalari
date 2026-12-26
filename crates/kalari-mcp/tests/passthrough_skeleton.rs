@@ -1,0 +1,265 @@
+use kalari_core::{Database, ServerLaunchSpec, ServerName};
+use kalari_mcp::MAX_EXPOSED_TOOL_NAME_LEN;
+use kalari_mcp::naming::format_exposed_tool_name;
+use kalari_mcp::server::KalariServer;
+use rmcp::ServiceExt;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+const LONG_TOOL: &str = "very_long_tool_name_exceeding_forty_eight_characters_total";
+
+fn seed_db(db_path: &Path, marker_path: &Path) {
+    let db = Database::open(db_path).unwrap();
+    let fake_bin = env!("CARGO_BIN_EXE_fake_mcp_server");
+    let mut env_map = BTreeMap::new();
+    env_map.insert(
+        "FAKE_MCP_SPAWN_MARKER".to_string(),
+        marker_path.to_string_lossy().into_owned(),
+    );
+    let spec = ServerLaunchSpec {
+        command: fake_bin.to_string(),
+        args: Vec::new(),
+        env: env_map,
+    };
+    let spec_json = serde_json::to_string(&spec).unwrap();
+
+    db.connection()
+        .execute(
+            "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
+             VALUES ('fake-srv', 'h1', ?1, 'approved', 100)",
+            [spec_json],
+        )
+        .unwrap();
+
+    db.connection()
+        .execute(
+            "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
+             VALUES ('fake-srv', 'echo', 't1', 'Echo text', '{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}', '{\"readOnlyHint\":true}', 'approved', 100),
+                    ('fake-srv', ?1, 't2', 'Long tool', '{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}}}', NULL, 'approved', 100)",
+            [LONG_TOOL],
+        )
+        .unwrap();
+}
+
+fn spawn_count(marker_path: &Path) -> usize {
+    match std::fs::read_to_string(marker_path) {
+        Ok(contents) => contents.lines().count(),
+        Err(_) => 0,
+    }
+}
+
+async fn send_json(writer: &mut (impl AsyncWriteExt + Unpin), msg: &Value) {
+    let mut line = serde_json::to_string(msg).unwrap();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+}
+
+async fn recv_json(reader: &mut BufReader<impl tokio::io::AsyncRead + Unpin>) -> Value {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await.unwrap();
+    assert!(n > 0, "unexpected EOF from KalariServer");
+    serde_json::from_str(line.trim()).unwrap()
+}
+
+#[tokio::test]
+async fn legacy_2025_lists_without_spawning_lazily_spawns_once_and_routes_truncated_names() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let marker_path = dir.path().join("spawns.log");
+    seed_db(&db_path, &marker_path);
+
+    let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
+
+    let server = KalariServer::from_db_path(db_path.clone()).unwrap();
+    let server_task = tokio::spawn(async move {
+        let running = server.serve((server_rx, server_tx)).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    let mut writer = client_to_server;
+    let mut reader = BufReader::new(server_to_client);
+
+    let start = Instant::now();
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "test-client", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await;
+    let init_resp = recv_json(&mut reader).await;
+    assert_eq!(init_resp["result"]["protocolVersion"], "2025-11-25");
+
+    send_json(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    send_json(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let list_resp = recv_json(&mut reader).await;
+    let elapsed_ms = start.elapsed().as_millis();
+    assert!(
+        elapsed_ms <= 100,
+        "tools/list took {elapsed_ms}ms (budget <= 100ms)"
+    );
+    assert_eq!(
+        spawn_count(&marker_path),
+        0,
+        "tools/list must spawn 0 upstreams"
+    );
+
+    let srv = ServerName::parse("fake-srv").unwrap();
+    let expected_long = format_exposed_tool_name(&srv, LONG_TOOL);
+    assert!(expected_long.len() <= MAX_EXPOSED_TOOL_NAME_LEN);
+
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["fake-srv__echo", expected_long.as_str()]);
+
+    // Invalid tool name returns -32602 without spawning upstream.
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "unknown__nope", "arguments": {} }
+        }),
+    )
+    .await;
+    let bad_resp = recv_json(&mut reader).await;
+    assert_eq!(bad_resp["error"]["code"], -32602);
+    assert_eq!(spawn_count(&marker_path), 0);
+
+    // First valid call lazily spawns upstream once.
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "fake-srv__echo", "arguments": { "text": "hello" } }
+        }),
+    )
+    .await;
+    let echo_resp = recv_json(&mut reader).await;
+    assert_eq!(echo_resp["result"]["content"][0]["text"], "hello");
+    assert_eq!(spawn_count(&marker_path), 1);
+
+    // Second call using > 48-char truncated name reuses the spawned upstream.
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": expected_long, "arguments": { "value": "ok" } }
+        }),
+    )
+    .await;
+    let long_resp = recv_json(&mut reader).await;
+    assert_eq!(long_resp["result"]["content"][0]["text"], "long:ok");
+    assert_eq!(spawn_count(&marker_path), 1);
+
+    drop(writer);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn stateless_2026_07_28_supports_discover_list_and_lazy_call() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let marker_path = dir.path().join("spawns.log");
+    seed_db(&db_path, &marker_path);
+
+    let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
+
+    let server = KalariServer::from_db_path(db_path.clone()).unwrap();
+    let server_task = tokio::spawn(async move {
+        let running = server.serve((server_rx, server_tx)).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    let mut writer = client_to_server;
+    let mut reader = BufReader::new(server_to_client);
+
+    let meta_2026 = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "test-2026", "version": "0.1.0" },
+        "io.modelcontextprotocol/clientCapabilities": {}
+    });
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": { "_meta": meta_2026 }
+        }),
+    )
+    .await;
+    let disc_resp = recv_json(&mut reader).await;
+    assert!(
+        disc_resp["result"]["supportedVersions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "2026-07-28"),
+        "discover must advertise 2026-07-28: {disc_resp}"
+    );
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": { "_meta": meta_2026 }
+        }),
+    )
+    .await;
+    let list_resp = recv_json(&mut reader).await;
+    assert_eq!(spawn_count(&marker_path), 0);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 2);
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "_meta": meta_2026,
+                "name": "fake-srv__echo",
+                "arguments": { "text": "from-2026" }
+            }
+        }),
+    )
+    .await;
+    let call_resp = recv_json(&mut reader).await;
+    assert_eq!(call_resp["result"]["content"][0]["text"], "from-2026");
+    assert_eq!(spawn_count(&marker_path), 1);
+
+    drop(writer);
+    let _ = server_task.await;
+}
