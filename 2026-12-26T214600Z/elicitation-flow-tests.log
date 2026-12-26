@@ -1,0 +1,16 @@
+
+running 11 tests
+test v2026_retry_blocks_expired_request_state ... ok
+test v2025_mid_wait_deny_rule_blocks_execution_after_approval ... ok
+test v2025_cancelled_notification_aborts_in_flight_elicitation_without_spawning ... ok
+test v2026_ask_without_elicitation_capability_fails_closed ... ok
+test v2025_ask_without_elicitation_capability_fails_closed ... ok
+test v2026_mid_wait_deny_rule_blocks_retry_after_approval ... ok
+test v2026_retry_rejects_empty_form_decline_cancel_deny_and_partial_retry ... ok
+test v2025_ask_rejects_empty_form_decline_cancel_and_deny_without_spawning ... ok
+test v2025_ask_approved_dispatches_upstream_and_shows_full_args ... ok
+test v2026_retry_blocks_tampered_arguments_and_replayed_nonce ... ok
+test v2026_ask_input_required_and_valid_retry_dispatches_upstream ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+

@@ -1,0 +1,6 @@
+[PASS] AC1-2025: elicitation/create -> approve -> upstream returned 'live-2025' (spawns=1)
+[PASS] AC1-2026 & AC2-2026: input_required -> tamper blocked -> approve returned 'live-2026' -> replay blocked
+[PASS] AC2-2025-nocap: missing elicitation capability -> ERR_APPROVAL_REQUIRED (spawns=0)
+[PASS] AC2-2025-empty & AC3-2025-midwait: empty form -> ERR_APPROVAL_REQUIRED; mid-wait deny -> ERR_TOOL_DENIED (spawns=0)
+[PASS] AC3-2026-midwait: mid-wait deny rule blocks approved 2026 retry with ERR_TOOL_DENIED (spawns=0)
+ALL LIVE S4 SCENARIOS PASSED
