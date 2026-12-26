@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
 
@@ -22,15 +23,28 @@ struct Session {
 
 impl Session {
     async fn start(config: Option<&str>) -> Self {
+        let session = Self::start_with_gated_upstream(config).await;
+        session.open_upstream_gate();
+        session
+    }
+
+    /// The upstream answers `initialize` only after `open_upstream_gate`.
+    async fn start_with_gated_upstream(config: Option<&str>) -> Self {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("kalari.db");
         let spec = ServerLaunchSpec {
             command: env!("CARGO_BIN_EXE_fake_mcp_server").to_string(),
             args: Vec::new(),
-            env: BTreeMap::from([(
-                "FAKE_MCP_SPAWN_MARKER".to_string(),
-                dir.path().join("spawns.log").to_string_lossy().into_owned(),
-            )]),
+            env: BTreeMap::from(
+                [
+                    ("FAKE_MCP_SPAWN_MARKER", "spawns.log"),
+                    ("FAKE_MCP_INIT_GATE", "gate"),
+                ]
+                .map(|(var, file)| {
+                    let path = dir.path().join(file).to_string_lossy().into_owned();
+                    (var.to_string(), path)
+                }),
+            ),
         };
         let db = Database::open(&db_path).unwrap();
         db.connection()
@@ -95,11 +109,19 @@ impl Session {
     }
 
     async fn request(&mut self, method: &str, params: Value) -> Value {
+        self.send_request(method, params).await;
+        self.receive().await
+    }
+
+    async fn send_request(&mut self, method: &str, params: Value) {
         self.next_id += 1;
         self.send(
             json!({ "jsonrpc": "2.0", "id": self.next_id, "method": method, "params": params }),
         )
         .await;
+    }
+
+    async fn receive(&mut self) -> Value {
         let mut line = String::new();
         self.reader.read_line(&mut line).await.unwrap();
         serde_json::from_str(&line).unwrap()
@@ -111,6 +133,10 @@ impl Session {
             json!({ "name": name, "arguments": arguments }),
         )
         .await
+    }
+
+    fn open_upstream_gate(&self) {
+        std::fs::write(self.dir.path().join("gate"), "").unwrap();
     }
 
     fn config_path(&self) -> PathBuf {
@@ -181,6 +207,11 @@ async fn ask_is_refused_without_spawning_and_is_the_default_without_a_config() {
 
     let refused = session.call("fake-srv__echo", json!({ "text": "x" })).await;
     assert_blocked(&refused, "ERR_APPROVAL_REQUIRED");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("config.toml") && message.contains("allow"),
+        "must say how to unblock the tool: {message}"
+    );
     assert_eq!(session.spawn_count(), 0);
 }
 
@@ -199,4 +230,25 @@ async fn config_broken_mid_session_blocks_calls_until_it_is_fixed() {
         .call("fake-srv__echo", json!({ "text": "hi" }))
         .await;
     assert_eq!(allowed["result"]["content"][0]["text"], "hi");
+}
+
+#[tokio::test]
+async fn deny_added_while_upstream_is_starting_blocks_the_waiting_call() {
+    let mut session =
+        Session::start_with_gated_upstream(Some("version = 1\n[permissions]\ndefault = \"allow\""))
+            .await;
+
+    let call = json!({ "name": "fake-srv__echo", "arguments": { "text": "x" } });
+    session.send_request("tools/call", call).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while session.spawn_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("upstream should start");
+
+    session.write_config("version = 1\n[permissions]\ndefault = \"deny\"");
+    session.open_upstream_gate();
+    assert_blocked(&session.receive().await, "ERR_TOOL_DENIED");
 }

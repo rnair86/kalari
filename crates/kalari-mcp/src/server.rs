@@ -227,13 +227,14 @@ impl KalariServer {
             .map_err(|err| McpError::internal_error(format!("config task failed: {err}"), None))?
             .map_err(|err| blocked("ERR_CONFIG_INVALID", err))?;
 
-        // Rules see the original name; the exposed one may be truncated.
-        let original_name = format!("{}__{}", entry.server_name, entry.original_tool_name);
+        let original_name = entry.original_name();
         match evaluate_rule(&original_name, &config.permissions) {
             Effect::Allow => Ok(()),
             Effect::Ask => Err(blocked(
                 "ERR_APPROVAL_REQUIRED",
-                format!("'{original_name}' needs approval, which this version cannot request"),
+                format!(
+                    "'{original_name}' needs approval, which this version cannot request; add an allow rule for it to config.toml to permit it"
+                ),
             )),
             Effect::Deny => Err(blocked(
                 "ERR_TOOL_DENIED",
@@ -332,6 +333,8 @@ impl ServerHandler for KalariServer {
             .pool
             .get_or_spawn(&entry.server_name, &self.store)
             .await?;
+        // Starting the upstream can be slow, and the rules may have changed meanwhile.
+        self.check_permission(entry).await?;
 
         let mut upstream_params = CallToolRequestParams::new(entry.original_tool_name.clone());
         if let Some(args) = request.arguments {
