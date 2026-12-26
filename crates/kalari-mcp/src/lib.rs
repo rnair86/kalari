@@ -1,3 +1,4 @@
+pub mod elicitation;
 pub mod launcher;
 pub mod naming;
 pub mod server;
