@@ -1,3 +1,4 @@
+pub mod launcher;
 pub mod naming;
 
 /// Default MCP protocol version targeted by Kalari v1.
