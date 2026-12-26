@@ -1,0 +1,162 @@
+//! Deterministic scriptable fake stdio MCP server used by Kalari integration tests.
+//!
+//! Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout and never writes
+//! non-protocol text to stdout.
+
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+
+fn send(payload: &Value) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    serde_json::to_writer(&mut stdout, payload)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()
+}
+
+fn send_result(id: &Value, result: Value) -> io::Result<()> {
+    send(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result
+    }))
+}
+
+fn send_error(id: &Value, code: i64, message: &str) -> io::Result<()> {
+    send(&json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": code,
+            "message": message
+        }
+    }))
+}
+
+fn handle_request(msg: &Value) -> io::Result<()> {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = msg.get("id");
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    match method {
+        "initialize" => {
+            if let Some(req_id) = id {
+                let version = params
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or(kalari_mcp::MCP_PROTOCOL_VERSION);
+                send_result(
+                    req_id,
+                    json!({
+                        "protocolVersion": version,
+                        "capabilities": { "tools": { "listChanged": true } },
+                        "serverInfo": { "name": "fake-mcp-server", "version": "0.1.0" }
+                    }),
+                )?;
+            }
+        }
+        "notifications/initialized" => {}
+        "ping" => {
+            if let Some(req_id) = id {
+                send_result(req_id, json!({}))?;
+            }
+        }
+        "tools/list" => {
+            if let Some(req_id) = id {
+                send_result(
+                    req_id,
+                    json!({
+                        "tools": [
+                            {
+                                "name": "echo",
+                                "description": "Echoes input text back to the caller.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "text": { "type": "string" }
+                                    },
+                                    "required": ["text"]
+                                },
+                                "annotations": {
+                                    "readOnlyHint": true,
+                                    "destructiveHint": false
+                                }
+                            },
+                            {
+                                "name": "mutate_item",
+                                "description": "Simulates a mutating operation on a named item.",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "target": { "type": "string" }
+                                    },
+                                    "required": ["target"]
+                                },
+                                "annotations": {
+                                    "readOnlyHint": false,
+                                    "destructiveHint": true
+                                }
+                            }
+                        ]
+                    }),
+                )?;
+            }
+        }
+        "tools/call" => {
+            if let Some(req_id) = id {
+                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+                let args = params
+                    .get("arguments")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                match name {
+                    "echo" => {
+                        let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                        send_result(
+                            req_id,
+                            json!({
+                                "content": [{ "type": "text", "text": text }]
+                            }),
+                        )?;
+                    }
+                    "mutate_item" => {
+                        let target = args.get("target").and_then(Value::as_str).unwrap_or("");
+                        send_result(
+                            req_id,
+                            json!({
+                                "content": [{ "type": "text", "text": format!("mutated:{target}") }]
+                            }),
+                        )?;
+                    }
+                    other => {
+                        send_error(req_id, -32602, &format!("unknown tool: {other}"))?;
+                    }
+                }
+            }
+        }
+        other => {
+            if let Some(req_id) = id {
+                send_error(req_id, -32601, &format!("method not found: {other}"))?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
+    let stdin = io::stdin().lock();
+    for line in stdin.lines() {
+        let raw = line?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(msg) => handle_request(&msg)?,
+            Err(err) => {
+                send_error(&Value::Null, -32700, &format!("parse error: {err}"))?;
+            }
+        }
+    }
+    Ok(())
+}
