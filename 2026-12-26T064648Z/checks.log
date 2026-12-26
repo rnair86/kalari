@@ -1,0 +1,69 @@
+revision 171a6bdae644090ded36d35c0d4fe128d35c6ab7 0 dirty files
+$ cargo test --workspace
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test kalari_serve_refuses_to_start_with_an_invalid_config_beside_the_database ... ok
+test kalari_serve_cli_answers_initialize_and_tools_list_over_stdio ... ok
+test kalari_serve_tears_down_lingering_upstream_on_eof ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.30s
+test policy::tests::deny_beats_ask_beats_allow_regardless_of_rule_order ... ok
+test policy::tests::unmatched_tool_uses_default_which_is_ask_unless_configured ... ok
+test policy::tests::tool_is_mutating_unless_explicitly_read_only_and_not_destructive ... ok
+test policy::tests::wildcard_matches_any_run_and_everything_else_is_literal ... ok
+test types::tests::accepts_valid_server_names ... ok
+test types::tests::rejects_invalid_server_names ... ok
+test config::tests::missing_file_defaults_to_ask ... ok
+test config::tests::unreadable_config_is_an_error_not_a_default ... ok
+test config::tests::accepts_utf8_bom_written_by_windows_editors ... ok
+test config::tests::parses_servers_and_permission_rules ... ok
+test config::tests::reloads_every_change_and_fails_closed_until_a_broken_file_is_fixed ... ok
+test config::tests::errors_never_echo_values_that_may_be_secrets ... ok
+test config::tests::rejects_invalid_configs_naming_the_problem_and_line ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test launcher::tests::rejects_empty_command ... ok
+test naming::tests::exact_48_char_name_is_not_truncated ... ok
+test launcher::tests::rejects_arbitrary_windows_cmd_and_bat_shims ... ok
+test launcher::tests::build_tokio_command_clears_inherited_env_and_keeps_declared_vars ... ok
+test launcher::tests::rejects_explicit_shell_executables_on_windows_and_unix ... ok
+test naming::tests::short_names_pass_through_unchanged ... ok
+test launcher::tests::passes_direct_binary_and_args_unchanged_without_shell ... ok
+test naming::tests::over_48_char_name_truncates_with_deterministic_6_hex_hash_suffix ... ok
+test naming::tests::multibyte_utf8_name_truncates_safely_within_48_bytes ... ok
+test naming::tests::catalog_maps_exposed_names_back_to_original_server_and_tool ... ok
+test naming::tests::catalog_rejects_exposed_name_collisions ... ok
+test server::tests::from_store_loads_tools_from_pure_in_memory_store_without_sqlite ... ok
+test server::tests::from_store_rejects_corrupt_tool_schema_or_annotations_json ... ok
+test launcher::tests::resolves_windows_uvx_directly_to_uvx_exe ... ok
+test launcher::tests::skips_relative_and_empty_path_entries_and_requires_both_node_and_npx_cli ... ok
+test launcher::tests::resolves_windows_npx_directly_to_node_and_npx_cli_js ... ok
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test fake_mcp_server_handles_initialize_list_and_call ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test stateless_2026_07_28_supports_discover_list_and_lazy_call ... ok
+test legacy_2025_lists_without_spawning_lazily_spawns_once_and_routes_truncated_names ... ok
+test upstream_child_does_not_inherit_parent_canary_env ... ok
+test evicts_crashed_upstream_and_respawns_on_next_call ... ok
+test concurrent_first_calls_spawn_once_and_held_server_returns_invalid_params ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.24s
+test ask_is_refused_without_spawning_and_is_the_default_without_a_config ... ok
+test deny_beats_overlapping_allow_and_never_spawns_upstream ... ok
+test config_broken_mid_session_blocks_calls_until_it_is_fixed ... ok
+test deny_added_while_upstream_is_starting_blocks_the_waiting_call ... ok
+test deny_added_mid_session_blocks_truncated_tool_by_its_original_name ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test db::tests::get_approved_server_command_returns_spec_or_none_or_json_error ... ok
+test db::tests::list_approved_tools_filters_to_approved_servers_and_tools_in_order ... ok
+test db::tests::migrations_are_idempotent_and_enable_wal ... ok
+test db::tests::wal_handles_concurrent_multi_connection_writes ... ok
+test lock::tests::advisory_lock_serializes_concurrent_writers ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit 0
+$ cargo clippy --workspace --all-targets -- -D warnings
+exit 0
+$ cargo fmt --all -- --check
+exit 0

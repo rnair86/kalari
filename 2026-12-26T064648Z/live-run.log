@@ -1,0 +1,76 @@
+== AC1: deny beats overlapping allow, no spawn
+config.toml <-
+    version = 1
+    [permissions]
+    rules = [
+      { match = "github__get_*", effect = "allow" },
+      { match = "*__get_secret", effect = "deny" },
+    ]
+kalari serve started, pid 152948
+tools/call github__get_secret -> {"code": -32600, "message": "ERR_TOOL_DENIED: 'github__get_secret' is denied by a permission rule", "data": {"code": "ERR_TOOL_DENIED"}}
+upstream spawns: 0
+[PASS] AC1
+
+== AC2: invalid config refused at startup
+exit 1: kalari serve: invalid config '<dir>\config.toml': line 3: unknown variant `block`, expected one of `allow`, `ask`, `deny`
+[PASS] AC2 invalid effect
+
+exit 1: kalari serve: invalid config '<dir>\config.toml': line 2: invalid server name 'a__b': must match ^[a-z0-9-]+$ (no underscores or uppercase)
+[PASS] AC2 server name with __
+
+== AC3: truncated tool blocked by its original name after a live edit
+config.toml <-
+    version = 1
+    [permissions]
+    default = "allow"
+kalari serve started, pid 144328
+original: github__very_long_tool_name_exceeding_forty_eight_characters_total
+tools/call github__very_long_tool_name_exceeding_for_abfc4b -> {"content": [{"type": "text", "text": "long:ok"}]}
+config.toml <-
+    version = 1
+    [permissions]
+    default = "allow"
+    rules = [{ match = "github__very_long_tool_name_exceeding_forty_eight_characters_total", effect = "deny" }]
+tools/call github__very_long_tool_name_exceeding_for_abfc4b -> {"code": -32600, "message": "ERR_TOOL_DENIED: 'github__very_long_tool_name_exceeding_forty_eight_characters_total' is denied by a permission rule", "data": {"code": "ERR_TOOL_DENIED"}}
+same pid still running: 144328 True
+[PASS] AC3
+
+== Extra: no config means ask, which fails closed until S4
+kalari serve started, pid 116888
+tools/call github__echo -> {"code": -32600, "message": "ERR_APPROVAL_REQUIRED: 'github__echo' needs approval, which this version cannot request; ask the user to review its rule in config.toml, and do not change Kalari's config yourself", "data": {"code": "ERR_APPROVAL_REQUIRED"}}
+upstream spawns: 0
+[PASS] ask fails closed
+
+== Extra: config broken mid-session blocks calls, then recovers
+config.toml <-
+    version = 1
+    [permissions]
+    default = "allow"
+kalari serve started, pid 46608
+config.toml <-
+    version = 1
+    [permissions
+tools/call github__echo -> {"code": -32600, "message": "ERR_CONFIG_INVALID: invalid config '<dir>/config.toml': line 2: unclosed table, expected `]`", "data": {"code": "ERR_CONFIG_INVALID"}}
+config.toml <-
+    version = 1
+    [permissions]
+    default = "allow"
+tools/call github__echo -> {"content": [{"type": "text", "text": "hi"}]}
+[PASS] broken config fails closed
+
+== Extra: deny added while the upstream is still starting
+config.toml <-
+    version = 1
+    [permissions]
+    default = "allow"
+kalari serve started, pid 10908
+upstream spawns: 1
+call sent, upstream started but not initialized
+config.toml <-
+    version = 1
+    [permissions]
+    default = "deny"
+response -> {"jsonrpc": "2.0", "id": 2, "error": {"code": -32600, "message": "ERR_TOOL_DENIED: 'github__echo' is denied by a permission rule", "data": {"code": "ERR_TOOL_DENIED"}}}
+[PASS] deny during startup blocks
+
+failures: 0
