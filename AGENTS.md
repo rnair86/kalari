@@ -44,7 +44,7 @@ Check crate licenses in CI with `cargo deny check licenses` (MIT/Apache-2.0/BSD/
   - Kalari itself never invokes a shell (`cmd.exe`/`sh`) when launching upstream servers or parsing `npx skills add` commands.
   - Verify `launch_hash` before reading the OS keychain or spawning an upstream process.
   - Serve initial `tools/list` from SQLite; spawn upstream servers lazily only on first `tools/call`.
-  - MCP elicitation `ask` prompts MUST require an explicit `decision` enum (`approve` | `deny`) and dispatch only on `action == "accept"` AND `content.decision == "approve"`, rechecking rules and hashes immediately before dispatch.
+  - Support both MCP `2025-xx` (server-sent `elicitation/create`) and MCP `2026-07-28` (stateless `input_required` + client retry with `inputResponses` and single-use HMAC-signed `requestState` bound to exact canonical arguments). Both MUST require an explicit `decision` enum (`approve` | `deny`), dispatch only on `action == "accept"` AND `content.decision == "approve"`, and recheck rules and hashes immediately before dispatch.
   - Never write plaintext secrets to `config.toml`, backups, SQLite, or logs; redact known secrets from upstream `stderr` and error responses.
   - Fail closed when the OS keychain is unavailable (no plaintext fallback, no v1 vault).
   - Never retry mutating calls automatically (`destructiveHint == true` or `readOnlyHint != true`).
