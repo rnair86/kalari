@@ -233,7 +233,7 @@ impl KalariServer {
             Effect::Ask => Err(blocked(
                 "ERR_APPROVAL_REQUIRED",
                 format!(
-                    "'{original_name}' needs approval, which this version cannot request; add an allow rule for it to config.toml to permit it"
+                    "'{original_name}' needs approval, which this version cannot request; ask the user to review its rule in config.toml, and do not change Kalari's config yourself"
                 ),
             )),
             Effect::Deny => Err(blocked(

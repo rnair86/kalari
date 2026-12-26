@@ -209,8 +209,8 @@ async fn ask_is_refused_without_spawning_and_is_the_default_without_a_config() {
     assert_blocked(&refused, "ERR_APPROVAL_REQUIRED");
     let message = refused["error"]["message"].as_str().unwrap();
     assert!(
-        message.contains("config.toml") && message.contains("allow"),
-        "must say how to unblock the tool: {message}"
+        message.contains("ask the user") && message.contains("do not change"),
+        "must send the agent to the user, not to the config file: {message}"
     );
     assert_eq!(session.spawn_count(), 0);
 }
