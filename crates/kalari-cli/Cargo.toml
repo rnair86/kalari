@@ -11,7 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-kalari-core.workspace = true
 kalari-mcp.workspace = true
 kalari-storage.workspace = true
 tokio.workspace = true

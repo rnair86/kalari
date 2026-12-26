@@ -1,8 +1,8 @@
-use kalari_core::{ConfigSource, ServerLaunchSpec, ServerName};
+use kalari_core::{ConfigStore, ServerLaunchSpec, ServerName};
 use kalari_mcp::MAX_EXPOSED_TOOL_NAME_LEN;
 use kalari_mcp::naming::format_exposed_tool_name;
 use kalari_mcp::server::KalariServer;
-use kalari_storage::{Database, SqliteCatalogStore};
+use kalari_storage::{ConfigSource, Database, SqliteCatalogStore};
 use rmcp::ServiceExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -47,10 +47,10 @@ fn seed_db(db_path: &Path, marker_path: &Path) {
         .unwrap();
 }
 
-fn allow_all(dir: &TempDir) -> ConfigSource {
+fn allow_all(dir: &TempDir) -> Arc<dyn ConfigStore> {
     let path = dir.path().join("config.toml");
     std::fs::write(&path, "version = 1\n[permissions]\ndefault = \"allow\"").unwrap();
-    ConfigSource::open(path).unwrap()
+    Arc::new(ConfigSource::open(path).unwrap())
 }
 
 fn spawn_count(marker_path: &Path) -> usize {

@@ -18,8 +18,8 @@ Design phase is complete (D-001 through D-013). Build v1 in small, independently
 
 ```text
 crates/
-  kalari-core      pure domain types, ports (CatalogStore), config, canonical hashing, permissions
-  kalari-storage   local persistence adapters: SQLite WAL storage and OS advisory file locking
+  kalari-core      pure domain types, ports (CatalogStore, ConfigStore), config schema, canonical hashing, permissions
+  kalari-storage   local persistence adapters: SQLite WAL storage, config.toml loader, OS advisory file locking
   kalari-mcp       rmcp Passthrough server, elicitation, lazy upstream pool, redactor, safe shim launcher
   kalari-skills    GitHub / parsed-only npx skills add fetch, path validation, digest store, rollback
   kalari-cli       kalari binary (composition root): serve, add, review, skill, connect, disconnect, doctor, history

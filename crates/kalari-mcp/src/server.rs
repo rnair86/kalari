@@ -4,7 +4,7 @@
 use crate::SUPPORTED_PROTOCOL_VERSIONS;
 use crate::launcher::{build_tokio_command, resolve_launch_command};
 use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
-use kalari_core::{CatalogStore, ConfigSource, Effect, KalariError, ServerName, evaluate_rule};
+use kalari_core::{CatalogStore, ConfigStore, Effect, KalariError, ServerName, evaluate_rule};
 use rmcp::{
     ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
     model::{
@@ -187,11 +187,11 @@ impl UpstreamPool {
     }
 }
 
-/// Per-session Passthrough MCP server backed by a `CatalogStore`.
+/// Per-session Passthrough MCP server backed by a `CatalogStore` and `ConfigStore`.
 #[derive(Clone)]
 pub struct KalariServer {
     store: Arc<dyn CatalogStore>,
-    config: Arc<ConfigSource>,
+    config: Arc<dyn ConfigStore>,
     catalog: Arc<ToolCatalog>,
     exposed_tools: Arc<Vec<Tool>>,
     pool: Arc<UpstreamPool>,
@@ -201,7 +201,7 @@ impl KalariServer {
     /// Load approved tools from `store` without spawning any upstream processes.
     pub fn from_store(
         store: Arc<dyn CatalogStore>,
-        config: ConfigSource,
+        config: Arc<dyn ConfigStore>,
     ) -> Result<Self, ServerError> {
         let records = store.list_approved_tools()?;
         let catalog = ToolCatalog::from_approved_tools(records)?;
@@ -212,7 +212,7 @@ impl KalariServer {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             store,
-            config: Arc::new(config),
+            config,
             catalog: Arc::new(catalog),
             exposed_tools: Arc::new(exposed_tools),
             pool: Arc::new(UpstreamPool::default()),
@@ -380,7 +380,7 @@ impl ServerHandler for KalariServer {
 /// then tear down all pooled upstream child processes.
 pub async fn serve_stdio(
     store: Arc<dyn CatalogStore>,
-    config: ConfigSource,
+    config: Arc<dyn ConfigStore>,
 ) -> Result<(), ServerError> {
     let server = KalariServer::from_store(store, config)?;
     let pool = Arc::clone(&server.pool);
@@ -400,7 +400,7 @@ pub async fn serve_stdio(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kalari_core::{ApprovedToolRecord, Result as CoreResult, ServerLaunchSpec};
+    use kalari_core::{ApprovedToolRecord, Config, Result as CoreResult, ServerLaunchSpec};
 
     struct InMemoryCatalogStore {
         tools: Vec<ApprovedToolRecord>,
@@ -419,8 +419,16 @@ mod tests {
         }
     }
 
-    fn no_config() -> ConfigSource {
-        ConfigSource::open("nonexistent-kalari-config.toml").unwrap()
+    struct InMemoryConfigStore(Arc<Config>);
+
+    impl ConfigStore for InMemoryConfigStore {
+        fn current(&self) -> CoreResult<Arc<Config>> {
+            Ok(Arc::clone(&self.0))
+        }
+    }
+
+    fn no_config() -> Arc<dyn ConfigStore> {
+        Arc::new(InMemoryConfigStore(Arc::new(Config::default())))
     }
 
     #[test]
