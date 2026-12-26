@@ -1,5 +1,10 @@
-/// MCP protocol version targeted by Kalari v1.
-pub const MCP_PROTOCOL_VERSION: &str = "2025-06-18";
+pub mod naming;
+
+/// Default MCP protocol version targeted by Kalari v1.
+pub const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Supported MCP protocol versions (legacy stateful 2025-xx and stateless 2026-07-28).
+pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-06-18", "2025-11-25", "2026-07-28"];
 
 /// Maximum exposed `<server>__<tool>` length (leaves headroom for agent prefixes
 /// like `mcp__kalari__` within 64-character model tool-name limits).
