@@ -2,17 +2,22 @@
 //! `tools/list` and lazy upstream stdio spawning on first `tools/call`.
 
 use crate::SUPPORTED_PROTOCOL_VERSIONS;
+use crate::elicitation::{
+    DEFAULT_REQUEST_STATE_TTL, RequestStateStore, build_approval_form_params,
+    build_input_required_result, canonical_args_hash, validate_elicit_result,
+    validate_input_responses,
+};
 use crate::launcher::{build_tokio_command, resolve_launch_command};
 use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
 use kalari_core::{CatalogStore, ConfigStore, Effect, KalariError, ServerName, evaluate_rule};
 use rmcp::{
     ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, Implementation, JsonObject, ListToolsResult,
-        PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
-        ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, Implementation, InputRequiredResult, JsonObject,
+        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+        Tool, ToolAnnotations,
     },
-    service::{RequestContext, RunningService},
+    service::{ElicitationMode, RequestContext, RunningService},
     transport::{TokioChildProcess, io::stdio},
 };
 use std::borrow::Cow;
@@ -42,6 +47,9 @@ pub enum ServerError {
 
     #[error("mcp transport error: {0}")]
     Transport(String),
+
+    #[error("elicitation initialization error: {0}")]
+    Elicitation(&'static str),
 }
 
 type UpstreamClient = RunningService<RoleClient, ()>;
@@ -195,6 +203,7 @@ pub struct KalariServer {
     catalog: Arc<ToolCatalog>,
     exposed_tools: Arc<Vec<Tool>>,
     pool: Arc<UpstreamPool>,
+    request_states: Arc<RequestStateStore>,
 }
 
 impl KalariServer {
@@ -203,6 +212,15 @@ impl KalariServer {
         store: Arc<dyn CatalogStore>,
         config: Arc<dyn ConfigStore>,
     ) -> Result<Self, ServerError> {
+        Self::from_store_with_state_ttl(store, config, DEFAULT_REQUEST_STATE_TTL)
+    }
+
+    /// Load approved tools from `store` with a custom `2026-07-28` `requestState` TTL.
+    pub fn from_store_with_state_ttl(
+        store: Arc<dyn CatalogStore>,
+        config: Arc<dyn ConfigStore>,
+        state_ttl: Duration,
+    ) -> Result<Self, ServerError> {
         let records = store.list_approved_tools()?;
         let catalog = ToolCatalog::from_approved_tools(records)?;
         let exposed_tools = catalog
@@ -210,17 +228,18 @@ impl KalariServer {
             .iter()
             .map(catalog_entry_to_tool)
             .collect::<Result<Vec<_>, _>>()?;
+        let request_states = RequestStateStore::new(state_ttl).map_err(ServerError::Elicitation)?;
         Ok(Self {
             store,
             config,
             catalog: Arc::new(catalog),
             exposed_tools: Arc::new(exposed_tools),
             pool: Arc::new(UpstreamPool::default()),
+            request_states: Arc::new(request_states),
         })
     }
 
-    /// Refuse the call unless the rules in `config.toml` right now allow it.
-    async fn check_permission(&self, entry: &CatalogEntry) -> Result<(), McpError> {
+    async fn evaluate_permission(&self, entry: &CatalogEntry) -> Result<Effect, McpError> {
         let config = Arc::clone(&self.config);
         let config = tokio::task::spawn_blocking(move || config.current())
             .await
@@ -228,17 +247,151 @@ impl KalariServer {
             .map_err(|err| blocked("ERR_CONFIG_INVALID", err))?;
 
         let original_name = entry.original_name();
-        match evaluate_rule(&original_name, &config.permissions) {
+        Ok(evaluate_rule(&original_name, &config.permissions))
+    }
+
+    /// Recheck `config.toml` rules right before upstream spawn or dispatch.
+    async fn recheck_before_dispatch(
+        &self,
+        entry: &CatalogEntry,
+        approved: bool,
+    ) -> Result<(), McpError> {
+        let original_name = entry.original_name();
+        match self.evaluate_permission(entry).await? {
             Effect::Allow => Ok(()),
+            Effect::Ask if approved => Ok(()),
             Effect::Ask => Err(blocked(
                 "ERR_APPROVAL_REQUIRED",
                 format!(
-                    "'{original_name}' needs approval, which this version cannot request; ask the user to review its rule in config.toml, and do not change Kalari's config yourself"
+                    "'{original_name}' now requires approval after config reload; retry to request approval"
                 ),
             )),
             Effect::Deny => Err(blocked(
                 "ERR_TOOL_DENIED",
                 format!("'{original_name}' is denied by a permission rule"),
+            )),
+        }
+    }
+
+    async fn request_v2025_approval(
+        &self,
+        entry: &CatalogEntry,
+        arguments: Option<&JsonObject>,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<(), McpError> {
+        let original_name = entry.original_name();
+        if !context
+            .peer
+            .supported_elicitation_modes()
+            .contains(&ElicitationMode::Form)
+        {
+            return Err(unsupported_elicitation_error(&original_name));
+        }
+
+        let mut shutdown_rx = self.pool.subscribe_shutdown();
+        if *shutdown_rx.borrow() {
+            return Err(McpError::internal_error(
+                "kalari serve is shutting down",
+                None,
+            ));
+        }
+        let params = build_approval_form_params(
+            entry.server_name.as_str(),
+            &entry.original_tool_name,
+            arguments,
+        );
+        let elicit_result = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => {
+                return Err(blocked(
+                    "ERR_APPROVAL_REQUIRED",
+                    format!("'{original_name}' approval request was cancelled"),
+                ));
+            }
+            _ = shutdown_rx.changed() => {
+                return Err(McpError::internal_error("kalari serve is shutting down", None));
+            }
+            res = context.peer.create_elicitation(params) => res.map_err(|err| {
+                blocked(
+                    "ERR_APPROVAL_REQUIRED",
+                    format!("'{original_name}' approval request failed: {err}"),
+                )
+            })?,
+        };
+
+        validate_elicit_result(&elicit_result).map_err(|reason| {
+            blocked(
+                "ERR_APPROVAL_REQUIRED",
+                format!("'{original_name}' approval denied: {reason}"),
+            )
+        })
+    }
+
+    fn handle_v2026_approval(
+        &self,
+        entry: &CatalogEntry,
+        request: &CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<Option<InputRequiredResult>, McpError> {
+        let original_name = entry.original_name();
+        let args_hash = canonical_args_hash(request.arguments.as_ref());
+
+        match (&request.input_responses, &request.request_state) {
+            (None, None) => {
+                let supports_form = context
+                    .client_capabilities()
+                    .and_then(|caps| caps.elicitation)
+                    .is_some_and(|elicit| elicit.supports_form());
+                if !supports_form {
+                    return Err(unsupported_elicitation_error(&original_name));
+                }
+                let state = self
+                    .request_states
+                    .mint(
+                        entry.server_name.as_str(),
+                        &entry.original_tool_name,
+                        &args_hash,
+                    )
+                    .map_err(|reason| {
+                        blocked(
+                            "ERR_APPROVAL_REQUIRED",
+                            format!("'{original_name}' failed to create approval state: {reason}"),
+                        )
+                    })?;
+                Ok(Some(build_input_required_result(
+                    entry.server_name.as_str(),
+                    &entry.original_tool_name,
+                    request.arguments.as_ref(),
+                    state,
+                )))
+            }
+            (Some(responses), Some(state)) => {
+                self.request_states
+                    .verify_and_consume(
+                        state,
+                        entry.server_name.as_str(),
+                        &entry.original_tool_name,
+                        &args_hash,
+                    )
+                    .map_err(|reason| {
+                        blocked(
+                            "ERR_APPROVAL_REQUIRED",
+                            format!("'{original_name}' approval invalid: {reason}"),
+                        )
+                    })?;
+                validate_input_responses(responses).map_err(|reason| {
+                    blocked(
+                        "ERR_APPROVAL_REQUIRED",
+                        format!("'{original_name}' approval denied: {reason}"),
+                    )
+                })?;
+                Ok(None)
+            }
+            _ => Err(blocked(
+                "ERR_APPROVAL_REQUIRED",
+                format!(
+                    "'{original_name}' approval retry requires both inputResponses and requestState"
+                ),
             )),
         }
     }
@@ -253,6 +406,15 @@ fn blocked(code: &'static str, reason: impl std::fmt::Display) -> McpError {
     McpError::invalid_request(
         format!("{code}: {reason}"),
         Some(serde_json::json!({ "code": code })),
+    )
+}
+
+fn unsupported_elicitation_error(original_name: &str) -> McpError {
+    blocked(
+        "ERR_APPROVAL_REQUIRED",
+        format!(
+            "'{original_name}' needs approval, but this client does not support form elicitation; ask the user to review its rule in config.toml, and do not change Kalari's config yourself"
+        ),
     )
 }
 
@@ -322,19 +484,50 @@ impl ServerHandler for KalariServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         let entry = self.catalog.resolve(request.name.as_ref()).ok_or_else(|| {
             McpError::invalid_params(format!("unknown tool: {}", request.name), None)
         })?;
-        self.check_permission(entry).await?;
+        let original_name = entry.original_name();
 
-        let client = self
-            .pool
-            .get_or_spawn(&entry.server_name, &self.store)
-            .await?;
+        let approved = match self.evaluate_permission(entry).await? {
+            Effect::Allow => false,
+            Effect::Deny => {
+                return Err(blocked(
+                    "ERR_TOOL_DENIED",
+                    format!("'{original_name}' is denied by a permission rule"),
+                ));
+            }
+            Effect::Ask => {
+                let is_stateless = context
+                    .protocol_version()
+                    .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28);
+                if is_stateless {
+                    if let Some(input_required) =
+                        self.handle_v2026_approval(entry, &request, &context)?
+                    {
+                        return Ok(CallToolResponse::InputRequired(input_required));
+                    }
+                } else {
+                    self.request_v2025_approval(entry, request.arguments.as_ref(), &context)
+                        .await?;
+                    // Recheck rules immediately after elicitation resolves, before spawning upstream.
+                    self.recheck_before_dispatch(entry, true).await?;
+                }
+                true
+            }
+        };
+
+        let client = tokio::select! {
+            biased;
+            _ = context.ct.cancelled() => {
+                return Err(McpError::invalid_request("request cancelled", None));
+            }
+            res = self.pool.get_or_spawn(&entry.server_name, &self.store) => res?,
+        };
         // Starting the upstream can be slow, and the rules may have changed meanwhile.
-        self.check_permission(entry).await?;
+        self.recheck_before_dispatch(entry, approved).await?;
 
         let mut upstream_params = CallToolRequestParams::new(entry.original_tool_name.clone());
         if let Some(args) = request.arguments {
@@ -342,11 +535,21 @@ impl ServerHandler for KalariServer {
         }
 
         let mut shutdown_rx = self.pool.subscribe_shutdown();
+        if *shutdown_rx.borrow() {
+            return Err(McpError::internal_error(
+                "kalari serve is shutting down",
+                None,
+            ));
+        }
         let call_result = tokio::select! {
-            res = client.call_tool_once(upstream_params) => res,
+            biased;
+            _ = context.ct.cancelled() => {
+                return Err(McpError::invalid_request("request cancelled", None));
+            }
             _ = shutdown_rx.changed() => {
                 return Err(McpError::internal_error("kalari serve is shutting down", None));
             }
+            res = client.call_tool_once(upstream_params) => res,
         };
 
         match call_result {
