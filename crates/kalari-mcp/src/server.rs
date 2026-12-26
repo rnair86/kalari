@@ -288,19 +288,20 @@ impl KalariServer {
             return Err(unsupported_elicitation_error(&original_name));
         }
 
+        let mut shutdown_rx = self.pool.subscribe_shutdown();
+        if *shutdown_rx.borrow() {
+            return Err(McpError::internal_error(
+                "kalari serve is shutting down",
+                None,
+            ));
+        }
         let params = build_approval_form_params(
             entry.server_name.as_str(),
             &entry.original_tool_name,
             arguments,
         );
-        let mut shutdown_rx = self.pool.subscribe_shutdown();
         let elicit_result = tokio::select! {
-            res = context.peer.create_elicitation(params) => res.map_err(|err| {
-                blocked(
-                    "ERR_APPROVAL_REQUIRED",
-                    format!("'{original_name}' approval request failed: {err}"),
-                )
-            })?,
+            biased;
             _ = context.ct.cancelled() => {
                 return Err(blocked(
                     "ERR_APPROVAL_REQUIRED",
@@ -310,6 +311,12 @@ impl KalariServer {
             _ = shutdown_rx.changed() => {
                 return Err(McpError::internal_error("kalari serve is shutting down", None));
             }
+            res = context.peer.create_elicitation(params) => res.map_err(|err| {
+                blocked(
+                    "ERR_APPROVAL_REQUIRED",
+                    format!("'{original_name}' approval request failed: {err}"),
+                )
+            })?,
         };
 
         validate_elicit_result(&elicit_result).map_err(|reason| {
@@ -513,10 +520,11 @@ impl ServerHandler for KalariServer {
         };
 
         let client = tokio::select! {
-            res = self.pool.get_or_spawn(&entry.server_name, &self.store) => res?,
+            biased;
             _ = context.ct.cancelled() => {
                 return Err(McpError::invalid_request("request cancelled", None));
             }
+            res = self.pool.get_or_spawn(&entry.server_name, &self.store) => res?,
         };
         // Starting the upstream can be slow, and the rules may have changed meanwhile.
         self.recheck_before_dispatch(entry, approved).await?;
@@ -527,14 +535,21 @@ impl ServerHandler for KalariServer {
         }
 
         let mut shutdown_rx = self.pool.subscribe_shutdown();
+        if *shutdown_rx.borrow() {
+            return Err(McpError::internal_error(
+                "kalari serve is shutting down",
+                None,
+            ));
+        }
         let call_result = tokio::select! {
-            res = client.call_tool_once(upstream_params) => res,
+            biased;
             _ = context.ct.cancelled() => {
                 return Err(McpError::invalid_request("request cancelled", None));
             }
             _ = shutdown_rx.changed() => {
                 return Err(McpError::internal_error("kalari serve is shutting down", None));
             }
+            res = client.call_tool_once(upstream_params) => res,
         };
 
         match call_result {

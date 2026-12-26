@@ -447,6 +447,26 @@ async fn v2026_retry_rejects_empty_form_decline_cancel_deny_and_partial_retry() 
             )
             .await;
         assert_blocked(&retry, "ERR_APPROVAL_REQUIRED");
+
+        // A rejected requestState must already be consumed and cannot be replayed with approve.
+        let replay_approve = session
+            .request(
+                "tools/call",
+                json!({
+                    "_meta": meta_2026(true),
+                    "name": "fake-srv__echo",
+                    "arguments": { "text": "nope" },
+                    "requestState": state,
+                    "inputResponses": {
+                        APPROVAL_INPUT_REQUEST_ID: {
+                            "action": "accept",
+                            "content": { "decision": "approve" }
+                        }
+                    }
+                }),
+            )
+            .await;
+        assert_blocked(&replay_approve, "ERR_APPROVAL_REQUIRED");
     }
 
     // Partial retry (requestState without inputResponses) fails closed.

@@ -207,7 +207,7 @@ impl RequestStateStore {
     }
 
     /// Mints a signed `requestState` token using an explicit monotonic timestamp (milliseconds).
-    pub fn mint_at(
+    fn mint_at(
         &self,
         server: &str,
         tool: &str,
@@ -249,7 +249,7 @@ impl RequestStateStore {
     }
 
     /// Verifies and consumes a token using an explicit monotonic timestamp (milliseconds).
-    pub fn verify_and_consume_at(
+    fn verify_and_consume_at(
         &self,
         token: &str,
         server: &str,
