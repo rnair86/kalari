@@ -1,8 +1,9 @@
 //! Dual-version Passthrough MCP server (`rmcp 3.17+`) with SQLite-backed
 //! `tools/list` and lazy upstream stdio spawning on first `tools/call`.
 
-use crate::launcher::{LaunchError, build_tokio_command, resolve_launch_command};
-use crate::naming::{CatalogEntry, ToolCatalog};
+use crate::SUPPORTED_PROTOCOL_VERSIONS;
+use crate::launcher::{build_tokio_command, resolve_launch_command};
+use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
 use kalari_core::{Database, KalariError, ServerName};
 use rmcp::{
     ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceExt,
@@ -21,19 +22,22 @@ use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{Mutex, OnceCell};
 
-const SUPPORTED_VERSIONS: &[ProtocolVersion] = &[
-    ProtocolVersion::V_2025_06_18,
-    ProtocolVersion::V_2025_11_25,
-    ProtocolVersion::V_2026_07_28,
-];
-
 #[derive(Debug, Error)]
 pub enum ServerError {
     #[error("core error: {0}")]
     Core(#[from] KalariError),
 
-    #[error("launch error: {0}")]
-    Launch(#[from] LaunchError),
+    #[error("naming error: {0}")]
+    Naming(#[from] NamingError),
+
+    #[error("invalid stored tool metadata for '{server}__{tool}' ({field}): {source}")]
+    InvalidToolMetadata {
+        server: String,
+        tool: String,
+        field: &'static str,
+        #[source]
+        source: serde_json::Error,
+    },
 
     #[error("mcp transport error: {0}")]
     Transport(String),
@@ -102,6 +106,7 @@ impl UpstreamPool {
 pub struct KalariServer {
     db_path: PathBuf,
     catalog: Arc<ToolCatalog>,
+    exposed_tools: Arc<Vec<Tool>>,
     pool: Arc<UpstreamPool>,
 }
 
@@ -109,28 +114,41 @@ impl KalariServer {
     /// Load approved tools from `db_path` without spawning any upstream processes.
     pub fn from_db_path(db_path: PathBuf) -> Result<Self, ServerError> {
         let db = Database::open(&db_path)?;
-        let tools = db.list_approved_tools()?;
+        let records = db.list_approved_tools()?;
+        let catalog = ToolCatalog::from_approved_tools(records)?;
+        let exposed_tools = catalog
+            .entries()
+            .iter()
+            .map(catalog_entry_to_tool)
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             db_path,
-            catalog: Arc::new(ToolCatalog::from_approved_tools(tools)),
+            catalog: Arc::new(catalog),
+            exposed_tools: Arc::new(exposed_tools),
             pool: Arc::new(UpstreamPool::default()),
         })
     }
 }
 
-fn catalog_entry_to_tool(entry: &CatalogEntry) -> Tool {
-    let input_schema: JsonObject = entry
-        .schema_json
-        .as_deref()
-        .and_then(|raw| serde_json::from_str::<JsonObject>(raw).ok())
-        .unwrap_or_else(|| {
+fn catalog_entry_to_tool(entry: &CatalogEntry) -> Result<Tool, ServerError> {
+    let input_schema: JsonObject = match entry.schema_json.as_deref() {
+        Some(raw) => serde_json::from_str::<JsonObject>(raw).map_err(|source| {
+            ServerError::InvalidToolMetadata {
+                server: entry.server_name.to_string(),
+                tool: entry.original_tool_name.clone(),
+                field: "schema_json",
+                source,
+            }
+        })?,
+        None => {
             let mut obj = JsonObject::new();
             obj.insert(
                 "type".to_string(),
                 serde_json::Value::String("object".to_string()),
             );
             obj
-        });
+        }
+    };
 
     let mut tool = Tool::new_with_raw(
         entry.exposed_name.clone(),
@@ -138,13 +156,20 @@ fn catalog_entry_to_tool(entry: &CatalogEntry) -> Tool {
         Arc::new(input_schema),
     );
 
-    if let Some(raw_annotations) = entry.annotations_json.as_deref()
-        && let Ok(annotations) = serde_json::from_str::<ToolAnnotations>(raw_annotations)
-    {
+    if let Some(raw_annotations) = entry.annotations_json.as_deref() {
+        let annotations =
+            serde_json::from_str::<ToolAnnotations>(raw_annotations).map_err(|source| {
+                ServerError::InvalidToolMetadata {
+                    server: entry.server_name.to_string(),
+                    tool: entry.original_tool_name.clone(),
+                    field: "annotations_json",
+                    source,
+                }
+            })?;
         tool.annotations = Some(annotations);
     }
 
-    tool
+    Ok(tool)
 }
 
 impl ServerHandler for KalariServer {
@@ -155,7 +180,7 @@ impl ServerHandler for KalariServer {
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        Cow::Borrowed(SUPPORTED_VERSIONS)
+        Cow::Borrowed(SUPPORTED_PROTOCOL_VERSIONS)
     }
 
     async fn list_tools(
@@ -163,13 +188,9 @@ impl ServerHandler for KalariServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        let tools = self
-            .catalog
-            .entries()
-            .iter()
-            .map(catalog_entry_to_tool)
-            .collect();
-        Ok(ListToolsResult::with_all_items(tools))
+        Ok(ListToolsResult::with_all_items(
+            (*self.exposed_tools).clone(),
+        ))
     }
 
     async fn call_tool(
@@ -215,4 +236,68 @@ pub async fn serve_stdio(db_path: PathBuf) -> Result<(), ServerError> {
         .await
         .map_err(|err| ServerError::Transport(err.to_string()))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn from_db_path_rejects_corrupt_tool_schema_or_annotations_json() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("bad_schema.db");
+        let db = Database::open(&db_path).unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
+                 VALUES ('srv', 'h1', '{\"command\":\"srv\"}', 'approved', 100)",
+                [],
+            )
+            .unwrap();
+        db.connection()
+            .execute(
+                "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, status, approved_at)
+                 VALUES ('srv', 'broken', 't1', 'desc', '{not-json', 'approved', 100)",
+                [],
+            )
+            .unwrap();
+        drop(db);
+
+        let err = KalariServer::from_db_path(db_path).err().unwrap();
+        assert!(matches!(
+            err,
+            ServerError::InvalidToolMetadata {
+                field: "schema_json",
+                ..
+            }
+        ));
+
+        let db_path2 = dir.path().join("bad_ann.db");
+        let db2 = Database::open(&db_path2).unwrap();
+        db2.connection()
+            .execute(
+                "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
+                 VALUES ('srv', 'h1', '{\"command\":\"srv\"}', 'approved', 100)",
+                [],
+            )
+            .unwrap();
+        db2.connection()
+            .execute(
+                "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
+                 VALUES ('srv', 'broken', 't1', 'desc', '{\"type\":\"object\"}', 'not-json', 'approved', 100)",
+                [],
+            )
+            .unwrap();
+        drop(db2);
+
+        let err2 = KalariServer::from_db_path(db_path2).err().unwrap();
+        assert!(matches!(
+            err2,
+            ServerError::InvalidToolMetadata {
+                field: "annotations_json",
+                ..
+            }
+        ));
+    }
 }

@@ -96,6 +96,7 @@ fn windows_file_name_lower(raw: &str) -> String {
     raw.rsplit(['\\', '/'])
         .next()
         .unwrap_or(raw)
+        .trim_end_matches(['.', ' '])
         .to_ascii_lowercase()
 }
 
@@ -249,13 +250,18 @@ mod tests {
 
     #[test]
     fn rejects_arbitrary_windows_cmd_and_bat_shims() {
-        let err_cmd =
-            resolve_launch_command_in(&spec("wrapper.cmd", &["--flag"]), &[], true).unwrap_err();
-        assert!(matches!(err_cmd, LaunchError::UnsupportedShellShim(_)));
-
-        let err_bat =
-            resolve_launch_command_in(&spec("C:\\tools\\run.BAT", &[]), &[], true).unwrap_err();
-        assert!(matches!(err_bat, LaunchError::UnsupportedShellShim(_)));
+        for raw in [
+            "wrapper.cmd",
+            "wrapper.cmd.",
+            "C:\\tools\\run.BAT",
+            "run.bat. ",
+        ] {
+            let err = resolve_launch_command_in(&spec(raw, &["--flag"]), &[], true).unwrap_err();
+            assert!(
+                matches!(err, LaunchError::UnsupportedShellShim(_)),
+                "expected UnsupportedShellShim for '{raw}', got {err:?}"
+            );
+        }
     }
 
     #[test]

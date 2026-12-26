@@ -38,7 +38,9 @@ fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
     }
 
     #[cfg(windows)]
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+        && !local_app_data.is_empty()
+    {
         return PathBuf::from(local_app_data)
             .join("kalari")
             .join("kalari.db");
@@ -51,7 +53,9 @@ fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
         {
             return PathBuf::from(xdg).join("kalari").join("kalari.db");
         }
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
             return PathBuf::from(home)
                 .join(".local")
                 .join("share")

@@ -5,9 +5,22 @@ use crate::MAX_EXPOSED_TOOL_NAME_LEN;
 use kalari_core::{ApprovedToolRecord, ServerName};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use thiserror::Error;
 
 const HASH_SUFFIX_HEX_LEN: usize = 6;
 const TRUNCATED_PREFIX_MAX_BYTES: usize = MAX_EXPOSED_TOOL_NAME_LEN - 1 - HASH_SUFFIX_HEX_LEN;
+
+#[derive(Debug, Error)]
+pub enum NamingError {
+    #[error(
+        "exposed tool name collision on '{exposed_name}' between '{first_original}' and '{second_original}'"
+    )]
+    ExposedNameCollision {
+        exposed_name: String,
+        first_original: String,
+        second_original: String,
+    },
+}
 
 /// Format the Passthrough exposed name `<server>__<tool>`.
 ///
@@ -50,12 +63,23 @@ pub struct ToolCatalog {
 }
 
 impl ToolCatalog {
-    pub fn from_approved_tools(records: Vec<ApprovedToolRecord>) -> Self {
-        let mut entries = Vec::with_capacity(records.len());
-        let mut by_exposed = HashMap::with_capacity(records.len());
+    pub fn from_approved_tools(records: Vec<ApprovedToolRecord>) -> Result<Self, NamingError> {
+        let mut entries: Vec<CatalogEntry> = Vec::with_capacity(records.len());
+        let mut by_exposed: HashMap<String, usize> = HashMap::with_capacity(records.len());
 
         for record in records {
             let exposed_name = format_exposed_tool_name(&record.server_name, &record.tool_name);
+            if let Some(&existing_idx) = by_exposed.get(&exposed_name) {
+                let existing = &entries[existing_idx];
+                return Err(NamingError::ExposedNameCollision {
+                    exposed_name,
+                    first_original: format!(
+                        "{}__{}",
+                        existing.server_name, existing.original_tool_name
+                    ),
+                    second_original: format!("{}__{}", record.server_name, record.tool_name),
+                });
+            }
             let idx = entries.len();
             by_exposed.insert(exposed_name.clone(), idx);
             entries.push(CatalogEntry {
@@ -68,10 +92,10 @@ impl ToolCatalog {
             });
         }
 
-        Self {
+        Ok(Self {
             entries,
             by_exposed,
-        }
+        })
     }
 
     pub fn entries(&self) -> &[CatalogEntry] {
@@ -153,7 +177,7 @@ mod tests {
             },
         ];
 
-        let catalog = ToolCatalog::from_approved_tools(records);
+        let catalog = ToolCatalog::from_approved_tools(records).unwrap();
         assert_eq!(catalog.entries().len(), 2);
 
         let short_entry = catalog.resolve("fake-srv__echo").unwrap();
@@ -166,5 +190,34 @@ mod tests {
         assert_eq!(long_entry.original_tool_name, long_tool);
 
         assert!(catalog.resolve("unknown__tool").is_none());
+    }
+
+    #[test]
+    fn catalog_rejects_exposed_name_collisions() {
+        let srv = ServerName::parse("fake-srv").unwrap();
+        let long_tool = "very_long_tool_name_exceeding_forty_eight_characters_total".to_string();
+        let truncated = format_exposed_tool_name(&srv, &long_tool);
+        // Strip "fake-srv__" so a literal tool produces the exact same 48-byte exposed name.
+        let colliding_literal = truncated.strip_prefix("fake-srv__").unwrap().to_string();
+
+        let records = vec![
+            ApprovedToolRecord {
+                server_name: srv.clone(),
+                tool_name: long_tool,
+                description: None,
+                schema_json: None,
+                annotations_json: None,
+            },
+            ApprovedToolRecord {
+                server_name: srv,
+                tool_name: colliding_literal,
+                description: None,
+                schema_json: None,
+                annotations_json: None,
+            },
+        ];
+
+        let err = ToolCatalog::from_approved_tools(records).unwrap_err();
+        assert!(matches!(err, NamingError::ExposedNameCollision { .. }));
     }
 }
