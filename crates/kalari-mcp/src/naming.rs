@@ -143,17 +143,19 @@ mod tests {
         assert_eq!(exposed_a, exposed_b);
         assert_eq!(exposed_a.len(), MAX_EXPOSED_TOOL_NAME_LEN);
         assert_eq!(
-            &exposed_a[..41],
-            "fake-srv__very_long_tool_name_exceeding_f"
+            exposed_a,
+            "fake-srv__very_long_tool_name_exceeding_f_88b18d"
         );
-        assert_eq!(&exposed_a[41..42], "_");
-        let suffix = &exposed_a[42..];
-        assert_eq!(suffix.len(), 6);
-        assert!(
-            suffix
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        );
+    }
+
+    #[test]
+    fn multibyte_utf8_name_truncates_safely_within_48_bytes() {
+        let srv = ServerName::parse("srv").unwrap();
+        // Each 'é' is 2 bytes; 25 of them = 50 bytes (> 48).
+        let tool = "é".repeat(25);
+        let exposed = format_exposed_tool_name(&srv, &tool);
+        assert!(exposed.len() <= MAX_EXPOSED_TOOL_NAME_LEN);
+        assert!(exposed.starts_with("srv__"));
     }
 
     #[test]

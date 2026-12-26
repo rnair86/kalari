@@ -263,3 +263,237 @@ async fn stateless_2026_07_28_supports_discover_list_and_lazy_call() {
     drop(writer);
     let _ = server_task.await;
 }
+
+#[tokio::test]
+async fn evicts_crashed_upstream_and_respawns_on_next_call() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let marker_path = dir.path().join("spawns.log");
+    seed_db(&db_path, &marker_path);
+
+    let db = Database::open(&db_path).unwrap();
+    db.connection()
+        .execute(
+            "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, status, approved_at)
+             VALUES ('fake-srv', 'crash_now', 't3', 'Exits process immediately', '{\"type\":\"object\"}', 'approved', 100)",
+            [],
+        )
+        .unwrap();
+    drop(db);
+
+    let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
+
+    let server = KalariServer::from_db_path(db_path.clone()).unwrap();
+    let server_for_shutdown = server.clone();
+    let server_task = tokio::spawn(async move {
+        let running = server.serve((server_rx, server_tx)).await.unwrap();
+        let _ = running.waiting().await;
+        server_for_shutdown.shutdown().await;
+    });
+
+    let mut writer = client_to_server;
+    let mut reader = BufReader::new(server_to_client);
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "crash-test", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await;
+    let _ = recv_json(&mut reader).await;
+    send_json(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "fake-srv__echo", "arguments": { "text": "before-crash" } }
+        }),
+    )
+    .await;
+    let ok1 = recv_json(&mut reader).await;
+    assert_eq!(ok1["result"]["content"][0]["text"], "before-crash");
+    assert_eq!(spawn_count(&marker_path), 1);
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "fake-srv__crash_now", "arguments": {} }
+        }),
+    )
+    .await;
+    let err_resp = recv_json(&mut reader).await;
+    assert!(
+        err_resp.get("error").is_some(),
+        "expected error on crash: {err_resp}"
+    );
+    assert_eq!(spawn_count(&marker_path), 1);
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "fake-srv__echo", "arguments": { "text": "after-respawn" } }
+        }),
+    )
+    .await;
+    let ok2 = recv_json(&mut reader).await;
+    assert_eq!(ok2["result"]["content"][0]["text"], "after-respawn");
+    assert_eq!(spawn_count(&marker_path), 2);
+
+    drop(writer);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn concurrent_first_calls_spawn_once_and_held_server_returns_invalid_params() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let marker_path = dir.path().join("spawns.log");
+    seed_db(&db_path, &marker_path);
+
+    let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
+
+    let server = KalariServer::from_db_path(db_path.clone()).unwrap();
+    let server_for_shutdown = server.clone();
+    let server_task = tokio::spawn(async move {
+        let running = server.serve((server_rx, server_tx)).await.unwrap();
+        let _ = running.waiting().await;
+        server_for_shutdown.shutdown().await;
+    });
+
+    let mut writer = client_to_server;
+    let mut reader = BufReader::new(server_to_client);
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "conc-test", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await;
+    let _ = recv_json(&mut reader).await;
+    send_json(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "fake-srv__echo", "arguments": { "text": "one" } }
+        }),
+    )
+    .await;
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "fake-srv__echo", "arguments": { "text": "two" } }
+        }),
+    )
+    .await;
+    let r1 = recv_json(&mut reader).await;
+    let r2 = recv_json(&mut reader).await;
+    assert!(r1.get("result").is_some() && r2.get("result").is_some());
+    assert_eq!(
+        spawn_count(&marker_path),
+        1,
+        "concurrent first calls must spawn only once"
+    );
+
+    drop(writer);
+    let _ = server_task.await;
+
+    let marker2 = dir.path().join("spawns2.log");
+    let db_path2 = dir.path().join("kalari2.db");
+    seed_db(&db_path2, &marker2);
+    let server2 = KalariServer::from_db_path(db_path2.clone()).unwrap();
+    Database::open(&db_path2)
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE approved_servers SET status = 'changed_held' WHERE server_name = 'fake-srv'",
+            [],
+        )
+        .unwrap();
+
+    let (c2s, srx) = tokio::io::duplex(64 * 1024);
+    let (stx, s2c) = tokio::io::duplex(64 * 1024);
+    let task2 = tokio::spawn(async move {
+        let running = server2.serve((srx, stx)).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let mut w2 = c2s;
+    let mut r2 = BufReader::new(s2c);
+    send_json(
+        &mut w2,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "held-test", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await;
+    let _ = recv_json(&mut r2).await;
+    send_json(
+        &mut w2,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+    send_json(
+        &mut w2,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "fake-srv__echo", "arguments": { "text": "blocked" } }
+        }),
+    )
+    .await;
+    let held_resp = recv_json(&mut r2).await;
+    assert_eq!(held_resp["error"]["code"], -32602);
+    assert_eq!(spawn_count(&marker2), 0);
+
+    drop(w2);
+    let _ = task2.await;
+}

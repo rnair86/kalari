@@ -17,6 +17,11 @@ pub enum LaunchError {
     EmptyCommand,
 
     #[error(
+        "refusing to run shell '{0}'; Kalari never invokes a shell, configure the target executable directly"
+    )]
+    UnsupportedShellCommand(String),
+
+    #[error(
         "refusing to run shell shim '{0}' via cmd.exe; use a direct executable or supported shim (npx, uvx)"
     )]
     UnsupportedShellShim(String),
@@ -24,6 +29,46 @@ pub enum LaunchError {
     #[error("could not resolve '{command}' directly without a shell: {detail}")]
     ShimResolutionFailed { command: String, detail: String },
 }
+
+const DISALLOWED_SHELLS: &[&str] = &[
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "fish",
+    "ksh",
+    "csh",
+    "tcsh",
+];
+
+#[cfg(windows)]
+const MINIMAL_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "SYSTEMDRIVE",
+];
+
+#[cfg(not(windows))]
+const MINIMAL_ENV_ALLOWLIST: &[&str] = &[
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "TERM",
+];
 
 /// Resolved direct executable path and argument vector (never wrapped in a shell).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,14 +97,17 @@ pub fn resolve_launch_command_in(
         return Err(LaunchError::EmptyCommand);
     }
 
+    let file_name_lower = normalized_file_name_lower(raw_cmd);
+    if DISALLOWED_SHELLS.contains(&file_name_lower.as_str()) {
+        return Err(LaunchError::UnsupportedShellCommand(raw_cmd.to_string()));
+    }
+
     if !is_windows {
         return Ok(ResolvedCommand {
             program: PathBuf::from(raw_cmd),
             args: spec.args.clone(),
         });
     }
-
-    let file_name_lower = windows_file_name_lower(raw_cmd);
 
     if file_name_lower == "npx" || file_name_lower == "npx.cmd" {
         return resolve_windows_npx(raw_cmd, &spec.args, search_paths);
@@ -79,22 +127,43 @@ pub fn resolve_launch_command_in(
     })
 }
 
-/// Build a `tokio::process::Command` directly from a `ResolvedCommand` without a shell.
+/// Build a `tokio::process::Command` directly from a `ResolvedCommand` without a shell,
+/// starting from a minimal OS allowlist environment plus explicitly declared variables.
 pub fn build_tokio_command(
     resolved: &ResolvedCommand,
     env_vars: &BTreeMap<String, String>,
 ) -> Command {
     let mut cmd = Command::new(&resolved.program);
     cmd.args(&resolved.args);
+    cmd.env_clear();
+    for key in MINIMAL_ENV_ALLOWLIST {
+        if let Some(val) = env::var_os(key) {
+            cmd.env(key, val);
+        }
+    }
     for (k, v) in env_vars {
         cmd.env(k, v);
     }
     cmd
 }
 
-fn windows_file_name_lower(raw: &str) -> String {
-    raw.rsplit(['\\', '/'])
-        .next()
+/// Lexically normalize `.` and `..` segments across both `/` and `\` separators
+/// so path tricks like `wrapper.cmd\.` or `wrapper.cmd\x\..` cannot evade
+/// basename/extension checks.
+fn normalized_file_name_lower(raw: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split(['\\', '/']) {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts
+        .last()
+        .copied()
         .unwrap_or(raw)
         .trim_end_matches(['.', ' '])
         .to_ascii_lowercase()
@@ -111,7 +180,11 @@ fn resolve_windows_npx(
     {
         vec![parent.to_path_buf()]
     } else {
-        search_paths.to_vec()
+        search_paths
+            .iter()
+            .filter(|dir| dir.is_absolute())
+            .cloned()
+            .collect()
     };
 
     for dir in &candidate_dirs {
@@ -152,7 +225,7 @@ fn resolve_windows_uvx(
         });
     }
 
-    for dir in search_paths {
+    for dir in search_paths.iter().filter(|dir| dir.is_absolute()) {
         let uvx_exe = dir.join("uvx.exe");
         if uvx_exe.is_file() {
             return Ok(ResolvedCommand {
@@ -253,6 +326,9 @@ mod tests {
         for raw in [
             "wrapper.cmd",
             "wrapper.cmd.",
+            "wrapper.cmd\\.",
+            "wrapper.cmd/.",
+            "wrapper.cmd\\x\\..",
             "C:\\tools\\run.BAT",
             "run.bat. ",
         ] {
@@ -262,6 +338,75 @@ mod tests {
                 "expected UnsupportedShellShim for '{raw}', got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_explicit_shell_executables_on_windows_and_unix() {
+        for (raw, is_win) in [
+            ("cmd", true),
+            ("C:\\Windows\\System32\\cmd.exe", true),
+            ("powershell.exe", true),
+            ("pwsh", false),
+            ("/bin/sh", false),
+            ("bash", false),
+        ] {
+            let err =
+                resolve_launch_command_in(&spec(raw, &["-c", "echo"]), &[], is_win).unwrap_err();
+            assert!(
+                matches!(err, LaunchError::UnsupportedShellCommand(_)),
+                "expected UnsupportedShellCommand for '{raw}', got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn skips_relative_and_empty_path_entries_and_requires_both_node_and_npx_cli() {
+        let dir = TempDir::new().unwrap();
+        // Only node.exe exists without npx-cli.js -> must fail.
+        fs::write(dir.path().join("node.exe"), b"").unwrap();
+        let err = resolve_launch_command_in(
+            &spec("npx", &[]),
+            &[
+                PathBuf::from(""),
+                PathBuf::from("."),
+                dir.path().to_path_buf(),
+            ],
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, LaunchError::ShimResolutionFailed { .. }));
+
+        // Relative search path is ignored even if it points to a directory with uvx.exe.
+        let err_rel = resolve_launch_command_in(
+            &spec("uvx", &[]),
+            &[PathBuf::from(""), PathBuf::from(".")],
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err_rel, LaunchError::ShimResolutionFailed { .. }));
+    }
+
+    #[test]
+    fn build_tokio_command_clears_inherited_env_and_keeps_declared_vars() {
+        let resolved = ResolvedCommand {
+            program: PathBuf::from("my-mcp"),
+            args: vec!["--stdio".to_string()],
+        };
+        let mut declared = BTreeMap::new();
+        declared.insert("DECLARED_VAR".to_string(), "ok".to_string());
+
+        let cmd = build_tokio_command(&resolved, &declared);
+        let std_cmd = cmd.as_std();
+        let envs: Vec<(&std::ffi::OsStr, Option<&std::ffi::OsStr>)> = std_cmd.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == "DECLARED_VAR" && *v == Some(std::ffi::OsStr::new("ok")))
+        );
+        assert!(
+            !envs
+                .iter()
+                .any(|(k, _)| *k == "KALARI_UNRELATED_SECRET_CANARY")
+        );
     }
 
     #[test]

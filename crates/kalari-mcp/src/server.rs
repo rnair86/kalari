@@ -6,7 +6,7 @@ use crate::launcher::{build_tokio_command, resolve_launch_command};
 use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
 use kalari_core::{Database, KalariError, ServerName};
 use rmcp::{
-    ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceExt,
+    ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
     model::{
         CallToolRequestParams, CallToolResponse, Implementation, JsonObject, ListToolsResult,
         PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig, Tool,
@@ -19,8 +19,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::{Mutex, OnceCell};
+use tokio::sync::Mutex;
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -44,10 +45,13 @@ pub enum ServerError {
 }
 
 type UpstreamClient = RunningService<RoleClient, ()>;
+type ClientSlot = Arc<Mutex<Option<Arc<UpstreamClient>>>>;
+
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct UpstreamPool {
-    clients: Mutex<HashMap<ServerName, Arc<OnceCell<Arc<UpstreamClient>>>>>,
+    clients: Mutex<HashMap<ServerName, ClientSlot>>,
 }
 
 impl UpstreamPool {
@@ -56,48 +60,83 @@ impl UpstreamPool {
         server: &ServerName,
         db_path: &Path,
     ) -> Result<Arc<UpstreamClient>, McpError> {
-        let cell = {
+        let slot = {
             let mut guard = self.clients.lock().await;
             guard
                 .entry(server.clone())
-                .or_insert_with(|| Arc::new(OnceCell::new()))
+                .or_insert_with(|| Arc::new(Mutex::new(None)))
                 .clone()
         };
 
-        cell.get_or_try_init(|| async {
-            let db_path = db_path.to_path_buf();
-            let server_name = server.clone();
-            let spec = tokio::task::spawn_blocking(move || {
-                let db = Database::open(&db_path)?;
-                db.get_approved_server_command(&server_name)
-            })
-            .await
-            .map_err(|err| McpError::internal_error(format!("db task failed: {err}"), None))?
-            .map_err(|err| McpError::internal_error(format!("db lookup failed: {err}"), None))?
-            .ok_or_else(|| {
-                McpError::invalid_params(format!("server '{server}' is not approved"), None)
-            })?;
+        let mut slot_guard = slot.lock().await;
+        if let Some(existing) = slot_guard.as_ref() {
+            if !existing.is_closed() {
+                return Ok(Arc::clone(existing));
+            }
+            *slot_guard = None;
+        }
 
-            let resolved = resolve_launch_command(&spec).map_err(|err| {
-                McpError::internal_error(format!("failed to resolve launcher: {err}"), None)
-            })?;
-            let cmd = build_tokio_command(&resolved, &spec.env);
-            let child = TokioChildProcess::new(cmd).map_err(|err| {
-                McpError::internal_error(
-                    format!("failed to spawn upstream '{server}': {err}"),
-                    None,
-                )
-            })?;
-            let running = ().serve(child).await.map_err(|err| {
-                McpError::internal_error(
-                    format!("failed to initialize upstream '{server}': {err}"),
-                    None,
-                )
-            })?;
-            Ok(Arc::new(running))
+        let db_path = db_path.to_path_buf();
+        let server_name = server.clone();
+        let spec = tokio::task::spawn_blocking(move || {
+            let db = Database::open(&db_path)?;
+            db.get_approved_server_command(&server_name)
         })
         .await
-        .map(Arc::clone)
+        .map_err(|err| McpError::internal_error(format!("db task failed: {err}"), None))?
+        .map_err(|err| McpError::internal_error(format!("db lookup failed: {err}"), None))?
+        .ok_or_else(|| {
+            McpError::invalid_params(format!("server '{server}' is not approved"), None)
+        })?;
+
+        let resolved = resolve_launch_command(&spec).map_err(|err| {
+            McpError::internal_error(format!("failed to resolve launcher: {err}"), None)
+        })?;
+        let cmd = build_tokio_command(&resolved, &spec.env);
+        let child = TokioChildProcess::new(cmd).map_err(|err| {
+            McpError::internal_error(format!("failed to spawn upstream '{server}': {err}"), None)
+        })?;
+        let running = ().serve(child).await.map_err(|err| {
+            McpError::internal_error(
+                format!("failed to initialize upstream '{server}': {err}"),
+                None,
+            )
+        })?;
+        let client = Arc::new(running);
+        *slot_guard = Some(Arc::clone(&client));
+        Ok(client)
+    }
+
+    async fn evict_if_same(&self, server: &ServerName, client: &Arc<UpstreamClient>) {
+        let slot = {
+            let guard = self.clients.lock().await;
+            guard.get(server).cloned()
+        };
+        if let Some(slot) = slot {
+            let mut slot_guard = slot.lock().await;
+            if slot_guard
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, client))
+            {
+                *slot_guard = None;
+            }
+        }
+    }
+
+    async fn shutdown_all(&self) {
+        let slots: Vec<ClientSlot> = {
+            let mut guard = self.clients.lock().await;
+            guard.drain().map(|(_, slot)| slot).collect()
+        };
+        for slot in slots {
+            let client = slot.lock().await.take();
+            if let Some(client) = client {
+                client.cancellation_token().cancel();
+                if let Ok(mut running) = Arc::try_unwrap(client) {
+                    let _ = running.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+                }
+            }
+        }
     }
 }
 
@@ -127,6 +166,10 @@ impl KalariServer {
             exposed_tools: Arc::new(exposed_tools),
             pool: Arc::new(UpstreamPool::default()),
         })
+    }
+    /// Shut down all lazily spawned upstream child processes cleanly.
+    pub async fn shutdown(&self) {
+        self.pool.shutdown_all().await;
     }
 }
 
@@ -212,29 +255,41 @@ impl ServerHandler for KalariServer {
             upstream_params = upstream_params.with_arguments(args);
         }
 
-        client.call_tool_once(upstream_params).await.map_err(|err| {
-            McpError::internal_error(
-                format!(
-                    "upstream tool '{}__{}' failed: {err}",
-                    entry.server_name, entry.original_tool_name
-                ),
-                None,
-            )
-        })
+        match client.call_tool_once(upstream_params).await {
+            Ok(resp) => Ok(resp),
+            Err(ServiceError::McpError(mcp_err)) => Err(mcp_err),
+            Err(err) => {
+                // Any non-McpError indicates a broken or closed upstream transport;
+                // evict immediately so the next call spawns a fresh upstream process.
+                self.pool.evict_if_same(&entry.server_name, &client).await;
+                client.cancellation_token().cancel();
+                Err(McpError::internal_error(
+                    format!(
+                        "upstream tool '{}__{}' failed: {err}",
+                        entry.server_name, entry.original_tool_name
+                    ),
+                    None,
+                ))
+            }
+        }
     }
 }
 
-/// Run `KalariServer` on process stdin/stdout until the client closes EOF.
+/// Run `KalariServer` on process stdin/stdout until the client closes EOF,
+/// then tear down all pooled upstream child processes.
 pub async fn serve_stdio(db_path: PathBuf) -> Result<(), ServerError> {
     let server = KalariServer::from_db_path(db_path)?;
+    let pool = Arc::clone(&server.pool);
     let running = server
         .serve(stdio())
         .await
         .map_err(|err| ServerError::Transport(err.to_string()))?;
-    running
+    let wait_res = running
         .waiting()
         .await
-        .map_err(|err| ServerError::Transport(err.to_string()))?;
+        .map_err(|err| ServerError::Transport(err.to_string()));
+    pool.shutdown_all().await;
+    wait_res?;
     Ok(())
 }
 

@@ -139,6 +139,9 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                             }),
                         )?;
                     }
+                    "crash_now" => {
+                        std::process::exit(1);
+                    }
                     other => {
                         send_error(req_id, -32602, &format!("unknown tool: {other}"))?;
                     }

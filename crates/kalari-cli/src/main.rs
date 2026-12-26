@@ -17,7 +17,7 @@ struct Cli {
 enum Commands {
     /// Run per-session Passthrough stdio MCP server.
     Serve {
-        /// Project root path recorded in audit events (defaults to current working directory).
+        /// Project root path (reserved for audit logging in upcoming slices).
         #[arg(long)]
         project: Option<PathBuf>,
 
@@ -27,44 +27,58 @@ enum Commands {
     },
 }
 
-fn resolve_db_path(explicit: Option<PathBuf>) -> PathBuf {
+fn resolve_db_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     if let Some(path) = explicit {
-        return path;
+        return Ok(path);
     }
     if let Some(env_path) = std::env::var_os("KALARI_DB_PATH")
         && !env_path.is_empty()
     {
-        return PathBuf::from(env_path);
+        return Ok(PathBuf::from(env_path));
     }
 
     #[cfg(windows)]
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
         && !local_app_data.is_empty()
     {
-        return PathBuf::from(local_app_data)
+        return Ok(PathBuf::from(local_app_data)
             .join("kalari")
-            .join("kalari.db");
+            .join("kalari.db"));
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("kalari")
+            .join("kalari.db"));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
             && !xdg.is_empty()
         {
-            return PathBuf::from(xdg).join("kalari").join("kalari.db");
+            return Ok(PathBuf::from(xdg).join("kalari").join("kalari.db"));
         }
         if let Some(home) = std::env::var_os("HOME")
             && !home.is_empty()
         {
-            return PathBuf::from(home)
+            return Ok(PathBuf::from(home)
                 .join(".local")
                 .join("share")
                 .join("kalari")
-                .join("kalari.db");
+                .join("kalari.db"));
         }
     }
 
-    PathBuf::from("kalari.db")
+    Err(
+        "could not determine Kalari database path from OS data directory; pass --db <path> or set KALARI_DB_PATH"
+            .to_string(),
+    )
 }
 
 #[tokio::main]
@@ -75,7 +89,13 @@ async fn main() -> ExitCode {
             project: _project,
             db,
         }) => {
-            let db_path = resolve_db_path(db);
+            let db_path = match resolve_db_path(db) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("kalari serve: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
             if let Some(parent) = db_path.parent()
                 && !parent.as_os_str().is_empty()
                 && let Err(err) = std::fs::create_dir_all(parent)
