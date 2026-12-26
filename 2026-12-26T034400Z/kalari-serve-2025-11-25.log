@@ -1,0 +1,12 @@
+>>> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"proof-2025","version":"1.0"}}}
+<<< {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"kalari","version":"0.1.0"}}}
+>>> {"jsonrpc":"2.0","method":"notifications/initialized"}
+>>> {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+<<< {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"fake-srv__echo","description":"Echo text","inputSchema":{"properties":{"text":{"type":"string"}},"type":"object"},"annotations":{"readOnlyHint":true}},{"name":"fake-srv__very_long_tool_name_exceeding_f_88b18d","description":"Long tool","inputSchema":{"properties":{"value":{"type":"string"}},"type":"object"}}]}}
+>>> {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"unknown__tool","arguments":{}}}
+<<< {"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"unknown tool: unknown__tool"}}
+>>> {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fake-srv__echo","arguments":{"text":"hello-2025-11-25"}}}
+<<< {"jsonrpc":"2.0","id":4,"result":{"content":[{"type":"text","text":"hello-2025-11-25"}]}}
+>>> {"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"fake-srv__very_long_tool_name_exceeding_f_88b18d","arguments":{"value":"roundtrip"}}}
+<<< {"jsonrpc":"2.0","id":5,"result":{"content":[{"type":"text","text":"long:roundtrip"}]}}
+# SUMMARY mode=2025-11-25 list_ms=59.73 spawns_after_list=0 spawns_after_invalid=0 spawns_after_first=1 spawns_after_second=1 exposed_long=fake-srv__very_long_tool_name_exceeding_f_88b18d (len=48)
