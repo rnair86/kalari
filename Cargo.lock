@@ -551,6 +551,11 @@ name = "kalari-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "kalari-core",
+ "kalari-mcp",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
