@@ -1,7 +1,7 @@
-use kalari_core::{ConfigSource, ServerLaunchSpec, ServerName};
+use kalari_core::{ServerLaunchSpec, ServerName};
 use kalari_mcp::naming::format_exposed_tool_name;
 use kalari_mcp::server::KalariServer;
-use kalari_storage::{Database, SqliteCatalogStore};
+use kalari_storage::{ConfigSource, Database, SqliteCatalogStore};
 use rmcp::ServiceExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -69,7 +69,7 @@ impl Session {
         }
         let server = KalariServer::from_store(
             Arc::new(SqliteCatalogStore::new(db_path)),
-            ConfigSource::open(dir.path().join("config.toml")).unwrap(),
+            Arc::new(ConfigSource::open(dir.path().join("config.toml")).unwrap()),
         )
         .unwrap();
         let (writer, server_rx) = tokio::io::duplex(64 * 1024);
