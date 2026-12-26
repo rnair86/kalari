@@ -1,0 +1,94 @@
+# Kalari
+
+Kalari is a lightweight local Rust runtime that sits between your coding agents (such as Claude Code and OpenCode) and your local MCP tool servers. It gives you one place to control tool permissions, protect API keys, catch silent tool changes, manage skills, and review local call history without needing Docker Desktop or a Node.js runtime for Kalari itself.
+
+```text
+Coding Agents (Claude Code, OpenCode)
+                |
+                v  (stdio JSON-RPC)
+         [ kalari serve ]
+         - Checks allow / ask / deny rules
+         - Prompts you for approval when needed
+         - Injects secrets from your OS keychain
+         - Detects changed commands or tool definitions
+         - Logs activity locally in SQLite
+                |
+                v  (started lazily on first tool call)
+     Local MCP Tool Servers (GitHub, Postgres, etc.)
+```
+
+## Why Kalari Exists
+
+When you connect several coding agents to local MCP servers, four problems show up quickly:
+
+1. **Scattered permissions**: Every agent has its own config file and approval rules.
+2. **Plaintext API keys**: Tokens often end up sitting in plain JSON files inside your project folders or backups.
+3. **Silent updates**: A tool server can change its launch command or tool definitions between runs without telling you.
+4. **Heavy startup**: Starting every tool server when an agent opens wastes memory and slows down startup.
+
+Kalari solves these in a single small binary that runs locally and works offline once your servers and skills are installed.
+
+## What Kalari Does
+
+- **Fast Passthrough proxy (`kalari serve`)**: Exposes your approved tools to coding agents under `<server>__<tool>` names. At startup, Kalari reads the tool list straight from a local SQLite database so zero upstream servers are started at boot. Each server is launched lazily only the first time one of its tools is actually called.
+- **Live permission rules (`config.toml`)**: Lets you set `allow`, `ask`, or `deny` rules per tool using simple wildcard patterns (for example `github__get_*`). `deny` always wins over `ask` and `allow`, and any tool without a matching rule defaults to `ask`. Rules reload automatically on every call without restarting your coding agent.
+- **In-agent approval prompts**: When a tool rule is `ask`, Kalari pauses and prompts you inside your coding agent showing the server, tool name, and full arguments. You must explicitly choose `approve` or `deny` (supporting both MCP `2025-xx` and `2026-07-28`), and Kalari rechecks your rules right before running the tool.
+- **OS keychain secret storage**: Moves API keys and tokens out of plaintext agent config files into your operating system's keychain. Kalari passes only a minimal environment to each tool server and scrubs known secrets out of error logs. If the keychain is locked or unavailable, Kalari fails closed instead of falling back to plaintext.
+- **Change detection and review (`kalari review`)**: Fingerprints every approved server launch command and every tool definition. If a command or tool schema changes later, Kalari holds it and blocks execution until you inspect the diff and approve or reject it.
+- **Safe process launching and limits**: Kalari never invokes a shell (`cmd.exe` or `sh`) when starting upstream servers, resolving Windows `npx` and `uvx` shims directly. It enforces startup and call timeouts, rejects oversized tool responses above 4 MiB, and cleans up child processes when a session ends.
+- **Version-pinned skills (`kalari skill` and `load_skill`)**: Installs agent skills from GitHub pinned to an exact commit, lets you review updates or roll back to earlier versions, and serves them to agents through a single built-in `load_skill` tool.
+- **Safe agent setup and restore (`kalari connect`, `kalari disconnect --restore`, `kalari doctor`)**: Connects Claude Code (`.mcp.json`) and OpenCode (`opencode.json`) project configs to Kalari with secret-scrubbed backups, warns you if any direct server entries are bypassing Kalari, and lets you cleanly restore your original setup without losing later hand edits.
+- **Local audit history (`kalari history`)**: Records every tool call, skill load, approval decision, latency, and outcome in a local SQLite database on your machine.
+
+> **Security note:** Kalari's permission rules are a practical guardrail, not an OS security boundary. A coding agent with unrestricted shell access runs as the same user on your machine.
+
+## Current Build Status (v1 Headless Runtime)
+
+Kalari v1 is being built in small vertical slices (a GPUI desktop app will follow after v1 is complete):
+
+| Area | Status |
+|---|---|
+| Workspace, SQLite WAL storage, advisory file locking, clean `kalari-storage` adapter | Done |
+| Passthrough `kalari serve` (`2025-xx` + `2026-07-28`), lazy upstream spawn, direct cross-OS shim launcher | Done |
+| Permission rule engine (`deny > ask > allow`) and live fail-closed `config.toml` reload | Done |
+| Dual-version `ask` elicitation approvals with pre-dispatch recheck | Planned (Slice S4) |
+| OS keychain secret injection and stderr/error redaction | Planned (Slice S5) |
+| Pre-spawn command hash and canonical tool-change detection (`kalari review`) | Planned (Slice S6) |
+| Startup/call timeouts, 4 MiB payload cap, and audit history (`kalari history`) | Planned (Slice S7) |
+| Interactive server onboarding (`kalari add`) | Planned (Slice S8) |
+| Version-pinned skills and `load_skill` tool | Planned (Slice S9) |
+| Agent adapters (`connect`, `disconnect --restore`, `doctor`) and 3-OS CI | Planned (Slice S10) |
+
+## Project Structure
+
+Kalari follows Clean Architecture so pure domain logic stays independent of local storage and CLI details:
+
+```text
+crates/
+  kalari-core      Pure domain types, port traits (CatalogStore, ConfigStore), config schema, permission rules
+  kalari-storage   Local adapters: SQLite WAL store, live config.toml loader, OS advisory file locking
+  kalari-mcp       MCP Passthrough server (rmcp), lazy upstream pool, direct cross-OS launcher
+  kalari-skills    Skill installer, commit pinning, path validation, rollback
+  kalari-cli       The `kalari` command-line binary (composition root)
+```
+
+## Building and Testing from Source
+
+Requires Rust 1.89 or newer (`cargo` and `rustc`).
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+To run the binary directly:
+
+```powershell
+cargo run -p kalari-cli -- --help
+```
+
+## Documentation & License
+
+- Full system design: [docs/design/kalari.md](docs/design/kalari.md)
+- License: MIT
