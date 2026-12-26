@@ -12,9 +12,9 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 kalari-mcp.workspace = true
+kalari-storage.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-kalari-core.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

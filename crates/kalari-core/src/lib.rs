@@ -1,7 +1,5 @@
-pub mod db;
-pub mod lock;
+pub mod ports;
 pub mod types;
 
-pub use db::{ApprovedToolRecord, Database};
-pub use lock::{AdvisoryLock, write_atomic};
-pub use types::{KalariError, Result, ServerLaunchSpec, ServerName};
+pub use ports::CatalogStore;
+pub use types::{ApprovedToolRecord, KalariError, Result, ServerLaunchSpec, ServerName};

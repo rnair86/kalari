@@ -1,4 +1,4 @@
-use kalari_core::Database;
+use kalari_storage::Database;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
