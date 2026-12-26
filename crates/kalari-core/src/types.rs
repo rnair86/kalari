@@ -10,8 +10,8 @@ pub enum KalariError {
     #[error("invalid server name '{0}': must match ^[a-z0-9-]+$ (no underscores or uppercase)")]
     InvalidServerName(String),
 
-    #[error("database error: {0}")]
-    Database(#[from] rusqlite::Error),
+    #[error("storage error: {0}")]
+    Storage(String),
 
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
@@ -20,7 +20,17 @@ pub enum KalariError {
     Json(#[from] serde_json::Error),
 }
 
-/// Deserialized launch specification stored in `approved_servers.approved_command_json`.
+/// An approved upstream tool stored in the catalog for Passthrough `tools/list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedToolRecord {
+    pub server_name: ServerName,
+    pub tool_name: String,
+    pub description: Option<String>,
+    pub schema_json: Option<String>,
+    pub annotations_json: Option<String>,
+}
+
+/// Deserialized launch specification stored for an approved MCP server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerLaunchSpec {
     pub command: String,

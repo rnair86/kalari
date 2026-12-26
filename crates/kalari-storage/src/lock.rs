@@ -1,4 +1,4 @@
-use crate::types::Result;
+use kalari_core::Result;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};

@@ -1,11 +1,13 @@
-use kalari_core::{Database, ServerLaunchSpec, ServerName};
+use kalari_core::{ServerLaunchSpec, ServerName};
 use kalari_mcp::MAX_EXPOSED_TOOL_NAME_LEN;
 use kalari_mcp::naming::format_exposed_tool_name;
 use kalari_mcp::server::KalariServer;
+use kalari_storage::{Database, SqliteCatalogStore};
 use rmcp::ServiceExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -76,7 +78,8 @@ async fn legacy_2025_lists_without_spawning_lazily_spawns_once_and_routes_trunca
     let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
     let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
 
-    let server = KalariServer::from_db_path(db_path.clone()).unwrap();
+    let server =
+        KalariServer::from_store(Arc::new(SqliteCatalogStore::new(db_path.clone()))).unwrap();
     let server_task = tokio::spawn(async move {
         let running = server.serve((server_rx, server_tx)).await.unwrap();
         let _ = running.waiting().await;
@@ -193,7 +196,8 @@ async fn stateless_2026_07_28_supports_discover_list_and_lazy_call() {
     let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
     let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
 
-    let server = KalariServer::from_db_path(db_path.clone()).unwrap();
+    let server =
+        KalariServer::from_store(Arc::new(SqliteCatalogStore::new(db_path.clone()))).unwrap();
     let server_task = tokio::spawn(async move {
         let running = server.serve((server_rx, server_tx)).await.unwrap();
         let _ = running.waiting().await;
@@ -284,7 +288,8 @@ async fn evicts_crashed_upstream_and_respawns_on_next_call() {
     let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
     let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
 
-    let server = KalariServer::from_db_path(db_path.clone()).unwrap();
+    let server =
+        KalariServer::from_store(Arc::new(SqliteCatalogStore::new(db_path.clone()))).unwrap();
     let server_for_shutdown = server.clone();
     let server_task = tokio::spawn(async move {
         let running = server.serve((server_rx, server_tx)).await.unwrap();
@@ -375,7 +380,8 @@ async fn concurrent_first_calls_spawn_once_and_held_server_returns_invalid_param
     let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
     let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
 
-    let server = KalariServer::from_db_path(db_path.clone()).unwrap();
+    let server =
+        KalariServer::from_store(Arc::new(SqliteCatalogStore::new(db_path.clone()))).unwrap();
     let server_for_shutdown = server.clone();
     let server_task = tokio::spawn(async move {
         let running = server.serve((server_rx, server_tx)).await.unwrap();
@@ -442,7 +448,8 @@ async fn concurrent_first_calls_spawn_once_and_held_server_returns_invalid_param
     let marker2 = dir.path().join("spawns2.log");
     let db_path2 = dir.path().join("kalari2.db");
     seed_db(&db_path2, &marker2);
-    let server2 = KalariServer::from_db_path(db_path2.clone()).unwrap();
+    let server2 =
+        KalariServer::from_store(Arc::new(SqliteCatalogStore::new(db_path2.clone()))).unwrap();
     Database::open(&db_path2)
         .unwrap()
         .connection()
@@ -518,7 +525,7 @@ async fn upstream_child_does_not_inherit_parent_canary_env() {
     let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
     let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
 
-    let server = KalariServer::from_db_path(db_path).unwrap();
+    let server = KalariServer::from_store(Arc::new(SqliteCatalogStore::new(db_path))).unwrap();
     let server_for_shutdown = server.clone();
     let server_task = tokio::spawn(async move {
         let running = server.serve((server_rx, server_tx)).await.unwrap();

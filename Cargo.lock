@@ -551,8 +551,8 @@ name = "kalari-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "kalari-core",
  "kalari-mcp",
+ "kalari-storage",
  "serde_json",
  "tempfile",
  "tokio",
@@ -562,10 +562,8 @@ dependencies = [
 name = "kalari-core"
 version = "0.1.0"
 dependencies = [
- "rusqlite",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror",
 ]
 
@@ -574,6 +572,7 @@ name = "kalari-mcp"
 version = "0.1.0"
 dependencies = [
  "kalari-core",
+ "kalari-storage",
  "rmcp",
  "serde_json",
  "sha2 0.10.9",
@@ -585,6 +584,16 @@ dependencies = [
 [[package]]
 name = "kalari-skills"
 version = "0.1.0"
+
+[[package]]
+name = "kalari-storage"
+version = "0.1.0"
+dependencies = [
+ "kalari-core",
+ "rusqlite",
+ "serde_json",
+ "tempfile",
+]
 
 [[package]]
 name = "libc"

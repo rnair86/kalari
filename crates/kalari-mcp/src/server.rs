@@ -4,7 +4,7 @@
 use crate::SUPPORTED_PROTOCOL_VERSIONS;
 use crate::launcher::{build_tokio_command, resolve_launch_command};
 use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
-use kalari_core::{Database, KalariError, ServerName};
+use kalari_core::{CatalogStore, KalariError, ServerName};
 use rmcp::{
     ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
     model::{
@@ -17,7 +17,6 @@ use rmcp::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -76,7 +75,7 @@ impl UpstreamPool {
     async fn get_or_spawn(
         &self,
         server: &ServerName,
-        db_path: &Path,
+        store: &Arc<dyn CatalogStore>,
     ) -> Result<Arc<UpstreamClient>, McpError> {
         let mut shutdown_rx = self.subscribe_shutdown();
         if *shutdown_rx.borrow() {
@@ -109,18 +108,18 @@ impl UpstreamPool {
             *slot_guard = None;
         }
 
-        let db_path = db_path.to_path_buf();
+        let store = Arc::clone(store);
         let server_name = server.clone();
-        let spec = tokio::task::spawn_blocking(move || {
-            let db = Database::open(&db_path)?;
-            db.get_approved_server_command(&server_name)
-        })
-        .await
-        .map_err(|err| McpError::internal_error(format!("db task failed: {err}"), None))?
-        .map_err(|err| McpError::internal_error(format!("db lookup failed: {err}"), None))?
-        .ok_or_else(|| {
-            McpError::invalid_params(format!("server '{server}' is not approved"), None)
-        })?;
+        let spec =
+            tokio::task::spawn_blocking(move || store.get_approved_server_command(&server_name))
+                .await
+                .map_err(|err| McpError::internal_error(format!("store task failed: {err}"), None))?
+                .map_err(|err| {
+                    McpError::internal_error(format!("store lookup failed: {err}"), None)
+                })?
+                .ok_or_else(|| {
+                    McpError::invalid_params(format!("server '{server}' is not approved"), None)
+                })?;
 
         let resolved = resolve_launch_command(&spec).map_err(|err| {
             McpError::internal_error(format!("failed to resolve launcher: {err}"), None)
@@ -188,20 +187,19 @@ impl UpstreamPool {
     }
 }
 
-/// Per-session Passthrough MCP server backed by SQLite `approved_tools`.
+/// Per-session Passthrough MCP server backed by a `CatalogStore`.
 #[derive(Clone)]
 pub struct KalariServer {
-    db_path: PathBuf,
+    store: Arc<dyn CatalogStore>,
     catalog: Arc<ToolCatalog>,
     exposed_tools: Arc<Vec<Tool>>,
     pool: Arc<UpstreamPool>,
 }
 
 impl KalariServer {
-    /// Load approved tools from `db_path` without spawning any upstream processes.
-    pub fn from_db_path(db_path: PathBuf) -> Result<Self, ServerError> {
-        let db = Database::open(&db_path)?;
-        let records = db.list_approved_tools()?;
+    /// Load approved tools from `store` without spawning any upstream processes.
+    pub fn from_store(store: Arc<dyn CatalogStore>) -> Result<Self, ServerError> {
+        let records = store.list_approved_tools()?;
         let catalog = ToolCatalog::from_approved_tools(records)?;
         let exposed_tools = catalog
             .entries()
@@ -209,7 +207,7 @@ impl KalariServer {
             .map(catalog_entry_to_tool)
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
-            db_path,
+            store,
             catalog: Arc::new(catalog),
             exposed_tools: Arc::new(exposed_tools),
             pool: Arc::new(UpstreamPool::default()),
@@ -295,7 +293,7 @@ impl ServerHandler for KalariServer {
 
         let client = self
             .pool
-            .get_or_spawn(&entry.server_name, &self.db_path)
+            .get_or_spawn(&entry.server_name, &self.store)
             .await?;
 
         let mut upstream_params = CallToolRequestParams::new(entry.original_tool_name.clone());
@@ -340,8 +338,8 @@ impl ServerHandler for KalariServer {
 
 /// Run `KalariServer` on process stdin/stdout until the client closes EOF,
 /// then tear down all pooled upstream child processes.
-pub async fn serve_stdio(db_path: PathBuf) -> Result<(), ServerError> {
-    let server = KalariServer::from_db_path(db_path)?;
+pub async fn serve_stdio(store: Arc<dyn CatalogStore>) -> Result<(), ServerError> {
+    let server = KalariServer::from_store(store)?;
     let pool = Arc::clone(&server.pool);
     let running = server
         .serve(stdio())
@@ -359,30 +357,54 @@ pub async fn serve_stdio(db_path: PathBuf) -> Result<(), ServerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
+    use kalari_core::{ApprovedToolRecord, Result as CoreResult, ServerLaunchSpec};
+
+    struct InMemoryCatalogStore {
+        tools: Vec<ApprovedToolRecord>,
+    }
+
+    impl CatalogStore for InMemoryCatalogStore {
+        fn list_approved_tools(&self) -> CoreResult<Vec<ApprovedToolRecord>> {
+            Ok(self.tools.clone())
+        }
+
+        fn get_approved_server_command(
+            &self,
+            _server: &ServerName,
+        ) -> CoreResult<Option<ServerLaunchSpec>> {
+            Ok(None)
+        }
+    }
 
     #[test]
-    fn from_db_path_rejects_corrupt_tool_schema_or_annotations_json() {
-        let dir = TempDir::new().unwrap();
-        let db_path = dir.path().join("bad_schema.db");
-        let db = Database::open(&db_path).unwrap();
-        db.connection()
-            .execute(
-                "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
-                 VALUES ('srv', 'h1', '{\"command\":\"srv\"}', 'approved', 100)",
-                [],
-            )
-            .unwrap();
-        db.connection()
-            .execute(
-                "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, status, approved_at)
-                 VALUES ('srv', 'broken', 't1', 'desc', '{not-json', 'approved', 100)",
-                [],
-            )
-            .unwrap();
-        drop(db);
+    fn from_store_loads_tools_from_pure_in_memory_store_without_sqlite() {
+        let store = Arc::new(InMemoryCatalogStore {
+            tools: vec![ApprovedToolRecord {
+                server_name: ServerName::parse("demo").unwrap(),
+                tool_name: "ping".to_string(),
+                description: Some("Ping tool".to_string()),
+                schema_json: Some("{\"type\":\"object\"}".to_string()),
+                annotations_json: Some("{\"readOnlyHint\":true}".to_string()),
+            }],
+        });
 
-        let err = KalariServer::from_db_path(db_path).err().unwrap();
+        let server = KalariServer::from_store(store).unwrap();
+        assert_eq!(server.exposed_tools.len(), 1);
+        assert_eq!(server.exposed_tools[0].name, "demo__ping");
+    }
+
+    #[test]
+    fn from_store_rejects_corrupt_tool_schema_or_annotations_json() {
+        let bad_schema = Arc::new(InMemoryCatalogStore {
+            tools: vec![ApprovedToolRecord {
+                server_name: ServerName::parse("srv").unwrap(),
+                tool_name: "broken".to_string(),
+                description: Some("desc".to_string()),
+                schema_json: Some("{not-json".to_string()),
+                annotations_json: None,
+            }],
+        });
+        let err = KalariServer::from_store(bad_schema).err().unwrap();
         assert!(matches!(
             err,
             ServerError::InvalidToolMetadata {
@@ -391,25 +413,16 @@ mod tests {
             }
         ));
 
-        let db_path2 = dir.path().join("bad_ann.db");
-        let db2 = Database::open(&db_path2).unwrap();
-        db2.connection()
-            .execute(
-                "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
-                 VALUES ('srv', 'h1', '{\"command\":\"srv\"}', 'approved', 100)",
-                [],
-            )
-            .unwrap();
-        db2.connection()
-            .execute(
-                "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
-                 VALUES ('srv', 'broken', 't1', 'desc', '{\"type\":\"object\"}', 'not-json', 'approved', 100)",
-                [],
-            )
-            .unwrap();
-        drop(db2);
-
-        let err2 = KalariServer::from_db_path(db_path2).err().unwrap();
+        let bad_ann = Arc::new(InMemoryCatalogStore {
+            tools: vec![ApprovedToolRecord {
+                server_name: ServerName::parse("srv").unwrap(),
+                tool_name: "broken".to_string(),
+                description: Some("desc".to_string()),
+                schema_json: Some("{\"type\":\"object\"}".to_string()),
+                annotations_json: Some("not-json".to_string()),
+            }],
+        });
+        let err2 = KalariServer::from_store(bad_ann).err().unwrap();
         assert!(matches!(
             err2,
             ServerError::InvalidToolMetadata {

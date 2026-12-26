@@ -151,7 +151,8 @@ flowchart LR
 ```
 
 ### Component Justification
-* **`kalari-core`:** Config parsing with advisory file locking (`kalari.lock`), canonical JSON + launch-command hashing, permission rules (`deny > ask > allow`), and SQLite WAL storage. Satisfies <= 15 ms p95 overhead and safe multi-session writes.
+* **`kalari-core`:** Pure domain types, storage ports (`CatalogStore`), config parsing, canonical JSON + launch-command hashing, and permission rules (`deny > ask > allow`) with zero SQLite or OS storage dependencies so future services (such as a Postgres-backed Kalari Enterprise) can depend on it directly.
+* **`kalari-storage`:** Local persistence adapters implementing `kalari-core` ports: SQLite WAL storage (`Database`, `SqliteCatalogStore`) and OS advisory file locking (`kalari.lock` + atomic replacement). Satisfies <= 15 ms p95 overhead and safe multi-session writes.
 * **`kalari-mcp`:** `rmcp`-based Passthrough server + `load_skill`, required-`decision` elicitation coordinator, lazy upstream client pool, secret redactor for `stderr`/errors, 4 MiB payload cap, and direct Windows/Unix process launcher with Job Object / process-group cleanup.
 * **`kalari-skills`:** Non-executing `npx skills add` / GitHub URL parser, commit-SHA fetcher, path-traversal validator, content-addressed store, and versioned diff/rollback manager.
 * **`kalari-cli`:** Single binary entry point (`serve`, `add`, `review`, `skill`, `connect`, `disconnect --restore`, `doctor`, `history`) and project-local adapters for Claude Code and OpenCode.

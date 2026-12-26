@@ -1,6 +1,8 @@
 use clap::{Parser, Subcommand};
+use kalari_storage::SqliteCatalogStore;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -106,7 +108,8 @@ async fn main() -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
-            if let Err(err) = kalari_mcp::server::serve_stdio(db_path).await {
+            let store = Arc::new(SqliteCatalogStore::new(db_path));
+            if let Err(err) = kalari_mcp::server::serve_stdio(store).await {
                 eprintln!("kalari serve: {err}");
                 return ExitCode::FAILURE;
             }
