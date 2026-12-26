@@ -497,3 +497,91 @@ async fn concurrent_first_calls_spawn_once_and_held_server_returns_invalid_param
     drop(w2);
     let _ = task2.await;
 }
+
+#[tokio::test]
+async fn upstream_child_does_not_inherit_parent_canary_env() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let marker_path = dir.path().join("spawns.log");
+    seed_db(&db_path, &marker_path);
+
+    let db = Database::open(&db_path).unwrap();
+    db.connection()
+        .execute(
+            "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, status, approved_at)
+             VALUES ('fake-srv', 'get_env', 't4', 'Reads env var', '{\"type\":\"object\"}', 'approved', 100)",
+            [],
+        )
+        .unwrap();
+    drop(db);
+
+    let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
+
+    let server = KalariServer::from_db_path(db_path).unwrap();
+    let server_for_shutdown = server.clone();
+    let server_task = tokio::spawn(async move {
+        let running = server.serve((server_rx, server_tx)).await.unwrap();
+        let _ = running.waiting().await;
+        server_for_shutdown.shutdown().await;
+    });
+
+    let mut writer = client_to_server;
+    let mut reader = BufReader::new(server_to_client);
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "env-test", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await;
+    let _ = recv_json(&mut reader).await;
+    send_json(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    // CARGO_PKG_NAME is always set in the parent `cargo test` process; it must not leak.
+    assert!(std::env::var("CARGO_PKG_NAME").is_ok());
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "fake-srv__get_env", "arguments": { "key": "CARGO_PKG_NAME" } }
+        }),
+    )
+    .await;
+    let env_resp = recv_json(&mut reader).await;
+    assert_eq!(env_resp["result"]["content"][0]["text"], "<unset>");
+
+    // Declared variable FAKE_MCP_SPAWN_MARKER must be present.
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "fake-srv__get_env", "arguments": { "key": "FAKE_MCP_SPAWN_MARKER" } }
+        }),
+    )
+    .await;
+    let declared_resp = recv_json(&mut reader).await;
+    assert_eq!(
+        declared_resp["result"]["content"][0]["text"],
+        marker_path.to_string_lossy().as_ref()
+    );
+
+    drop(writer);
+    let _ = server_task.await;
+}

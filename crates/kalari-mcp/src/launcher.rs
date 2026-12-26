@@ -32,11 +32,8 @@ pub enum LaunchError {
 
 const DISALLOWED_SHELLS: &[&str] = &[
     "cmd",
-    "cmd.exe",
     "powershell",
-    "powershell.exe",
     "pwsh",
-    "pwsh.exe",
     "sh",
     "bash",
     "zsh",
@@ -98,7 +95,10 @@ pub fn resolve_launch_command_in(
     }
 
     let file_name_lower = normalized_file_name_lower(raw_cmd);
-    if DISALLOWED_SHELLS.contains(&file_name_lower.as_str()) {
+    let shell_stem = file_name_lower
+        .strip_suffix(".exe")
+        .unwrap_or(&file_name_lower);
+    if DISALLOWED_SHELLS.contains(&shell_stem) {
         return Err(LaunchError::UnsupportedShellCommand(raw_cmd.to_string()));
     }
 
@@ -347,6 +347,8 @@ mod tests {
             ("C:\\Windows\\System32\\cmd.exe", true),
             ("powershell.exe", true),
             ("pwsh", false),
+            ("C:\\Program Files\\Git\\bin\\bash.exe", true),
+            ("sh.exe", true),
             ("/bin/sh", false),
             ("bash", false),
         ] {
@@ -376,14 +378,35 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, LaunchError::ShimResolutionFailed { .. }));
 
-        // Relative search path is ignored even if it points to a directory with uvx.exe.
-        let err_rel = resolve_launch_command_in(
-            &spec("uvx", &[]),
-            &[PathBuf::from(""), PathBuf::from(".")],
-            true,
-        )
-        .unwrap_err();
-        assert!(matches!(err_rel, LaunchError::ShimResolutionFailed { .. }));
+        // Create a real relative directory under cwd containing valid npx and uvx files;
+        // relative PATH entries must still be ignored.
+        let rel_dir = TempDir::new_in(env::current_dir().unwrap()).unwrap();
+        let rel_name = PathBuf::from(rel_dir.path().file_name().unwrap());
+        let rel_npx_cli = rel_dir
+            .path()
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npx-cli.js");
+        fs::create_dir_all(rel_npx_cli.parent().unwrap()).unwrap();
+        fs::write(rel_dir.path().join("node.exe"), b"").unwrap();
+        fs::write(&rel_npx_cli, b"").unwrap();
+        fs::write(rel_dir.path().join("uvx.exe"), b"").unwrap();
+
+        let err_rel_npx =
+            resolve_launch_command_in(&spec("npx", &[]), std::slice::from_ref(&rel_name), true)
+                .unwrap_err();
+        assert!(matches!(
+            err_rel_npx,
+            LaunchError::ShimResolutionFailed { .. }
+        ));
+
+        let err_rel_uvx =
+            resolve_launch_command_in(&spec("uvx", &[]), &[rel_name], true).unwrap_err();
+        assert!(matches!(
+            err_rel_uvx,
+            LaunchError::ShimResolutionFailed { .. }
+        ));
     }
 
     #[test]
@@ -403,9 +426,8 @@ mod tests {
                 .any(|(k, v)| *k == "DECLARED_VAR" && *v == Some(std::ffi::OsStr::new("ok")))
         );
         assert!(
-            !envs
-                .iter()
-                .any(|(k, _)| *k == "KALARI_UNRELATED_SECRET_CANARY")
+            !envs.iter().any(|(k, _)| *k == "CARGO_PKG_NAME"),
+            "inherited CARGO_PKG_NAME must not be propagated"
         );
     }
 

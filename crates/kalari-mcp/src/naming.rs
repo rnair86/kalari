@@ -150,12 +150,15 @@ mod tests {
 
     #[test]
     fn multibyte_utf8_name_truncates_safely_within_48_bytes() {
-        let srv = ServerName::parse("srv").unwrap();
-        // Each 'é' is 2 bytes; 25 of them = 50 bytes (> 48).
+        let srv = ServerName::parse("ab").unwrap();
+        // "ab__" is 4 bytes; each 'é' is 2 bytes, so byte 41 falls inside a 2-byte char
+        // (bytes 40..42) and must back up to byte 40 ("ab__" + 18 * 'é').
         let tool = "é".repeat(25);
         let exposed = format_exposed_tool_name(&srv, &tool);
+        let expected_prefix = format!("ab__{}_", "é".repeat(18));
+        assert!(exposed.starts_with(&expected_prefix));
+        assert_eq!(exposed.len(), expected_prefix.len() + 6);
         assert!(exposed.len() <= MAX_EXPOSED_TOOL_NAME_LEN);
-        assert!(exposed.starts_with("srv__"));
     }
 
     #[test]

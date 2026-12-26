@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinSet;
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -47,19 +48,44 @@ pub enum ServerError {
 type UpstreamClient = RunningService<RoleClient, ()>;
 type ClientSlot = Arc<Mutex<Option<Arc<UpstreamClient>>>>;
 
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+#[cfg(unix)]
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(7);
+#[cfg(not(unix))]
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
-#[derive(Default)]
 struct UpstreamPool {
     clients: Mutex<HashMap<ServerName, ClientSlot>>,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl Default for UpstreamPool {
+    fn default() -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            clients: Mutex::new(HashMap::new()),
+            shutdown_tx,
+        }
+    }
 }
 
 impl UpstreamPool {
+    fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
     async fn get_or_spawn(
         &self,
         server: &ServerName,
         db_path: &Path,
     ) -> Result<Arc<UpstreamClient>, McpError> {
+        let mut shutdown_rx = self.subscribe_shutdown();
+        if *shutdown_rx.borrow() {
+            return Err(McpError::internal_error(
+                "kalari serve is shutting down",
+                None,
+            ));
+        }
+
         let slot = {
             let mut guard = self.clients.lock().await;
             guard
@@ -68,11 +94,18 @@ impl UpstreamPool {
                 .clone()
         };
 
-        let mut slot_guard = slot.lock().await;
+        let mut slot_guard = tokio::select! {
+            guard = slot.lock() => guard,
+            _ = shutdown_rx.changed() => {
+                return Err(McpError::internal_error("kalari serve is shutting down", None));
+            }
+        };
+
         if let Some(existing) = slot_guard.as_ref() {
-            if !existing.is_closed() {
+            if !existing.is_closed() && !existing.is_transport_closed() {
                 return Ok(Arc::clone(existing));
             }
+            existing.cancellation_token().cancel();
             *slot_guard = None;
         }
 
@@ -96,12 +129,17 @@ impl UpstreamPool {
         let child = TokioChildProcess::new(cmd).map_err(|err| {
             McpError::internal_error(format!("failed to spawn upstream '{server}': {err}"), None)
         })?;
-        let running = ().serve(child).await.map_err(|err| {
-            McpError::internal_error(
-                format!("failed to initialize upstream '{server}': {err}"),
-                None,
-            )
-        })?;
+        let running = tokio::select! {
+            res = ().serve(child) => res.map_err(|err| {
+                McpError::internal_error(
+                    format!("failed to initialize upstream '{server}': {err}"),
+                    None,
+                )
+            })?,
+            _ = shutdown_rx.changed() => {
+                return Err(McpError::internal_error("kalari serve is shutting down", None));
+            }
+        };
         let client = Arc::new(running);
         *slot_guard = Some(Arc::clone(&client));
         Ok(client)
@@ -124,19 +162,29 @@ impl UpstreamPool {
     }
 
     async fn shutdown_all(&self) {
+        let _ = self.shutdown_tx.send(true);
         let slots: Vec<ClientSlot> = {
             let mut guard = self.clients.lock().await;
             guard.drain().map(|(_, slot)| slot).collect()
         };
+
+        let mut join_set = JoinSet::new();
         for slot in slots {
-            let client = slot.lock().await.take();
-            if let Some(client) = client {
-                client.cancellation_token().cancel();
-                if let Ok(mut running) = Arc::try_unwrap(client) {
-                    let _ = running.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+            join_set.spawn(async move {
+                let client = slot.lock().await.take();
+                if let Some(client) = client {
+                    client.cancellation_token().cancel();
+                    if let Ok(mut running) = Arc::try_unwrap(client) {
+                        let _ = running.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+                    }
                 }
-            }
+            });
         }
+
+        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT + Duration::from_secs(1), async {
+            while join_set.join_next().await.is_some() {}
+        })
+        .await;
     }
 }
 
@@ -255,12 +303,20 @@ impl ServerHandler for KalariServer {
             upstream_params = upstream_params.with_arguments(args);
         }
 
-        match client.call_tool_once(upstream_params).await {
+        let mut shutdown_rx = self.pool.subscribe_shutdown();
+        let call_result = tokio::select! {
+            res = client.call_tool_once(upstream_params) => res,
+            _ = shutdown_rx.changed() => {
+                return Err(McpError::internal_error("kalari serve is shutting down", None));
+            }
+        };
+
+        match call_result {
             Ok(resp) => Ok(resp),
             Err(ServiceError::McpError(mcp_err)) => Err(mcp_err),
-            Err(err) => {
-                // Any non-McpError indicates a broken or closed upstream transport;
-                // evict immediately so the next call spawns a fresh upstream process.
+            Err(err @ (ServiceError::TransportClosed | ServiceError::TransportSend(_))) => {
+                // Only evict and cancel when the transport itself broke; per-request
+                // decode/shape errors must not abort unrelated in-flight calls.
                 self.pool.evict_if_same(&entry.server_name, &client).await;
                 client.cancellation_token().cancel();
                 Err(McpError::internal_error(
@@ -271,6 +327,13 @@ impl ServerHandler for KalariServer {
                     None,
                 ))
             }
+            Err(err) => Err(McpError::internal_error(
+                format!(
+                    "upstream tool '{}__{}' failed: {err}",
+                    entry.server_name, entry.original_tool_name
+                ),
+                None,
+            )),
         }
     }
 }

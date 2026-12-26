@@ -142,6 +142,16 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                     "crash_now" => {
                         std::process::exit(1);
                     }
+                    "get_env" => {
+                        let key = args.get("key").and_then(Value::as_str).unwrap_or("");
+                        let val = std::env::var(key).unwrap_or_else(|_| "<unset>".to_string());
+                        send_result(
+                            req_id,
+                            json!({
+                                "content": [{ "type": "text", "text": val }]
+                            }),
+                        )?;
+                    }
                     other => {
                         send_error(req_id, -32602, &format!("unknown tool: {other}"))?;
                     }
@@ -181,6 +191,11 @@ fn main() -> io::Result<()> {
                 send_error(&Value::Null, -32700, &format!("parse error: {err}"))?;
             }
         }
+    }
+    if let Ok(ms_str) = std::env::var("FAKE_MCP_LINGER_ON_EOF_MS")
+        && let Ok(ms) = ms_str.parse::<u64>()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     Ok(())
 }
