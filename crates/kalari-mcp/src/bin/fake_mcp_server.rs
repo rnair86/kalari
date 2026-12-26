@@ -42,6 +42,13 @@ fn handle_request(msg: &Value) -> io::Result<()> {
 
     match method {
         "initialize" => {
+            if let Ok(gate) = std::env::var("FAKE_MCP_INIT_GATE") {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while !std::path::Path::new(&gate).exists() && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            }
             if let Some(req_id) = id {
                 let version = params
                     .get("protocolVersion")

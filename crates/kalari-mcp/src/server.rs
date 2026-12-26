@@ -4,7 +4,7 @@
 use crate::SUPPORTED_PROTOCOL_VERSIONS;
 use crate::launcher::{build_tokio_command, resolve_launch_command};
 use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
-use kalari_core::{CatalogStore, KalariError, ServerName};
+use kalari_core::{CatalogStore, ConfigSource, Effect, KalariError, ServerName, evaluate_rule};
 use rmcp::{
     ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
     model::{
@@ -191,6 +191,7 @@ impl UpstreamPool {
 #[derive(Clone)]
 pub struct KalariServer {
     store: Arc<dyn CatalogStore>,
+    config: Arc<ConfigSource>,
     catalog: Arc<ToolCatalog>,
     exposed_tools: Arc<Vec<Tool>>,
     pool: Arc<UpstreamPool>,
@@ -198,7 +199,10 @@ pub struct KalariServer {
 
 impl KalariServer {
     /// Load approved tools from `store` without spawning any upstream processes.
-    pub fn from_store(store: Arc<dyn CatalogStore>) -> Result<Self, ServerError> {
+    pub fn from_store(
+        store: Arc<dyn CatalogStore>,
+        config: ConfigSource,
+    ) -> Result<Self, ServerError> {
         let records = store.list_approved_tools()?;
         let catalog = ToolCatalog::from_approved_tools(records)?;
         let exposed_tools = catalog
@@ -208,15 +212,48 @@ impl KalariServer {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(Self {
             store,
+            config: Arc::new(config),
             catalog: Arc::new(catalog),
             exposed_tools: Arc::new(exposed_tools),
             pool: Arc::new(UpstreamPool::default()),
         })
     }
+
+    /// Refuse the call unless the rules in `config.toml` right now allow it.
+    async fn check_permission(&self, entry: &CatalogEntry) -> Result<(), McpError> {
+        let config = Arc::clone(&self.config);
+        let config = tokio::task::spawn_blocking(move || config.current())
+            .await
+            .map_err(|err| McpError::internal_error(format!("config task failed: {err}"), None))?
+            .map_err(|err| blocked("ERR_CONFIG_INVALID", err))?;
+
+        let original_name = entry.original_name();
+        match evaluate_rule(&original_name, &config.permissions) {
+            Effect::Allow => Ok(()),
+            Effect::Ask => Err(blocked(
+                "ERR_APPROVAL_REQUIRED",
+                format!(
+                    "'{original_name}' needs approval, which this version cannot request; ask the user to review its rule in config.toml, and do not change Kalari's config yourself"
+                ),
+            )),
+            Effect::Deny => Err(blocked(
+                "ERR_TOOL_DENIED",
+                format!("'{original_name}' is denied by a permission rule"),
+            )),
+        }
+    }
+
     /// Shut down all lazily spawned upstream child processes cleanly.
     pub async fn shutdown(&self) {
         self.pool.shutdown_all().await;
     }
+}
+
+fn blocked(code: &'static str, reason: impl std::fmt::Display) -> McpError {
+    McpError::invalid_request(
+        format!("{code}: {reason}"),
+        Some(serde_json::json!({ "code": code })),
+    )
 }
 
 fn catalog_entry_to_tool(entry: &CatalogEntry) -> Result<Tool, ServerError> {
@@ -290,11 +327,14 @@ impl ServerHandler for KalariServer {
         let entry = self.catalog.resolve(request.name.as_ref()).ok_or_else(|| {
             McpError::invalid_params(format!("unknown tool: {}", request.name), None)
         })?;
+        self.check_permission(entry).await?;
 
         let client = self
             .pool
             .get_or_spawn(&entry.server_name, &self.store)
             .await?;
+        // Starting the upstream can be slow, and the rules may have changed meanwhile.
+        self.check_permission(entry).await?;
 
         let mut upstream_params = CallToolRequestParams::new(entry.original_tool_name.clone());
         if let Some(args) = request.arguments {
@@ -338,8 +378,11 @@ impl ServerHandler for KalariServer {
 
 /// Run `KalariServer` on process stdin/stdout until the client closes EOF,
 /// then tear down all pooled upstream child processes.
-pub async fn serve_stdio(store: Arc<dyn CatalogStore>) -> Result<(), ServerError> {
-    let server = KalariServer::from_store(store)?;
+pub async fn serve_stdio(
+    store: Arc<dyn CatalogStore>,
+    config: ConfigSource,
+) -> Result<(), ServerError> {
+    let server = KalariServer::from_store(store, config)?;
     let pool = Arc::clone(&server.pool);
     let running = server
         .serve(stdio())
@@ -376,6 +419,10 @@ mod tests {
         }
     }
 
+    fn no_config() -> ConfigSource {
+        ConfigSource::open("nonexistent-kalari-config.toml").unwrap()
+    }
+
     #[test]
     fn from_store_loads_tools_from_pure_in_memory_store_without_sqlite() {
         let store = Arc::new(InMemoryCatalogStore {
@@ -388,7 +435,7 @@ mod tests {
             }],
         });
 
-        let server = KalariServer::from_store(store).unwrap();
+        let server = KalariServer::from_store(store, no_config()).unwrap();
         assert_eq!(server.exposed_tools.len(), 1);
         assert_eq!(server.exposed_tools[0].name, "demo__ping");
     }
@@ -404,7 +451,9 @@ mod tests {
                 annotations_json: None,
             }],
         });
-        let err = KalariServer::from_store(bad_schema).err().unwrap();
+        let err = KalariServer::from_store(bad_schema, no_config())
+            .err()
+            .unwrap();
         assert!(matches!(
             err,
             ServerError::InvalidToolMetadata {
@@ -422,7 +471,9 @@ mod tests {
                 annotations_json: Some("not-json".to_string()),
             }],
         });
-        let err2 = KalariServer::from_store(bad_ann).err().unwrap();
+        let err2 = KalariServer::from_store(bad_ann, no_config())
+            .err()
+            .unwrap();
         assert!(matches!(
             err2,
             ServerError::InvalidToolMetadata {

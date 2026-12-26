@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use kalari_core::ConfigSource;
 use kalari_storage::SqliteCatalogStore;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,6 +25,7 @@ enum Commands {
         project: Option<PathBuf>,
 
         /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        /// Permission rules are read from `config.toml` in the same directory.
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -108,8 +110,15 @@ async fn main() -> ExitCode {
                 );
                 return ExitCode::FAILURE;
             }
+            let config = match ConfigSource::open(db_path.with_file_name("config.toml")) {
+                Ok(config) => config,
+                Err(err) => {
+                    eprintln!("kalari serve: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
             let store = Arc::new(SqliteCatalogStore::new(db_path));
-            if let Err(err) = kalari_mcp::server::serve_stdio(store).await {
+            if let Err(err) = kalari_mcp::server::serve_stdio(store, config).await {
                 eprintln!("kalari serve: {err}");
                 return ExitCode::FAILURE;
             }

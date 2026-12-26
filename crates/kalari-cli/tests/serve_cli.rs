@@ -92,6 +92,11 @@ fn kalari_serve_tears_down_lingering_upstream_on_eof() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("kalari.db");
     let db = Database::open(&db_path).unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "version = 1\n[permissions]\ndefault = \"allow\"",
+    )
+    .unwrap();
 
     // Locate fake_mcp_server sibling binary built in the same target directory.
     let kalari_bin = std::path::PathBuf::from(env!("CARGO_BIN_EXE_kalari"));
@@ -193,5 +198,30 @@ fn kalari_serve_tears_down_lingering_upstream_on_eof() {
         elapsed < std::time::Duration::from_secs(10),
         "kalari serve took {:?} to exit on EOF (should tear down lingering upstream)",
         elapsed
+    );
+}
+
+#[test]
+fn kalari_serve_refuses_to_start_with_an_invalid_config_beside_the_database() {
+    let dir = TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("config.toml"),
+        "version = 1\n[permissions]\nrules = [{ match = \"demo__*\", effect = \"block\" }]",
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_kalari"))
+        .arg("serve")
+        .arg("--db")
+        .arg(dir.path().join("kalari.db"))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("config.toml") && stderr.contains("line 3") && stderr.contains("block"),
+        "{stderr}"
     );
 }

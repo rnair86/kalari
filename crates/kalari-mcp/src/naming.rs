@@ -54,6 +54,13 @@ pub struct CatalogEntry {
     pub annotations_json: Option<String>,
 }
 
+impl CatalogEntry {
+    /// The untruncated `<server>__<tool>` name that permission rules match.
+    pub fn original_name(&self) -> String {
+        format!("{}__{}", self.server_name, self.original_tool_name)
+    }
+}
+
 /// Bidirectional Passthrough catalog mapping exposed names back to
 /// `(server_name, original_tool_name)`.
 #[derive(Debug, Clone, Default)]
@@ -73,10 +80,7 @@ impl ToolCatalog {
                 let existing = &entries[existing_idx];
                 return Err(NamingError::ExposedNameCollision {
                     exposed_name,
-                    first_original: format!(
-                        "{}__{}",
-                        existing.server_name, existing.original_tool_name
-                    ),
+                    first_original: existing.original_name(),
                     second_original: format!("{}__{}", record.server_name, record.tool_name),
                 });
             }
