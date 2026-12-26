@@ -1,4 +1,6 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -6,8 +8,110 @@ use clap::Parser;
     version,
     about = "Lightweight local runtime for coding agent MCP tools and skills"
 )]
-struct Cli {}
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
 
-fn main() {
-    let _cli = Cli::parse();
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Run per-session Passthrough stdio MCP server.
+    Serve {
+        /// Project root path (reserved for audit logging in upcoming slices).
+        #[arg(long)]
+        project: Option<PathBuf>,
+
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+fn resolve_db_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(path) = explicit {
+        return Ok(path);
+    }
+    if let Some(env_path) = std::env::var_os("KALARI_DB_PATH")
+        && !env_path.is_empty()
+    {
+        return Ok(PathBuf::from(env_path));
+    }
+
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
+        && !local_app_data.is_empty()
+    {
+        return Ok(PathBuf::from(local_app_data)
+            .join("kalari")
+            .join("kalari.db"));
+    }
+
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("kalari")
+            .join("kalari.db"));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            && !xdg.is_empty()
+        {
+            return Ok(PathBuf::from(xdg).join("kalari").join("kalari.db"));
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return Ok(PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("kalari")
+                .join("kalari.db"));
+        }
+    }
+
+    Err(
+        "could not determine Kalari database path from OS data directory; pass --db <path> or set KALARI_DB_PATH"
+            .to_string(),
+    )
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match cli.command {
+        Some(Commands::Serve {
+            project: _project,
+            db,
+        }) => {
+            let db_path = match resolve_db_path(db) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("kalari serve: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if let Some(parent) = db_path.parent()
+                && !parent.as_os_str().is_empty()
+                && let Err(err) = std::fs::create_dir_all(parent)
+            {
+                eprintln!(
+                    "kalari serve: failed to create database directory '{}': {err}",
+                    parent.display()
+                );
+                return ExitCode::FAILURE;
+            }
+            if let Err(err) = kalari_mcp::server::serve_stdio(db_path).await {
+                eprintln!("kalari serve: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        None => ExitCode::SUCCESS,
+    }
 }

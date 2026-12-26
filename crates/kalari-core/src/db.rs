@@ -1,7 +1,17 @@
-use crate::types::Result;
-use rusqlite::Connection;
+use crate::types::{Result, ServerLaunchSpec, ServerName};
+use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 use std::time::Duration;
+
+/// An approved upstream tool loaded from SQLite for Passthrough `tools/list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovedToolRecord {
+    pub server_name: ServerName,
+    pub tool_name: String,
+    pub description: Option<String>,
+    pub schema_json: Option<String>,
+    pub annotations_json: Option<String>,
+}
 
 const SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS approved_servers (
@@ -106,6 +116,54 @@ impl Database {
     pub fn connection_mut(&mut self) -> &mut Connection {
         &mut self.conn
     }
+
+    /// Return all tools whose status is `approved` on servers whose status is `approved`,
+    /// ordered deterministically by `(server_name, tool_name)`.
+    pub fn list_approved_tools(&self) -> Result<Vec<ApprovedToolRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT t.server_name, t.tool_name, t.description, t.schema_json, t.annotations_json
+             FROM approved_tools t
+             INNER JOIN approved_servers s ON s.server_name = t.server_name
+             WHERE t.status = 'approved' AND s.status = 'approved'
+             ORDER BY t.server_name ASC, t.tool_name ASC",
+        )?;
+
+        let mut rows = stmt.query([])?;
+        let mut tools = Vec::new();
+        while let Some(row) = rows.next()? {
+            let raw_server: String = row.get(0)?;
+            tools.push(ApprovedToolRecord {
+                server_name: ServerName::parse(raw_server)?,
+                tool_name: row.get(1)?,
+                description: row.get(2)?,
+                schema_json: row.get(3)?,
+                annotations_json: row.get(4)?,
+            });
+        }
+        Ok(tools)
+    }
+
+    /// Return the approved launch command spec for `server`, or `None` if not approved/missing.
+    pub fn get_approved_server_command(
+        &self,
+        server: &ServerName,
+    ) -> Result<Option<ServerLaunchSpec>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT approved_command_json
+                 FROM approved_servers
+                 WHERE server_name = ?1 AND status = 'approved'",
+                [server.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        match raw {
+            Some(json_str) => Ok(Some(serde_json::from_str(&json_str)?)),
+            None => Ok(None),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -187,5 +245,87 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM activity_events", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, (workers * rows_per_worker) as i64);
+    }
+
+    #[test]
+    fn list_approved_tools_filters_to_approved_servers_and_tools_in_order() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.connection();
+
+        conn.execute(
+            "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
+             VALUES ('beta', 'h1', '{\"command\":\"beta-bin\"}', 'approved', 100),
+                    ('alpha', 'h2', '{\"command\":\"alpha-bin\"}', 'approved', 100),
+                    ('held-srv', 'h3', '{\"command\":\"held-bin\"}', 'changed_held', 100)",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
+             VALUES ('beta', 'zeta', 't1', 'Zeta tool', '{\"type\":\"object\"}', '{\"readOnlyHint\":true}', 'approved', 100),
+                    ('alpha', 'echo', 't2', 'Echo tool', '{\"type\":\"object\"}', NULL, 'approved', 100),
+                    ('alpha', 'pending_new', NULL, NULL, NULL, NULL, 'new_held', NULL),
+                    ('alpha', 'changed', 't3', 'Old', '{}', NULL, 'changed_held', 100),
+                    ('alpha', 'nope', 't4', 'Rejected', '{}', NULL, 'rejected', 100),
+                    ('held-srv', 'hidden', 't5', 'Hidden', '{}', NULL, 'approved', 100)",
+            [],
+        )
+        .unwrap();
+
+        let tools = db.list_approved_tools().unwrap();
+        let names: Vec<(&str, &str)> = tools
+            .iter()
+            .map(|t| (t.server_name.as_str(), t.tool_name.as_str()))
+            .collect();
+        assert_eq!(names, vec![("alpha", "echo"), ("beta", "zeta")]);
+        assert_eq!(tools[0].description.as_deref(), Some("Echo tool"));
+        assert_eq!(
+            tools[0].schema_json.as_deref(),
+            Some("{\"type\":\"object\"}")
+        );
+        assert_eq!(tools[0].annotations_json, None);
+        assert_eq!(
+            tools[1].annotations_json.as_deref(),
+            Some("{\"readOnlyHint\":true}")
+        );
+    }
+
+    #[test]
+    fn get_approved_server_command_returns_spec_or_none_or_json_error() {
+        let db = Database::open_in_memory().unwrap();
+        let conn = db.connection();
+
+        conn.execute(
+            "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
+             VALUES ('good', 'h1', '{\"command\":\"node\",\"args\":[\"srv.js\"],\"env\":{\"MODE\":\"test\"}}', 'approved', 100),
+                    ('held', 'h2', '{\"command\":\"node\"}', 'changed_held', 100),
+                    ('broken', 'h3', 'not-valid-json', 'approved', 100)",
+            [],
+        )
+        .unwrap();
+
+        let good = db
+            .get_approved_server_command(&crate::ServerName::parse("good").unwrap())
+            .unwrap()
+            .expect("approved server should return spec");
+        assert_eq!(good.command, "node");
+        assert_eq!(good.args, vec!["srv.js"]);
+        assert_eq!(good.env.get("MODE").map(String::as_str), Some("test"));
+
+        assert!(
+            db.get_approved_server_command(&crate::ServerName::parse("held").unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.get_approved_server_command(&crate::ServerName::parse("missing").unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            db.get_approved_server_command(&crate::ServerName::parse("broken").unwrap()),
+            Err(crate::KalariError::Json(_))
+        ));
     }
 }

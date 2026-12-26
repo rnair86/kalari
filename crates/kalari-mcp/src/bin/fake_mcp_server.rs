@@ -4,7 +4,10 @@
 //! non-protocol text to stdout.
 
 use serde_json::{Value, json};
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, Write};
+
+const LONG_TOOL_NAME: &str = "very_long_tool_name_exceeding_forty_eight_characters_total";
 
 fn send(payload: &Value) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
@@ -127,6 +130,28 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                             }),
                         )?;
                     }
+                    LONG_TOOL_NAME => {
+                        let value = args.get("value").and_then(Value::as_str).unwrap_or("");
+                        send_result(
+                            req_id,
+                            json!({
+                                "content": [{ "type": "text", "text": format!("long:{value}") }]
+                            }),
+                        )?;
+                    }
+                    "crash_now" => {
+                        std::process::exit(1);
+                    }
+                    "get_env" => {
+                        let key = args.get("key").and_then(Value::as_str).unwrap_or("");
+                        let val = std::env::var(key).unwrap_or_else(|_| "<unset>".to_string());
+                        send_result(
+                            req_id,
+                            json!({
+                                "content": [{ "type": "text", "text": val }]
+                            }),
+                        )?;
+                    }
                     other => {
                         send_error(req_id, -32602, &format!("unknown tool: {other}"))?;
                     }
@@ -144,6 +169,15 @@ fn handle_request(msg: &Value) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    if let Ok(marker_path) = std::env::var("FAKE_MCP_SPAWN_MARKER") {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(marker_path)?;
+        writeln!(f, "spawn")?;
+        f.flush()?;
+    }
+
     let stdin = io::stdin().lock();
     for line in stdin.lines() {
         let raw = line?;
@@ -157,6 +191,11 @@ fn main() -> io::Result<()> {
                 send_error(&Value::Null, -32700, &format!("parse error: {err}"))?;
             }
         }
+    }
+    if let Ok(ms_str) = std::env::var("FAKE_MCP_LINGER_ON_EOF_MS")
+        && let Ok(ms) = ms_str.parse::<u64>()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
     Ok(())
 }

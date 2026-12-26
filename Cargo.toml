@@ -15,8 +15,13 @@ rust-version = "1.89"
 
 [workspace.dependencies]
 clap = { version = "4.6", features = ["derive"] }
+kalari-core = { path = "crates/kalari-core" }
+kalari-mcp = { path = "crates/kalari-mcp" }
+rmcp = { version = "3.17", features = ["server", "client", "transport-io", "transport-child-process"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
 tempfile = "3.27"
 thiserror = "2.0"
+tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "io-std", "process", "sync", "time"] }
