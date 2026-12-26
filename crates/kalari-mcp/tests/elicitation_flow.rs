@@ -299,9 +299,24 @@ async fn v2025_cancelled_notification_aborts_in_flight_elicitation_without_spawn
         }))
         .await;
 
-    // A follow-up ping proves the server stayed responsive and did not dispatch the cancelled call.
+    // A follow-up ping confirms the cancellation was processed; sending a late
+    // approval for the cancelled elicitation must NOT dispatch upstream.
     let ping_resp = session.request("ping", json!({})).await;
     assert!(ping_resp.get("result").is_some(), "{ping_resp}");
+
+    session
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": elicit_req["id"],
+            "result": {
+                "action": "accept",
+                "content": { "decision": "approve" }
+            }
+        }))
+        .await;
+
+    let ping_after = session.request("ping", json!({})).await;
+    assert!(ping_after.get("result").is_some(), "{ping_after}");
     assert_eq!(session.spawn_count(), 0);
 }
 

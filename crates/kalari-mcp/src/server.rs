@@ -285,12 +285,7 @@ impl KalariServer {
             .supported_elicitation_modes()
             .contains(&ElicitationMode::Form)
         {
-            return Err(blocked(
-                "ERR_APPROVAL_REQUIRED",
-                format!(
-                    "'{original_name}' needs approval, but this client does not support form elicitation; ask the user to review its rule in config.toml, and do not change Kalari's config yourself"
-                ),
-            ));
+            return Err(unsupported_elicitation_error(&original_name));
         }
 
         let params = build_approval_form_params(
@@ -341,12 +336,7 @@ impl KalariServer {
                     .and_then(|caps| caps.elicitation)
                     .is_some_and(|elicit| elicit.supports_form());
                 if !supports_form {
-                    return Err(blocked(
-                        "ERR_APPROVAL_REQUIRED",
-                        format!(
-                            "'{original_name}' needs approval, but this client does not support form elicitation; ask the user to review its rule in config.toml, and do not change Kalari's config yourself"
-                        ),
-                    ));
+                    return Err(unsupported_elicitation_error(&original_name));
                 }
                 let state = self
                     .request_states
@@ -409,6 +399,15 @@ fn blocked(code: &'static str, reason: impl std::fmt::Display) -> McpError {
     McpError::invalid_request(
         format!("{code}: {reason}"),
         Some(serde_json::json!({ "code": code })),
+    )
+}
+
+fn unsupported_elicitation_error(original_name: &str) -> McpError {
+    blocked(
+        "ERR_APPROVAL_REQUIRED",
+        format!(
+            "'{original_name}' needs approval, but this client does not support form elicitation; ask the user to review its rule in config.toml, and do not change Kalari's config yourself"
+        ),
     )
 }
 
@@ -503,8 +502,6 @@ impl ServerHandler for KalariServer {
                     {
                         return Ok(CallToolResponse::InputRequired(input_required));
                     }
-                    // Recheck rules immediately after stateless approval verification, before spawning.
-                    self.recheck_before_dispatch(entry, true).await?;
                 } else {
                     self.request_v2025_approval(entry, request.arguments.as_ref(), &context)
                         .await?;

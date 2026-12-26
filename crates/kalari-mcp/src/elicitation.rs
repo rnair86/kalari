@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -172,7 +172,7 @@ struct RequestStatePayload {
     tool: String,
     args_hash: String,
     nonce: String,
-    expires_at: u64,
+    expires_at_ms: u64,
 }
 
 /// Ephemeral per-process HMAC-SHA256 signer and single-use nonce registry for
@@ -180,6 +180,7 @@ struct RequestStatePayload {
 pub struct RequestStateStore {
     key: [u8; 32],
     ttl: Duration,
+    origin: Instant,
     consumed_nonces: Mutex<HashMap<String, u64>>,
 }
 
@@ -191,32 +192,37 @@ impl RequestStateStore {
         Ok(Self {
             key,
             ttl,
+            origin: Instant::now(),
             consumed_nonces: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Mints a signed `requestState` token bound to `(server, tool, args_hash, nonce, expires_at)`.
-    pub fn mint(&self, server: &str, tool: &str, args_hash: &str) -> Result<String, &'static str> {
-        let now = now_unix_secs()?;
-        self.mint_at(server, tool, args_hash, now)
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    /// Mints a signed `requestState` token using an explicit Unix timestamp (seconds).
+    /// Mints a signed `requestState` token bound to `(server, tool, args_hash, nonce, expires_at_ms)`.
+    pub fn mint(&self, server: &str, tool: &str, args_hash: &str) -> Result<String, &'static str> {
+        self.mint_at(server, tool, args_hash, self.now_ms())
+    }
+
+    /// Mints a signed `requestState` token using an explicit monotonic timestamp (milliseconds).
     pub fn mint_at(
         &self,
         server: &str,
         tool: &str,
         args_hash: &str,
-        now_secs: u64,
+        now_ms: u64,
     ) -> Result<String, &'static str> {
         let mut nonce_bytes = [0u8; 16];
         getrandom::fill(&mut nonce_bytes).map_err(|_| "failed to generate requestState nonce")?;
+        let ttl_ms = u64::try_from(self.ttl.as_millis()).unwrap_or(u64::MAX);
         let payload = RequestStatePayload {
             server: server.to_string(),
             tool: tool.to_string(),
             args_hash: args_hash.to_string(),
             nonce: hex_encode(&nonce_bytes),
-            expires_at: now_secs.saturating_add(self.ttl.as_secs()),
+            expires_at_ms: now_ms.saturating_add(ttl_ms),
         };
         let payload_bytes =
             serde_json::to_vec(&payload).map_err(|_| "failed to serialize requestState")?;
@@ -239,18 +245,17 @@ impl RequestStateStore {
         tool: &str,
         args_hash: &str,
     ) -> Result<(), &'static str> {
-        let now = now_unix_secs()?;
-        self.verify_and_consume_at(token, server, tool, args_hash, now)
+        self.verify_and_consume_at(token, server, tool, args_hash, self.now_ms())
     }
 
-    /// Verifies and consumes a token using an explicit Unix timestamp (seconds).
+    /// Verifies and consumes a token using an explicit monotonic timestamp (milliseconds).
     pub fn verify_and_consume_at(
         &self,
         token: &str,
         server: &str,
         tool: &str,
         args_hash: &str,
-        now_secs: u64,
+        now_ms: u64,
     ) -> Result<(), &'static str> {
         let (encoded_payload, encoded_sig) = token
             .split_once('.')
@@ -274,7 +279,7 @@ impl RequestStateStore {
         let payload: RequestStatePayload = serde_json::from_slice(&payload_bytes)
             .map_err(|_| "invalid requestState payload JSON")?;
 
-        if now_secs >= payload.expires_at {
+        if now_ms >= payload.expires_at_ms {
             return Err("requestState has expired");
         }
         if payload.server != server || payload.tool != tool {
@@ -288,20 +293,13 @@ impl RequestStateStore {
             .consumed_nonces
             .lock()
             .map_err(|_| "requestState nonce store unavailable")?;
-        consumed.retain(|_, exp| *exp > now_secs);
+        consumed.retain(|_, exp| *exp > now_ms);
         if consumed.contains_key(&payload.nonce) {
             return Err("requestState nonce already consumed");
         }
-        consumed.insert(payload.nonce, payload.expires_at);
+        consumed.insert(payload.nonce, payload.expires_at_ms);
         Ok(())
     }
-}
-
-fn now_unix_secs() -> Result<u64, &'static str> {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .map_err(|_| "system clock is before UNIX epoch")
 }
 
 #[cfg(test)]
@@ -382,40 +380,40 @@ mod tests {
         let tampered_hash = canonical_args_hash(Some(&json_obj(json!({ "text": "evil" }))));
         assert!(
             store
-                .verify_and_consume_at(&token, "fake-srv", "echo", &tampered_hash, 1_010)
+                .verify_and_consume_at(&token, "fake-srv", "echo", &tampered_hash, 11_000)
                 .is_err()
         );
 
         // Wrong server or tool is rejected.
         assert!(
             store
-                .verify_and_consume_at(&token, "other-srv", "echo", &hash, 1_010)
+                .verify_and_consume_at(&token, "other-srv", "echo", &hash, 11_000)
                 .is_err()
         );
         assert!(
             store
-                .verify_and_consume_at(&token, "fake-srv", "other", &hash, 1_010)
+                .verify_and_consume_at(&token, "fake-srv", "other", &hash, 11_000)
                 .is_err()
         );
 
         // Expired token is rejected.
         assert!(
             store
-                .verify_and_consume_at(&token, "fake-srv", "echo", &hash, 1_060)
+                .verify_and_consume_at(&token, "fake-srv", "echo", &hash, 61_000)
                 .is_err()
         );
 
         // Valid token succeeds once.
         assert!(
             store
-                .verify_and_consume_at(&token, "fake-srv", "echo", &hash, 1_059)
+                .verify_and_consume_at(&token, "fake-srv", "echo", &hash, 60_999)
                 .is_ok()
         );
 
         // Replay of the same token is rejected.
         assert!(
             store
-                .verify_and_consume_at(&token, "fake-srv", "echo", &hash, 1_059)
+                .verify_and_consume_at(&token, "fake-srv", "echo", &hash, 60_999)
                 .is_err()
         );
 
