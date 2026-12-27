@@ -608,6 +608,18 @@ impl ServerHandler for KalariServer {
                 if let Some(entry) = resolved_after_refresh {
                     entry
                 } else {
+                    if let Some((server, tool)) = self
+                        .deps
+                        .drift
+                        .find_held_exposed_name(request.name.as_ref())
+                    {
+                        return Err(blocked(
+                            "TOOL_HELD_CHANGED",
+                            format!(
+                                "'{server}__{tool}' is held pending review due to a definition change; run 'kalari review {server}'"
+                            ),
+                        ));
+                    }
                     let store = Arc::clone(&self.deps.store);
                     let name = request.name.to_string();
                     let held = tokio::task::spawn_blocking(move || {

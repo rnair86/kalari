@@ -24,6 +24,7 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) exposed_tools: Vec<Tool>,
     pub(crate) held_tools: HashSet<(ServerName, String)>,
     pub(crate) missing_tools: HashSet<(ServerName, String)>,
+    pub(crate) verification_failed_servers: HashSet<ServerName>,
 }
 
 /// Runtime state shared between `KalariServer` and upstream `ClientHandler` callbacks.
@@ -41,6 +42,7 @@ impl DriftState {
                 exposed_tools,
                 held_tools: HashSet::new(),
                 missing_tools: HashSet::new(),
+                verification_failed_servers: HashSet::new(),
             })),
             client_peer: Arc::new(Mutex::new(None)),
         }
@@ -70,8 +72,22 @@ impl DriftState {
                 guard
                     .held_tools
                     .contains(&(server.clone(), tool_name.to_string()))
+                    || guard.verification_failed_servers.contains(server)
             })
             .unwrap_or(true)
+    }
+
+    pub(crate) fn find_held_exposed_name(
+        &self,
+        exposed_name: &str,
+    ) -> Option<(ServerName, String)> {
+        let guard = self.snapshot.read().ok()?;
+        for (server, tool) in &guard.held_tools {
+            if format_exposed_tool_name(server, tool) == exposed_name {
+                return Some((server.clone(), tool.clone()));
+            }
+        }
+        None
     }
 
     pub(crate) async fn set_client_peer(&self, peer: Peer<RoleServer>) {
@@ -86,6 +102,7 @@ impl DriftState {
 
     fn hold_all_for_server(&self, server: &ServerName) {
         if let Ok(mut snap) = self.snapshot.write() {
+            snap.verification_failed_servers.insert(server.clone());
             let to_hold: Vec<String> = snap
                 .catalog
                 .entries()
@@ -127,11 +144,14 @@ pub(crate) fn refresh_catalog_from_store(
         .map(|r| (r.server_name.clone(), r.tool_name.clone()))
         .collect();
 
-    // Clear holds for tools that have been newly approved in SQLite (except missing live tools).
+    // Clear holds only for tools approved in SQLite that are neither missing from
+    // the last live list nor belonging to a server whose live verification failed.
     let prev_held_len = snap.held_tools.len();
     let missing = snap.missing_tools.clone();
-    snap.held_tools
-        .retain(|key| !approved_keys.contains(key) || missing.contains(key));
+    let failed_servers = snap.verification_failed_servers.clone();
+    snap.held_tools.retain(|key| {
+        !approved_keys.contains(key) || missing.contains(key) || failed_servers.contains(&key.0)
+    });
     let holds_cleared = snap.held_tools.len() != prev_held_len;
 
     let filtered: Vec<_> = approved
@@ -140,6 +160,7 @@ pub(crate) fn refresh_catalog_from_store(
             !snap
                 .held_tools
                 .contains(&(r.server_name.clone(), r.tool_name.clone()))
+                && !snap.verification_failed_servers.contains(&r.server_name)
         })
         .collect();
 
@@ -471,9 +492,17 @@ pub(crate) async fn verify_upstream_tools(
             .filter(|(s, _)| s == &server_clone)
             .map(|(_, t)| t.clone())
             .collect();
+        let prev_server_missing: HashSet<String> = snap
+            .missing_tools
+            .iter()
+            .filter(|(s, _)| s == &server_clone)
+            .map(|(_, t)| t.clone())
+            .collect();
+        let was_failed = snap.verification_failed_servers.remove(&server_clone);
         let held_set_changed = prev_server_held != server_held;
+        let missing_set_changed = prev_server_missing != server_missing;
 
-        if changed || held_set_changed {
+        if changed || held_set_changed || missing_set_changed || was_failed {
             snap.held_tools.retain(|(s, _)| s != &server_clone);
             snap.missing_tools.retain(|(s, _)| s != &server_clone);
             for name in &server_held {
@@ -493,6 +522,7 @@ pub(crate) async fn verify_upstream_tools(
                     !snap
                         .held_tools
                         .contains(&(r.server_name.clone(), r.tool_name.clone()))
+                        && !snap.verification_failed_servers.contains(&r.server_name)
                 })
                 .collect();
             let new_catalog =
@@ -514,7 +544,7 @@ pub(crate) async fn verify_upstream_tools(
             snap.exposed_tools = new_exposed;
         }
 
-        Ok(changed || held_set_changed)
+        Ok(changed || held_set_changed || missing_set_changed || was_failed)
     })
     .await
     .map_err(|err| {

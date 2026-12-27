@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const LONG_TOOL_NAME: &str = "very_long_tool_name_exceeding_forty_eight_characters_total";
 
 static TOOL_MUTATED: AtomicBool = AtomicBool::new(false);
+static FAIL_TOOLS_LIST: AtomicBool = AtomicBool::new(false);
 
 fn send(payload: &Value) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
@@ -96,7 +97,9 @@ fn handle_request(msg: &Value) -> io::Result<()> {
         }
         "tools/list" => {
             if let Some(req_id) = id {
-                if std::env::var_os("FAKE_MCP_FAIL_TOOLS_LIST").is_some() {
+                if std::env::var_os("FAKE_MCP_FAIL_TOOLS_LIST").is_some()
+                    || FAIL_TOOLS_LIST.load(Ordering::SeqCst)
+                {
                     let key = leaked_key();
                     return send_error(req_id, -32000, &format!("tools/list failed with {key}"));
                 }
@@ -225,7 +228,13 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                                 "content": [{ "type": "text", "text": text }]
                             }),
                         )?;
-                        if text == "__mutate__"
+                        if text == "__fail_list__" {
+                            FAIL_TOOLS_LIST.store(true, Ordering::SeqCst);
+                            send(&json!({
+                                "jsonrpc": "2.0",
+                                "method": "notifications/tools/list_changed"
+                            }))?;
+                        } else if text == "__mutate__"
                             || std::env::var_os("FAKE_MCP_MUTATE_ON_CALL").is_some()
                         {
                             TOOL_MUTATED.store(true, Ordering::SeqCst);

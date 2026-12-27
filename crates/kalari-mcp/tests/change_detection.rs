@@ -803,3 +803,138 @@ async fn initial_tools_list_error_redacts_keychain_secret() {
     drop(w);
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn notification_tools_list_error_redacts_secret_and_stays_held_after_refresh() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let config_path = dir.path().join("config.toml");
+    let marker_path = dir.path().join("spawns.log");
+    seed_server(&db_path, &marker_path, &[], true);
+    std::fs::write(
+        &config_path,
+        "version = 1\n[permissions]\ndefault = \"allow\"",
+    )
+    .unwrap();
+
+    let canary = "canary-notify-secret-42z";
+    let secrets = Arc::new(CountingSecretStore {
+        reads: Arc::new(AtomicUsize::new(0)),
+        value: canary.to_string(),
+    });
+    let stderr_lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink_lines = Arc::clone(&stderr_lines);
+    let server = KalariServer::from_store(
+        Arc::new(SqliteCatalogStore::new(db_path.clone())),
+        Arc::new(ConfigSource::open(config_path).unwrap()),
+    )
+    .unwrap()
+    .with_secret_store(secrets)
+    .with_stderr_sink(Arc::new(move |line: &str| {
+        sink_lines.lock().unwrap().push(line.to_string());
+    }));
+
+    let (mut w, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, client_rx) = tokio::io::duplex(64 * 1024);
+    let mut r = BufReader::new(client_rx);
+    let handle = tokio::spawn(async move {
+        let running = server.serve((server_rx, server_tx)).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "notify-err-test", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await;
+    let _ = recv_response(&mut r, 1).await;
+    send_json(
+        &mut w,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    // Trigger a list_changed notification whose subsequent tools/list fails with the secret.
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "__fail_list__" } }
+        }),
+    )
+    .await;
+    let (first_resp, _) = recv_response(&mut r, 2).await;
+    assert_eq!(first_resp["result"]["content"][0]["text"], "__fail_list__");
+
+    // Wait for KalariServer to emit notifications/tools/list_changed after holding demo's tools.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_notification = false;
+    while !saw_notification {
+        let msg = tokio::time::timeout(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            recv_json(&mut r),
+        )
+        .await
+        .expect("timed out waiting for notifications/tools/list_changed after failure");
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+            saw_notification = true;
+        }
+    }
+
+    let logs = stderr_lines.lock().unwrap().join("\n");
+    assert!(
+        !logs.contains(canary),
+        "secret leaked in notification stderr log: {logs}"
+    );
+    assert!(
+        logs.contains("[REDACTED]"),
+        "expected [REDACTED] in notification stderr log: {logs}"
+    );
+
+    // Subsequent tools/list triggers refresh_catalog_from_store and MUST keep demo__echo held.
+    send_json(
+        &mut w,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let (list_resp, _) = recv_response(&mut r, 3).await;
+    assert!(
+        list_resp["result"]["tools"].as_array().unwrap().is_empty(),
+        "verification-failure hold must not be cleared by catalog refresh: {list_resp}"
+    );
+
+    // Calling demo__echo must remain blocked with TOOL_HELD_CHANGED.
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "blocked" } }
+        }),
+    )
+    .await;
+    let (blocked_resp, _) = recv_response(&mut r, 4).await;
+    assert_eq!(blocked_resp["error"]["code"], -32600);
+    assert!(
+        blocked_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("TOOL_HELD_CHANGED"),
+        "expected TOOL_HELD_CHANGED while verification failed, got {blocked_resp}"
+    );
+
+    drop(w);
+    let _ = handle.await;
+}
