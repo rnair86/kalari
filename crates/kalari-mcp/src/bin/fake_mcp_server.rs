@@ -35,6 +35,10 @@ fn send_error(id: &Value, code: i64, message: &str) -> io::Result<()> {
     }))
 }
 
+fn leaked_key() -> String {
+    std::env::var("API_KEY").unwrap_or_default()
+}
+
 fn handle_request(msg: &Value) -> io::Result<()> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let id = msg.get("id");
@@ -48,6 +52,16 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                 {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 }
+            }
+            if std::env::var_os("FAKE_MCP_FAIL_INIT").is_some()
+                && let Some(req_id) = id
+            {
+                let key = leaked_key();
+                for step in 1..=15 {
+                    eprintln!("startup step {step}");
+                }
+                eprintln!("starting with key {key}");
+                return send_error(req_id, -32000, &format!("bad key {key}"));
             }
             if let Some(req_id) = id {
                 let version = params
@@ -148,6 +162,39 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                     }
                     "crash_now" => {
                         std::process::exit(1);
+                    }
+                    "get_args" => {
+                        let argv: Vec<String> = std::env::args().skip(1).collect();
+                        send_result(
+                            req_id,
+                            json!({ "content": [{ "type": "text", "text": argv.join(" ") }] }),
+                        )?;
+                    }
+                    "leak" => {
+                        let key = leaked_key();
+                        match args.get("mode").and_then(Value::as_str) {
+                            Some("result") => send_result(
+                                req_id,
+                                json!({
+                                    "content": [{ "type": "text", "text": format!("denied for {key}") }],
+                                    "structuredContent": { "key": key },
+                                    "isError": true
+                                }),
+                            )?,
+                            Some("crash") => {
+                                eprintln!("crashing with key {key}");
+                                std::process::exit(1);
+                            }
+                            _ => send(&json!({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {
+                                    "code": -32000,
+                                    "message": format!("rejected {key}"),
+                                    "data": { "key": key }
+                                }
+                            }))?,
+                        }
                     }
                     "get_env" => {
                         let key = args.get("key").and_then(Value::as_str).unwrap_or("");

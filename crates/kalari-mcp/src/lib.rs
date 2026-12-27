@@ -1,7 +1,11 @@
 pub mod elicitation;
 pub mod launcher;
 pub mod naming;
+pub mod redactor;
 pub mod server;
+mod stderr;
+
+pub use stderr::StderrSink;
 
 use rmcp::model::ProtocolVersion;
 
