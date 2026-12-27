@@ -1,0 +1,441 @@
+//! Integration tests for S6: pre-spawn launch_hash verification, canonical
+//! tool change detection on connect and `notifications/tools/list_changed`.
+
+use kalari_core::{
+    KalariError, SecretRef, SecretStore, ServerLaunchSpec, ServerName, ServerStatus, ToolStatus,
+    launch_command_hash, tool_canonical_hash,
+};
+use kalari_mcp::server::KalariServer;
+use kalari_storage::{ConfigSource, Database, SqliteCatalogStore};
+use rmcp::ServiceExt;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+
+struct CountingSecretStore {
+    reads: Arc<AtomicUsize>,
+    value: String,
+}
+
+impl SecretStore for CountingSecretStore {
+    fn get(&self, _reference: &SecretRef) -> Result<Option<String>, KalariError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(Some(self.value.clone()))
+    }
+
+    fn set(&self, _reference: &SecretRef, _value: &str) -> Result<(), KalariError> {
+        Ok(())
+    }
+
+    fn delete(&self, _reference: &SecretRef) -> Result<(), KalariError> {
+        Ok(())
+    }
+}
+
+fn echo_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": { "text": { "type": "string" } },
+        "required": ["text"]
+    })
+}
+
+fn echo_annotations() -> Value {
+    json!({ "readOnlyHint": true, "destructiveHint": false })
+}
+
+fn seed_server(
+    db_path: &Path,
+    marker_path: &Path,
+    extra_env: &[(&str, &str)],
+    with_secret_ref: bool,
+) -> (ServerLaunchSpec, String) {
+    let mut env = BTreeMap::from([(
+        "FAKE_MCP_SPAWN_MARKER".to_string(),
+        marker_path.to_string_lossy().into_owned(),
+    )]);
+    if with_secret_ref {
+        env.insert("API_KEY".to_string(), "keychain:demo/API_KEY".to_string());
+    }
+    for (k, v) in extra_env {
+        env.insert((*k).to_string(), (*v).to_string());
+    }
+
+    let spec = ServerLaunchSpec {
+        command: env!("CARGO_BIN_EXE_fake_mcp_server").to_string(),
+        args: Vec::new(),
+        env,
+    };
+    let lhash = launch_command_hash(&spec.command, &spec.args);
+    let schema = echo_schema();
+    let ann = echo_annotations();
+    let echo_hash = tool_canonical_hash(
+        "echo",
+        Some("Echoes input text back to the caller."),
+        Some(&schema),
+        Some(&ann),
+    );
+
+    let db = Database::open(db_path).unwrap();
+    db.connection()
+        .execute(
+            "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
+             VALUES ('demo', ?1, ?2, 'approved', 100)",
+            [&lhash, &serde_json::to_string(&spec).unwrap()],
+        )
+        .unwrap();
+    db.connection()
+        .execute(
+            "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
+             VALUES ('demo', 'echo', ?1, 'Echoes input text back to the caller.', ?2, ?3, 'approved', 100)",
+            [&echo_hash, &schema.to_string(), &ann.to_string()],
+        )
+        .unwrap();
+    (spec, lhash)
+}
+
+fn spawn_count(marker_path: &Path) -> usize {
+    std::fs::read_to_string(marker_path)
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
+async fn send_json(writer: &mut DuplexStream, msg: &Value) {
+    let mut line = serde_json::to_string(msg).unwrap();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+}
+
+async fn recv_json(reader: &mut BufReader<DuplexStream>) -> Value {
+    let mut line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+        .await
+        .expect("timed out waiting for MCP message")
+        .unwrap();
+    assert!(n > 0, "unexpected EOF from KalariServer");
+    serde_json::from_str(line.trim()).unwrap()
+}
+
+async fn recv_response(
+    reader: &mut BufReader<DuplexStream>,
+    expected_id: u64,
+) -> (Value, Vec<Value>) {
+    let mut notifications = Vec::new();
+    loop {
+        let msg = recv_json(reader).await;
+        if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
+            return (msg, notifications);
+        }
+        notifications.push(msg);
+    }
+}
+
+async fn start_session(
+    db_path: &Path,
+    config_path: &Path,
+    secrets: Arc<dyn SecretStore>,
+) -> (
+    DuplexStream,
+    BufReader<DuplexStream>,
+    tokio::task::JoinHandle<()>,
+) {
+    let server = KalariServer::from_store(
+        Arc::new(SqliteCatalogStore::new(db_path.to_path_buf())),
+        Arc::new(ConfigSource::open(config_path.to_path_buf()).unwrap()),
+    )
+    .unwrap()
+    .with_secret_store(secrets);
+
+    let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
+    let handle = tokio::spawn(async move {
+        let running = server.serve((server_rx, server_tx)).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    let mut w = client_to_server;
+    let mut r = BufReader::new(server_to_client);
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "change-detection-test", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await;
+    let _ = recv_response(&mut r, 1).await;
+    send_json(
+        &mut w,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+    (w, r, handle)
+}
+
+#[tokio::test]
+async fn altered_config_command_blocks_before_keychain_and_spawn() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let config_path = dir.path().join("config.toml");
+    let marker_path = dir.path().join("spawns.log");
+    seed_server(&db_path, &marker_path, &[], true);
+
+    std::fs::write(
+        &config_path,
+        r#"
+version = 1
+[permissions]
+default = "allow"
+
+[servers.demo]
+command = "tampered-binary"
+args = ["--evil"]
+[servers.demo.env]
+API_KEY = "keychain:demo/API_KEY"
+"#,
+    )
+    .unwrap();
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let secrets = Arc::new(CountingSecretStore {
+        reads: Arc::clone(&reads),
+        value: "super-secret".to_string(),
+    });
+
+    let (mut w, mut r, handle) = start_session(&db_path, &config_path, secrets).await;
+
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "hi" } }
+        }),
+    )
+    .await;
+    let (resp, _) = recv_response(&mut r, 2).await;
+    assert_eq!(resp["error"]["code"], -32600);
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SERVER_COMMAND_CHANGED"),
+        "expected SERVER_COMMAND_CHANGED, got {resp}"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 0, "must not read keychain");
+    assert_eq!(spawn_count(&marker_path), 0, "must not spawn upstream");
+
+    let db = Database::open(&db_path).unwrap();
+    let rec = db
+        .get_approved_server(&ServerName::parse("demo").unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(rec.status, ServerStatus::ChangedHeld);
+    assert_eq!(
+        rec.pending_hash.as_deref(),
+        Some(launch_command_hash("tampered-binary", &["--evil".to_string()]).as_str())
+    );
+    let pending_spec: ServerLaunchSpec =
+        serde_json::from_str(rec.pending_command_json.as_deref().unwrap()).unwrap();
+    assert_eq!(pending_spec.command, "tampered-binary");
+    assert_eq!(pending_spec.args, vec!["--evil"]);
+
+    // Subsequent call against already-held server must also skip keychain and spawn.
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "again" } }
+        }),
+    )
+    .await;
+    let (resp2, _) = recv_response(&mut r, 3).await;
+    assert!(
+        resp2["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SERVER_COMMAND_CHANGED")
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(spawn_count(&marker_path), 0);
+
+    drop(w);
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn reordered_schema_keys_produce_zero_false_positives() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let config_path = dir.path().join("config.toml");
+    let marker_path = dir.path().join("spawns.log");
+    seed_server(
+        &db_path,
+        &marker_path,
+        &[("FAKE_MCP_REORDER_ECHO_SCHEMA", "1")],
+        false,
+    );
+    std::fs::write(
+        &config_path,
+        "version = 1\n[permissions]\ndefault = \"allow\"",
+    )
+    .unwrap();
+
+    let secrets = Arc::new(CountingSecretStore {
+        reads: Arc::new(AtomicUsize::new(0)),
+        value: String::new(),
+    });
+    let (mut w, mut r, handle) = start_session(&db_path, &config_path, secrets).await;
+
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "clean" } }
+        }),
+    )
+    .await;
+    let (resp, _) = recv_response(&mut r, 2).await;
+    assert_eq!(resp["result"]["content"][0]["text"], "clean");
+
+    let db = Database::open(&db_path).unwrap();
+    let tools = db
+        .list_server_tools(&ServerName::parse("demo").unwrap())
+        .unwrap();
+    assert_eq!(tools[0].tool_name, "echo");
+    assert_eq!(tools[0].status, ToolStatus::Approved);
+
+    drop(w);
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn mid_session_tool_mutation_holds_tool_excludes_from_list_and_blocks_calls() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let config_path = dir.path().join("config.toml");
+    let marker_path = dir.path().join("spawns.log");
+    seed_server(
+        &db_path,
+        &marker_path,
+        &[("FAKE_MCP_EXTRA_TOOL", "1")],
+        false,
+    );
+    std::fs::write(
+        &config_path,
+        "version = 1\n[permissions]\ndefault = \"allow\"",
+    )
+    .unwrap();
+
+    let secrets = Arc::new(CountingSecretStore {
+        reads: Arc::new(AtomicUsize::new(0)),
+        value: String::new(),
+    });
+    let (mut w, mut r, handle) = start_session(&db_path, &config_path, secrets).await;
+
+    // Trigger mutation on echo; fake server emits notifications/tools/list_changed afterward.
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "__mutate__" } }
+        }),
+    )
+    .await;
+    let (first_resp, _) = recv_response(&mut r, 2).await;
+    assert_eq!(first_resp["result"]["content"][0]["text"], "__mutate__");
+
+    // Wait for KalariServer to process the upstream notification and mark echo as changed_held.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let db = Database::open(&db_path).unwrap();
+        let pending = db
+            .list_pending_tools(Some(&ServerName::parse("demo").unwrap()))
+            .unwrap();
+        if pending
+            .iter()
+            .any(|t| t.tool_name == "echo" && t.status == ToolStatus::ChangedHeld)
+        {
+            let echo = pending.iter().find(|t| t.tool_name == "echo").unwrap();
+            assert!(
+                echo.pending_description
+                    .as_deref()
+                    .unwrap()
+                    .contains("MUTATED")
+            );
+            assert!(
+                pending
+                    .iter()
+                    .any(|t| t.tool_name == "surprise_tool" && t.status == ToolStatus::NewHeld),
+                "unseen tool should be recorded as new_held"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for echo to transition to changed_held"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // tools/list must now exclude held tools (both echo and surprise_tool).
+    send_json(
+        &mut w,
+        &json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let (list_resp, _) = recv_response(&mut r, 3).await;
+    let names: Vec<&str> = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.is_empty(),
+        "expected held tools excluded, got {names:?}"
+    );
+
+    // Calling demo__echo directly must fail with TOOL_HELD_CHANGED.
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "blocked" } }
+        }),
+    )
+    .await;
+    let (blocked_resp, _) = recv_response(&mut r, 4).await;
+    assert_eq!(blocked_resp["error"]["code"], -32600);
+    assert!(
+        blocked_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("TOOL_HELD_CHANGED"),
+        "expected TOOL_HELD_CHANGED, got {blocked_resp}"
+    );
+
+    drop(w);
+    let _ = handle.await;
+}

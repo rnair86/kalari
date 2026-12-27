@@ -117,18 +117,31 @@ fn kalari_serve_tears_down_lingering_upstream_on_eof() {
     })
     .to_string();
 
+    let lhash = kalari_core::launch_command_hash(&fake_bin.to_string_lossy(), &[]);
     db.connection()
         .execute(
             "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
-             VALUES ('linger', 'h1', ?1, 'approved', 100)",
-            [spec_json],
+             VALUES ('linger', ?1, ?2, 'approved', 100)",
+            [&lhash, &spec_json],
         )
         .unwrap();
+    let echo_schema = json!({
+        "type": "object",
+        "properties": { "text": { "type": "string" } },
+        "required": ["text"]
+    });
+    let echo_ann = json!({ "readOnlyHint": true, "destructiveHint": false });
+    let echo_hash = kalari_core::tool_canonical_hash(
+        "echo",
+        Some("Echoes input text back to the caller."),
+        Some(&echo_schema),
+        Some(&echo_ann),
+    );
     db.connection()
         .execute(
-            "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, status, approved_at)
-             VALUES ('linger', 'echo', 't1', 'Echo', '{\"type\":\"object\"}', 'approved', 100)",
-            [],
+            "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
+             VALUES ('linger', 'echo', ?1, 'Echoes input text back to the caller.', ?2, ?3, 'approved', 100)",
+            [&echo_hash, &echo_schema.to_string(), &echo_ann.to_string()],
         )
         .unwrap();
     drop(db);

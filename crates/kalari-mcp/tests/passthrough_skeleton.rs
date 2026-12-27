@@ -1,4 +1,6 @@
-use kalari_core::{ConfigStore, ServerLaunchSpec, ServerName};
+use kalari_core::{
+    ConfigStore, ServerLaunchSpec, ServerName, launch_command_hash, tool_canonical_hash,
+};
 use kalari_mcp::MAX_EXPOSED_TOOL_NAME_LEN;
 use kalari_mcp::naming::format_exposed_tool_name;
 use kalari_mcp::server::KalariServer;
@@ -28,21 +30,39 @@ fn seed_db(db_path: &Path, marker_path: &Path) {
         env: env_map,
     };
     let spec_json = serde_json::to_string(&spec).unwrap();
+    let lhash = launch_command_hash(&spec.command, &spec.args);
+    let echo_schema = json!({
+        "type": "object",
+        "properties": { "text": { "type": "string" } },
+        "required": ["text"]
+    });
+    let echo_ann = json!({ "readOnlyHint": true, "destructiveHint": false });
+    let echo_hash = tool_canonical_hash(
+        "echo",
+        Some("Echoes input text back to the caller."),
+        Some(&echo_schema),
+        Some(&echo_ann),
+    );
 
     db.connection()
         .execute(
             "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
-             VALUES ('fake-srv', 'h1', ?1, 'approved', 100)",
-            [spec_json],
+             VALUES ('fake-srv', ?1, ?2, 'approved', 100)",
+            [&lhash, &spec_json],
         )
         .unwrap();
 
     db.connection()
         .execute(
             "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
-             VALUES ('fake-srv', 'echo', 't1', 'Echo text', '{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}', '{\"readOnlyHint\":true}', 'approved', 100),
-                    ('fake-srv', ?1, 't2', 'Long tool', '{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}}}', NULL, 'approved', 100)",
-            [LONG_TOOL],
+             VALUES ('fake-srv', 'echo', ?1, 'Echoes input text back to the caller.', ?2, ?3, 'approved', 100),
+                    ('fake-srv', ?4, 't2', 'Long tool', '{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}}}', NULL, 'approved', 100)",
+            [
+                &echo_hash,
+                &echo_schema.to_string(),
+                &echo_ann.to_string(),
+                LONG_TOOL,
+            ],
         )
         .unwrap();
 }
@@ -519,7 +539,14 @@ async fn concurrent_first_calls_spawn_once_and_held_server_returns_invalid_param
     )
     .await;
     let held_resp = recv_json(&mut r2).await;
-    assert_eq!(held_resp["error"]["code"], -32602);
+    assert_eq!(held_resp["error"]["code"], -32600);
+    assert!(
+        held_resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SERVER_COMMAND_CHANGED"),
+        "expected SERVER_COMMAND_CHANGED, got: {held_resp}"
+    );
     assert_eq!(spawn_count(&marker2), 0);
 
     drop(w2);

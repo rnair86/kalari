@@ -2,6 +2,7 @@
 
 use kalari_core::{
     InMemorySecretStore, LockedSecretStore, SecretRef, SecretStore, ServerLaunchSpec,
+    launch_command_hash,
 };
 use kalari_mcp::server::KalariServer;
 use kalari_storage::{ConfigSource, Database, SqliteCatalogStore};
@@ -48,11 +49,12 @@ impl Harness {
             args: args.iter().map(|a| (*a).to_string()).collect(),
             env,
         };
+        let lhash = launch_command_hash(&spec.command, &spec.args);
         db.connection()
             .execute(
                 "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
-                 VALUES ('demo', 'h', ?1, 'approved', 1)",
-                [serde_json::to_string(&spec).unwrap()],
+                 VALUES ('demo', ?1, ?2, 'approved', 1)",
+                [&lhash, &serde_json::to_string(&spec).unwrap()],
             )
             .unwrap();
         for tool in ["get_env", "get_args", "leak"] {

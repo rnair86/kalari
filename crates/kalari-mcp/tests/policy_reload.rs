@@ -1,4 +1,4 @@
-use kalari_core::{ServerLaunchSpec, ServerName};
+use kalari_core::{ServerLaunchSpec, ServerName, launch_command_hash, tool_canonical_hash};
 use kalari_mcp::naming::format_exposed_tool_name;
 use kalari_mcp::server::KalariServer;
 use kalari_storage::{ConfigSource, Database, SqliteCatalogStore};
@@ -46,20 +46,38 @@ impl Session {
                 }),
             ),
         };
+        let lhash = launch_command_hash(&spec.command, &spec.args);
+        let echo_schema = json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"]
+        });
+        let echo_ann = json!({ "readOnlyHint": true, "destructiveHint": false });
+        let echo_hash = tool_canonical_hash(
+            "echo",
+            Some("Echoes input text back to the caller."),
+            Some(&echo_schema),
+            Some(&echo_ann),
+        );
         let db = Database::open(&db_path).unwrap();
         db.connection()
             .execute(
                 "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
-                 VALUES ('fake-srv', 'h1', ?1, 'approved', 100)",
-                [serde_json::to_string(&spec).unwrap()],
+                 VALUES ('fake-srv', ?1, ?2, 'approved', 100)",
+                [&lhash, &serde_json::to_string(&spec).unwrap()],
             )
             .unwrap();
         db.connection()
             .execute(
-                "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, status, approved_at)
-                 VALUES ('fake-srv', 'echo', 't1', 'approved', 100),
-                        ('fake-srv', ?1, 't2', 'approved', 100)",
-                [LONG_TOOL],
+                "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
+                 VALUES ('fake-srv', 'echo', ?1, 'Echoes input text back to the caller.', ?2, ?3, 'approved', 100),
+                        ('fake-srv', ?4, 't2', NULL, NULL, NULL, 'approved', 100)",
+                [
+                    &echo_hash,
+                    &echo_schema.to_string(),
+                    &echo_ann.to_string(),
+                    LONG_TOOL,
+                ],
             )
             .unwrap();
         drop(db);
