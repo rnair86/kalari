@@ -96,6 +96,10 @@ fn handle_request(msg: &Value) -> io::Result<()> {
         }
         "tools/list" => {
             if let Some(req_id) = id {
+                if std::env::var_os("FAKE_MCP_FAIL_TOOLS_LIST").is_some() {
+                    let key = leaked_key();
+                    return send_error(req_id, -32000, &format!("tools/list failed with {key}"));
+                }
                 if !TOOL_MUTATED.load(Ordering::SeqCst)
                     && std::env::var_os("FAKE_MCP_REORDER_ECHO_SCHEMA").is_some()
                 {

@@ -23,6 +23,7 @@ pub(crate) struct CatalogSnapshot {
     pub(crate) catalog: Arc<ToolCatalog>,
     pub(crate) exposed_tools: Vec<Tool>,
     pub(crate) held_tools: HashSet<(ServerName, String)>,
+    pub(crate) missing_tools: HashSet<(ServerName, String)>,
 }
 
 /// Runtime state shared between `KalariServer` and upstream `ClientHandler` callbacks.
@@ -39,6 +40,7 @@ impl DriftState {
                 catalog,
                 exposed_tools,
                 held_tools: HashSet::new(),
+                missing_tools: HashSet::new(),
             })),
             client_peer: Arc::new(Mutex::new(None)),
         }
@@ -102,6 +104,77 @@ impl DriftState {
                 });
         }
     }
+}
+
+/// Refresh the running session's `CatalogSnapshot` from `store` without spawning
+/// any upstream process, so approvals applied by `kalari review` take effect
+/// immediately in `tools/list` and `tools/call`.
+pub(crate) fn refresh_catalog_from_store(
+    store: &dyn CatalogStore,
+    drift: &DriftState,
+) -> Result<bool, McpError> {
+    let approved = store
+        .list_approved_tools()
+        .map_err(|err| McpError::internal_error(format!("store lookup failed: {err}"), None))?;
+
+    let mut snap = drift
+        .snapshot
+        .write()
+        .map_err(|_| McpError::internal_error("catalog snapshot lock poisoned", None))?;
+
+    let approved_keys: HashSet<(ServerName, String)> = approved
+        .iter()
+        .map(|r| (r.server_name.clone(), r.tool_name.clone()))
+        .collect();
+
+    // Clear holds for tools that have been newly approved in SQLite (except missing live tools).
+    let prev_held_len = snap.held_tools.len();
+    let missing = snap.missing_tools.clone();
+    snap.held_tools
+        .retain(|key| !approved_keys.contains(key) || missing.contains(key));
+    let holds_cleared = snap.held_tools.len() != prev_held_len;
+
+    let filtered: Vec<_> = approved
+        .into_iter()
+        .filter(|r| {
+            !snap
+                .held_tools
+                .contains(&(r.server_name.clone(), r.tool_name.clone()))
+        })
+        .collect();
+
+    let current_keys: HashSet<(ServerName, String)> = snap
+        .catalog
+        .entries()
+        .iter()
+        .map(|e| (e.server_name.clone(), e.original_tool_name.clone()))
+        .collect();
+    let next_keys: HashSet<(ServerName, String)> = filtered
+        .iter()
+        .map(|r| (r.server_name.clone(), r.tool_name.clone()))
+        .collect();
+
+    if !holds_cleared && current_keys == next_keys {
+        return Ok(false);
+    }
+
+    let new_catalog = Arc::new(ToolCatalog::from_approved_tools(filtered).map_err(|err| {
+        McpError::internal_error(format!("failed to rebuild tool catalog: {err}"), None)
+    })?);
+    let new_exposed = new_catalog
+        .entries()
+        .iter()
+        .map(catalog_entry_to_tool)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|err| {
+            McpError::internal_error(
+                format!("failed to build exposed tool metadata: {err}"),
+                None,
+            )
+        })?;
+    snap.catalog = new_catalog;
+    snap.exposed_tools = new_exposed;
+    Ok(true)
 }
 
 /// Check if an exposed tool name matches a tool currently held (`new_held` or
@@ -379,9 +452,11 @@ pub(crate) async fn verify_upstream_tools(
         }
 
         // Hold previously approved tools that disappeared from the live upstream list.
+        let mut server_missing = HashSet::new();
         for (name, rec) in &existing_by_name {
             if rec.status == ToolStatus::Approved && !live_names.contains(name) {
                 server_held.insert(name.clone());
+                server_missing.insert(name.clone());
             }
         }
 
@@ -400,8 +475,13 @@ pub(crate) async fn verify_upstream_tools(
 
         if changed || held_set_changed {
             snap.held_tools.retain(|(s, _)| s != &server_clone);
+            snap.missing_tools.retain(|(s, _)| s != &server_clone);
             for name in &server_held {
                 snap.held_tools.insert((server_clone.clone(), name.clone()));
+            }
+            for name in &server_missing {
+                snap.missing_tools
+                    .insert((server_clone.clone(), name.clone()));
             }
 
             let approved = store_clone.list_approved_tools().map_err(|err| {

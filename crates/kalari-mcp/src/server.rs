@@ -3,8 +3,8 @@
 
 use crate::SUPPORTED_PROTOCOL_VERSIONS;
 use crate::drift::{
-    DriftState, UpstreamHandler, find_held_tool_by_exposed_name, verify_launch_command,
-    verify_upstream_tools,
+    DriftState, UpstreamHandler, find_held_tool_by_exposed_name, refresh_catalog_from_store,
+    verify_launch_command, verify_upstream_tools,
 };
 use crate::elicitation::{
     DEFAULT_REQUEST_STATE_TTL, RequestStateStore, build_approval_form_params,
@@ -573,6 +573,14 @@ impl ServerHandler for KalariServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         self.deps.drift.set_client_peer(context.peer.clone()).await;
+        let store = Arc::clone(&self.deps.store);
+        let drift = self.deps.drift.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || refresh_catalog_from_store(store.as_ref(), &drift))
+                .await
+                .map_err(|err| {
+                    McpError::internal_error(format!("catalog refresh task failed: {err}"), None)
+                })??;
         let tools = self.deps.drift.exposed_tools()?;
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -587,26 +595,41 @@ impl ServerHandler for KalariServer {
             Some(entry) => entry,
             None => {
                 let store = Arc::clone(&self.deps.store);
+                let drift = self.deps.drift.clone();
                 let name = request.name.to_string();
-                let held = tokio::task::spawn_blocking(move || {
-                    find_held_tool_by_exposed_name(store.as_ref(), &name)
+                let resolved_after_refresh = tokio::task::spawn_blocking(move || {
+                    refresh_catalog_from_store(store.as_ref(), &drift)?;
+                    drift.resolve(&name)
                 })
                 .await
                 .map_err(|err| {
-                    McpError::internal_error(format!("held lookup task failed: {err}"), None)
+                    McpError::internal_error(format!("catalog refresh task failed: {err}"), None)
                 })??;
-                if let Some((server, tool)) = held {
-                    return Err(blocked(
-                        "TOOL_HELD_CHANGED",
-                        format!(
-                            "'{server}__{tool}' is held pending review due to a definition change; run 'kalari review {server}'"
-                        ),
+                if let Some(entry) = resolved_after_refresh {
+                    entry
+                } else {
+                    let store = Arc::clone(&self.deps.store);
+                    let name = request.name.to_string();
+                    let held = tokio::task::spawn_blocking(move || {
+                        find_held_tool_by_exposed_name(store.as_ref(), &name)
+                    })
+                    .await
+                    .map_err(|err| {
+                        McpError::internal_error(format!("held lookup task failed: {err}"), None)
+                    })??;
+                    if let Some((server, tool)) = held {
+                        return Err(blocked(
+                            "TOOL_HELD_CHANGED",
+                            format!(
+                                "'{server}__{tool}' is held pending review due to a definition change; run 'kalari review {server}'"
+                            ),
+                        ));
+                    }
+                    return Err(McpError::invalid_params(
+                        format!("unknown tool: {}", request.name),
+                        None,
                     ));
                 }
-                return Err(McpError::invalid_params(
-                    format!("unknown tool: {}", request.name),
-                    None,
-                ));
             }
         };
         let entry = &entry;
