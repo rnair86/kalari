@@ -49,7 +49,7 @@ fn kalari_review_approves_command_and_tool_changes_and_filters_by_server() {
     db.connection()
         .execute(
             "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
-             VALUES ('alpha', 'echo', 't-old', 'Old desc', '{\"type\":\"object\"}', NULL, 'approved', 100)",
+             VALUES ('alpha', 'echo', 't-old', 'Old desc', '{\"type\":\"object\",\"title\":\"OldSchema\"}', NULL, 'approved', 100)",
             [],
         )
         .unwrap();
@@ -60,7 +60,7 @@ fn kalari_review_approves_command_and_tool_changes_and_filters_by_server() {
             canonical_hash: "t-new".to_string(),
             description: Some("New desc".to_string()),
             schema_json: Some(
-                "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}".to_string(),
+                "{\"type\":\"object\",\"title\":\"NewSchema\",\"properties\":{\"x\":{\"type\":\"string\"}}}".to_string(),
             ),
             annotations_json: Some("{\"destructiveHint\":true}".to_string()),
         },
@@ -107,6 +107,18 @@ fn kalari_review_approves_command_and_tool_changes_and_filters_by_server() {
     assert!(stdout.contains("alpha-new"));
     assert!(stdout.contains("Old desc"));
     assert!(stdout.contains("New desc"));
+    assert!(
+        stdout.contains("OldSchema"),
+        "expected old inputSchema in diff: {stdout}"
+    );
+    assert!(
+        stdout.contains("NewSchema"),
+        "expected new inputSchema in diff: {stdout}"
+    );
+    assert!(
+        stdout.contains("\"properties\""),
+        "expected new schema properties in diff: {stdout}"
+    );
     assert!(stdout.contains("destructiveHint"));
     assert!(!stdout.contains("beta-new"), "filter should exclude beta");
 

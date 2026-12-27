@@ -556,3 +556,56 @@ async fn server_absent_from_config_blocks_when_stored_launch_hash_mismatches() {
     drop(w);
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn direct_call_to_tool_already_held_at_startup_returns_tool_held_changed() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let config_path = dir.path().join("config.toml");
+    let marker_path = dir.path().join("spawns.log");
+    seed_server(&db_path, &marker_path, &[], false);
+    std::fs::write(
+        &config_path,
+        "version = 1\n[permissions]\ndefault = \"allow\"",
+    )
+    .unwrap();
+
+    Database::open(&db_path)
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE approved_tools SET status = 'changed_held' WHERE server_name = 'demo' AND tool_name = 'echo'",
+            [],
+        )
+        .unwrap();
+
+    let secrets = Arc::new(CountingSecretStore {
+        reads: Arc::new(AtomicUsize::new(0)),
+        value: String::new(),
+    });
+    let (mut w, mut r, handle) = start_session(&db_path, &config_path, secrets).await;
+
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "blocked" } }
+        }),
+    )
+    .await;
+    let (resp, _) = recv_response(&mut r, 2).await;
+    assert_eq!(resp["error"]["code"], -32600);
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("TOOL_HELD_CHANGED"),
+        "expected TOOL_HELD_CHANGED, got {resp}"
+    );
+    assert_eq!(spawn_count(&marker_path), 0);
+
+    drop(w);
+    let _ = handle.await;
+}

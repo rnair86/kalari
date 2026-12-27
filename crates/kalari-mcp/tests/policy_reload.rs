@@ -35,16 +35,17 @@ impl Session {
         let spec = ServerLaunchSpec {
             command: env!("CARGO_BIN_EXE_fake_mcp_server").to_string(),
             args: Vec::new(),
-            env: BTreeMap::from(
-                [
-                    ("FAKE_MCP_SPAWN_MARKER", "spawns.log"),
-                    ("FAKE_MCP_INIT_GATE", "gate"),
-                ]
-                .map(|(var, file)| {
-                    let path = dir.path().join(file).to_string_lossy().into_owned();
-                    (var.to_string(), path)
-                }),
-            ),
+            env: BTreeMap::from([
+                (
+                    "FAKE_MCP_SPAWN_MARKER".to_string(),
+                    dir.path().join("spawns.log").to_string_lossy().into_owned(),
+                ),
+                (
+                    "FAKE_MCP_INIT_GATE".to_string(),
+                    dir.path().join("gate").to_string_lossy().into_owned(),
+                ),
+                ("FAKE_MCP_INCLUDE_TEST_TOOLS".to_string(), "1".to_string()),
+            ]),
         };
         let lhash = launch_command_hash(&spec.command, &spec.args);
         let echo_schema = json!({
@@ -67,16 +68,21 @@ impl Session {
                 [&lhash, &serde_json::to_string(&spec).unwrap()],
             )
             .unwrap();
+        let long_schema =
+            json!({ "type": "object", "properties": { "value": { "type": "string" } } });
+        let long_hash = tool_canonical_hash(LONG_TOOL, Some("Long tool"), Some(&long_schema), None);
         db.connection()
             .execute(
                 "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
                  VALUES ('fake-srv', 'echo', ?1, 'Echoes input text back to the caller.', ?2, ?3, 'approved', 100),
-                        ('fake-srv', ?4, 't2', NULL, NULL, NULL, 'approved', 100)",
+                        ('fake-srv', ?4, ?5, 'Long tool', ?6, NULL, 'approved', 100)",
                 [
                     &echo_hash,
                     &echo_schema.to_string(),
                     &echo_ann.to_string(),
                     LONG_TOOL,
+                    &long_hash,
+                    &long_schema.to_string(),
                 ],
             )
             .unwrap();

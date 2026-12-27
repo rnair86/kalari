@@ -172,6 +172,36 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                     }));
                 }
 
+                if std::env::var_os("FAKE_MCP_INCLUDE_TEST_TOOLS").is_some() {
+                    tools.extend([
+                        json!({
+                            "name": LONG_TOOL_NAME,
+                            "description": "Long tool",
+                            "inputSchema": { "type": "object", "properties": { "value": { "type": "string" } } }
+                        }),
+                        json!({
+                            "name": "crash_now",
+                            "description": "Exits process immediately",
+                            "inputSchema": { "type": "object" }
+                        }),
+                        json!({
+                            "name": "get_env",
+                            "description": "Reads env var",
+                            "inputSchema": { "type": "object" }
+                        }),
+                        json!({
+                            "name": "get_args",
+                            "description": "Reads argv",
+                            "inputSchema": { "type": "object" }
+                        }),
+                        json!({
+                            "name": "leak",
+                            "description": "Leaks test canary",
+                            "inputSchema": { "type": "object" }
+                        }),
+                    ]);
+                }
+
                 send_result(req_id, json!({ "tools": tools }))?;
             }
         }

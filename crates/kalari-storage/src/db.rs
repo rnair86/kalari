@@ -279,8 +279,13 @@ impl Database {
         Ok(())
     }
 
-    /// Promote a held server's pending command to approved and clear `pending_*`.
-    pub fn approve_server_command_change(&self, server: &ServerName) -> Result<()> {
+    /// Promote a held server's pending command to approved and clear `pending_*`,
+    /// only if `pending_hash` still matches `expected_pending_hash` (TOCTOU guard).
+    pub fn approve_server_command_change(
+        &self,
+        server: &ServerName,
+        expected_pending_hash: &str,
+    ) -> Result<()> {
         let updated = self
             .conn
             .execute(
@@ -290,17 +295,17 @@ impl Database {
                      pending_hash = NULL,
                      pending_command_json = NULL,
                      status = 'approved',
-                     approved_at = ?2
+                     approved_at = ?3
                  WHERE server_name = ?1
                    AND status = 'changed_held'
-                   AND pending_hash IS NOT NULL
+                   AND pending_hash = ?2
                    AND pending_command_json IS NOT NULL",
-                params![server.as_str(), now_unix_secs()],
+                params![server.as_str(), expected_pending_hash, now_unix_secs()],
             )
             .map_err(map_sqlite_err)?;
         if updated == 0 {
             return Err(KalariError::Storage(format!(
-                "server '{server}' has no pending command change to approve"
+                "server '{server}' pending command changed or is no longer held; rerun 'kalari review'"
             )));
         }
         Ok(())
@@ -441,8 +446,14 @@ impl Database {
         Ok(())
     }
 
-    /// Promote a held tool's `pending_*` definition to approved and clear `pending_*`.
-    pub fn approve_tool_change(&self, server: &ServerName, tool_name: &str) -> Result<()> {
+    /// Promote a held tool's `pending_*` definition to approved and clear `pending_*`,
+    /// only if `pending_hash` still matches `expected_pending_hash` (TOCTOU guard).
+    pub fn approve_tool_change(
+        &self,
+        server: &ServerName,
+        tool_name: &str,
+        expected_pending_hash: &str,
+    ) -> Result<()> {
         let updated = self
             .conn
             .execute(
@@ -456,17 +467,22 @@ impl Database {
                      pending_schema_json = NULL,
                      pending_annotations_json = NULL,
                      status = 'approved',
-                     approved_at = ?3
+                     approved_at = ?4
                  WHERE server_name = ?1
                    AND tool_name = ?2
                    AND status IN ('new_held', 'changed_held')
-                   AND pending_hash IS NOT NULL",
-                params![server.as_str(), tool_name, now_unix_secs()],
+                   AND pending_hash = ?3",
+                params![
+                    server.as_str(),
+                    tool_name,
+                    expected_pending_hash,
+                    now_unix_secs()
+                ],
             )
             .map_err(map_sqlite_err)?;
         if updated == 0 {
             return Err(KalariError::Storage(format!(
-                "tool '{server}__{tool_name}' has no pending change to approve"
+                "tool '{server}__{tool_name}' pending definition changed or is no longer held; rerun 'kalari review'"
             )));
         }
         Ok(())
@@ -745,7 +761,11 @@ mod tests {
         assert_eq!(db.list_pending_servers(Some(&srv)).unwrap().len(), 1);
         assert!(db.get_approved_server_command(&srv).unwrap().is_none());
 
-        db.approve_server_command_change(&srv).unwrap();
+        assert!(
+            db.approve_server_command_change(&srv, "stale-hash")
+                .is_err()
+        );
+        db.approve_server_command_change(&srv, "new-hash").unwrap();
         let approved = db.get_approved_server(&srv).unwrap().unwrap();
         assert_eq!(approved.status, ServerStatus::Approved);
         assert_eq!(approved.launch_hash, "new-hash");
@@ -791,7 +811,8 @@ mod tests {
         assert_eq!(pending[0].pending_hash.as_deref(), Some("fh1"));
         assert!(db.list_approved_tools().unwrap().is_empty());
 
-        db.approve_tool_change(&srv, "fresh").unwrap();
+        assert!(db.approve_tool_change(&srv, "fresh", "stale-hash").is_err());
+        db.approve_tool_change(&srv, "fresh", "fh1").unwrap();
         let approved = db.list_approved_tools().unwrap();
         assert_eq!(approved.len(), 1);
         assert_eq!(approved[0].tool_name, "fresh");

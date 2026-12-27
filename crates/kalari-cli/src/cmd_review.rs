@@ -182,7 +182,13 @@ pub fn run_review(
         render_server_diff(&rec, output)?;
         match prompt_decision(input, output)? {
             Decision::Approve => {
-                db.approve_server_command_change(&rec.server_name)
+                let expected = rec.pending_hash.as_deref().ok_or_else(|| {
+                    format!(
+                        "server '{}' is missing a pending hash; rerun 'kalari review'",
+                        rec.server_name
+                    )
+                })?;
+                db.approve_server_command_change(&rec.server_name, expected)
                     .map_err(|err| err.to_string())?;
                 writeln!(output, "Approved command change for '{}'.", rec.server_name)
                     .map_err(|e| e.to_string())?;
@@ -203,7 +209,13 @@ pub fn run_review(
         render_tool_diff(&rec, output)?;
         match prompt_decision(input, output)? {
             Decision::Approve => {
-                db.approve_tool_change(&rec.server_name, &rec.tool_name)
+                let expected = rec.pending_hash.as_deref().ok_or_else(|| {
+                    format!(
+                        "tool '{}__{}' is missing a pending hash; rerun 'kalari review'",
+                        rec.server_name, rec.tool_name
+                    )
+                })?;
+                db.approve_tool_change(&rec.server_name, &rec.tool_name, expected)
                     .map_err(|err| err.to_string())?;
                 writeln!(
                     output,

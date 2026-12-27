@@ -1,7 +1,8 @@
 //! Pre-spawn launch-command verification and canonical tool change detection
 //! for upstream MCP servers (S6).
 
-use crate::naming::ToolCatalog;
+use crate::naming::{CatalogEntry, ToolCatalog, format_exposed_tool_name};
+use crate::redactor::Redactor;
 use crate::server::{blocked, catalog_entry_to_tool};
 use crate::stderr::StderrSink;
 use kalari_core::{
@@ -17,30 +18,57 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 use tokio::sync::Mutex;
 
+/// Consistent routing catalog, exposed `tools/list`, and held-tool set swapped atomically.
+pub(crate) struct CatalogSnapshot {
+    pub(crate) catalog: Arc<ToolCatalog>,
+    pub(crate) exposed_tools: Vec<Tool>,
+    pub(crate) held_tools: HashSet<(ServerName, String)>,
+}
+
 /// Runtime state shared between `KalariServer` and upstream `ClientHandler` callbacks.
 #[derive(Clone)]
 pub(crate) struct DriftState {
-    pub(crate) catalog: Arc<ToolCatalog>,
-    pub(crate) exposed_tools: Arc<RwLock<Vec<Tool>>>,
-    pub(crate) held_tools: Arc<RwLock<HashSet<(ServerName, String)>>>,
-    pub(crate) client_peer: Arc<Mutex<Option<Peer<RoleServer>>>>,
+    snapshot: Arc<RwLock<CatalogSnapshot>>,
+    client_peer: Arc<Mutex<Option<Peer<RoleServer>>>>,
 }
 
 impl DriftState {
     pub(crate) fn new(catalog: Arc<ToolCatalog>, exposed_tools: Vec<Tool>) -> Self {
         Self {
-            catalog,
-            exposed_tools: Arc::new(RwLock::new(exposed_tools)),
-            held_tools: Arc::new(RwLock::new(HashSet::new())),
+            snapshot: Arc::new(RwLock::new(CatalogSnapshot {
+                catalog,
+                exposed_tools,
+                held_tools: HashSet::new(),
+            })),
             client_peer: Arc::new(Mutex::new(None)),
         }
     }
 
+    pub(crate) fn resolve(&self, exposed_name: &str) -> Result<Option<CatalogEntry>, McpError> {
+        let guard = self
+            .snapshot
+            .read()
+            .map_err(|_| McpError::internal_error("catalog snapshot lock poisoned", None))?;
+        Ok(guard.catalog.resolve(exposed_name).cloned())
+    }
+
+    pub(crate) fn exposed_tools(&self) -> Result<Vec<Tool>, McpError> {
+        let guard = self
+            .snapshot
+            .read()
+            .map_err(|_| McpError::internal_error("catalog snapshot lock poisoned", None))?;
+        Ok(guard.exposed_tools.clone())
+    }
+
     pub(crate) fn is_tool_held(&self, server: &ServerName, tool_name: &str) -> bool {
         // Fail closed if the lock is poisoned.
-        self.held_tools
+        self.snapshot
             .read()
-            .map(|guard| guard.contains(&(server.clone(), tool_name.to_string())))
+            .map(|guard| {
+                guard
+                    .held_tools
+                    .contains(&(server.clone(), tool_name.to_string()))
+            })
             .unwrap_or(true)
     }
 
@@ -55,25 +83,52 @@ impl DriftState {
     }
 
     fn hold_all_for_server(&self, server: &ServerName) {
-        let to_hold: Vec<String> = self
-            .catalog
-            .entries()
-            .iter()
-            .filter(|e| &e.server_name == server)
-            .map(|e| e.original_tool_name.clone())
-            .collect();
-        if let Ok(mut held_guard) = self.held_tools.write() {
-            for name in &to_hold {
-                held_guard.insert((server.clone(), name.clone()));
+        if let Ok(mut snap) = self.snapshot.write() {
+            let to_hold: Vec<String> = snap
+                .catalog
+                .entries()
+                .iter()
+                .filter(|e| &e.server_name == server)
+                .map(|e| e.original_tool_name.clone())
+                .collect();
+            for name in to_hold {
+                snap.held_tools.insert((server.clone(), name));
             }
-        }
-        if let Ok(mut exposed_guard) = self.exposed_tools.write() {
-            exposed_guard.retain(|t| match self.catalog.resolve(t.name.as_ref()) {
-                Some(entry) => &entry.server_name != server,
-                None => true,
-            });
+            let catalog = Arc::clone(&snap.catalog);
+            snap.exposed_tools
+                .retain(|t| match catalog.resolve(t.name.as_ref()) {
+                    Some(entry) => &entry.server_name != server,
+                    None => true,
+                });
         }
     }
+}
+
+/// Check if an exposed tool name matches a tool currently held (`new_held` or
+/// `changed_held`) in `store`, so direct calls return `TOOL_HELD_CHANGED`
+/// instead of `unknown tool` even if the tool was already held at startup.
+pub(crate) fn find_held_tool_by_exposed_name(
+    store: &dyn CatalogStore,
+    exposed_name: &str,
+) -> Result<Option<(ServerName, String)>, McpError> {
+    let Some((raw_server, _)) = exposed_name.split_once("__") else {
+        return Ok(None);
+    };
+    let Ok(server) = ServerName::parse(raw_server) else {
+        return Ok(None);
+    };
+    let tools = store
+        .list_server_tools(&server)
+        .map_err(|err| McpError::internal_error(format!("store lookup failed: {err}"), None))?;
+    for rec in tools {
+        if matches!(rec.status, ToolStatus::NewHeld | ToolStatus::ChangedHeld) {
+            let candidate = format_exposed_tool_name(&rec.server_name, &rec.tool_name);
+            if candidate == exposed_name {
+                return Ok(Some((rec.server_name, rec.tool_name)));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Client-side handler attached to each upstream stdio MCP connection so
@@ -83,23 +138,30 @@ pub(crate) struct UpstreamHandler {
     pub(crate) server_name: ServerName,
     pub(crate) store: Arc<dyn CatalogStore>,
     pub(crate) drift: DriftState,
+    pub(crate) redactor: Redactor,
     pub(crate) stderr_sink: StderrSink,
 }
 
 impl ClientHandler for UpstreamHandler {
     async fn on_tool_list_changed(&self, context: NotificationContext<RoleClient>) {
-        match verify_upstream_tools(&self.server_name, &context.peer, &self.store, &self.drift)
-            .await
+        match verify_upstream_tools(
+            &self.server_name,
+            &context.peer,
+            &self.store,
+            &self.drift,
+            &self.redactor,
+        )
+        .await
         {
             Ok(true) => self.drift.notify_client_list_changed().await,
             Ok(false) => {}
             Err(err) => {
                 // Fail closed: hold this server's tools until a live tools/list succeeds.
                 self.drift.hold_all_for_server(&self.server_name);
-                let msg = format!(
+                let msg = self.redactor.redact(&format!(
                     "[kalari] failed to verify tools/list for '{}' after list_changed; holding server tools: {}",
                     self.server_name, err.message
-                );
+                ));
                 (self.stderr_sink)(&msg);
                 self.drift.notify_client_list_changed().await;
             }
@@ -216,19 +278,20 @@ fn tool_to_definition(tool: &Tool) -> ToolDefinition {
 }
 
 /// Fetch live `tools/list` from `upstream_peer`, compare canonical hashes against
-/// `store`, hold new/changed tools, and update `drift`. Returns `true` if any
-/// tool status or pending definition changed.
+/// `store`, hold new/changed/missing tools, reconcile cleared holds, and atomically
+/// swap the routing catalog and exposed tool list. Returns `true` if exposure changed.
 pub(crate) async fn verify_upstream_tools(
     server_name: &ServerName,
     upstream_peer: &Peer<RoleClient>,
     store: &Arc<dyn CatalogStore>,
     drift: &DriftState,
+    redactor: &Redactor,
 ) -> Result<bool, McpError> {
     let live_tools = upstream_peer.list_all_tools().await.map_err(|err| {
-        McpError::internal_error(
-            format!("failed to list tools from upstream '{server_name}': {err}"),
-            None,
-        )
+        let message = redactor.redact(&format!(
+            "failed to list tools from upstream '{server_name}': {err}"
+        ));
+        McpError::internal_error(message, None)
     })?;
 
     let store_clone = Arc::clone(store);
@@ -245,11 +308,13 @@ pub(crate) async fn verify_upstream_tools(
             .map(|r| (r.tool_name.clone(), r))
             .collect();
 
+        let mut live_names = HashSet::new();
+        let mut server_held = HashSet::new();
         let mut changed = false;
-        let mut newly_held = HashSet::new();
 
         for tool in live_tools {
             let def = tool_to_definition(&tool);
+            live_names.insert(def.tool_name.clone());
             match existing_by_name.get(&def.tool_name) {
                 None => {
                     store_clone
@@ -260,7 +325,7 @@ pub(crate) async fn verify_upstream_tools(
                                 None,
                             )
                         })?;
-                    newly_held.insert(def.tool_name);
+                    server_held.insert(def.tool_name);
                     changed = true;
                 }
                 Some(rec) => match rec.status {
@@ -274,7 +339,7 @@ pub(crate) async fn verify_upstream_tools(
                                         None,
                                     )
                                 })?;
-                            newly_held.insert(def.tool_name);
+                            server_held.insert(def.tool_name);
                             changed = true;
                         }
                     }
@@ -290,7 +355,7 @@ pub(crate) async fn verify_upstream_tools(
                                 })?;
                             changed = true;
                         }
-                        newly_held.insert(def.tool_name);
+                        server_held.insert(def.tool_name);
                     }
                     ToolStatus::NewHeld => {
                         if rec.pending_hash.as_deref() != Some(def.canonical_hash.as_str()) {
@@ -304,55 +369,72 @@ pub(crate) async fn verify_upstream_tools(
                                 })?;
                             changed = true;
                         }
-                        newly_held.insert(def.tool_name);
+                        server_held.insert(def.tool_name);
                     }
                     ToolStatus::Rejected => {
-                        newly_held.insert(def.tool_name);
+                        server_held.insert(def.tool_name);
                     }
                 },
             }
         }
 
-        if !newly_held.is_empty() {
-            let mut held_guard = drift_clone
-                .held_tools
-                .write()
-                .map_err(|_| McpError::internal_error("held_tools lock poisoned", None))?;
-            for name in &newly_held {
-                held_guard.insert((server_clone.clone(), name.clone()));
-            }
-            drop(held_guard);
-
-            if changed {
-                let mut exposed_guard = drift_clone
-                    .exposed_tools
-                    .write()
-                    .map_err(|_| McpError::internal_error("exposed_tools lock poisoned", None))?;
-                let approved = store_clone.list_approved_tools().map_err(|err| {
-                    McpError::internal_error(format!("store lookup failed: {err}"), None)
-                })?;
-                if let Ok(catalog) = ToolCatalog::from_approved_tools(approved)
-                    && let Ok(tools) = catalog
-                        .entries()
-                        .iter()
-                        .map(catalog_entry_to_tool)
-                        .collect::<Result<Vec<_>, _>>()
-                {
-                    *exposed_guard = tools;
-                } else {
-                    // Resolve exposed (possibly truncated) names via the immutable catalog.
-                    exposed_guard.retain(|t| match drift_clone.catalog.resolve(t.name.as_ref()) {
-                        Some(entry) => {
-                            !(entry.server_name == server_clone
-                                && newly_held.contains(&entry.original_tool_name))
-                        }
-                        None => true,
-                    });
-                }
+        // Hold previously approved tools that disappeared from the live upstream list.
+        for (name, rec) in &existing_by_name {
+            if rec.status == ToolStatus::Approved && !live_names.contains(name) {
+                server_held.insert(name.clone());
             }
         }
 
-        Ok(changed)
+        let mut snap = drift_clone
+            .snapshot
+            .write()
+            .map_err(|_| McpError::internal_error("catalog snapshot lock poisoned", None))?;
+
+        let prev_server_held: HashSet<String> = snap
+            .held_tools
+            .iter()
+            .filter(|(s, _)| s == &server_clone)
+            .map(|(_, t)| t.clone())
+            .collect();
+        let held_set_changed = prev_server_held != server_held;
+
+        if changed || held_set_changed {
+            snap.held_tools.retain(|(s, _)| s != &server_clone);
+            for name in &server_held {
+                snap.held_tools.insert((server_clone.clone(), name.clone()));
+            }
+
+            let approved = store_clone.list_approved_tools().map_err(|err| {
+                McpError::internal_error(format!("store lookup failed: {err}"), None)
+            })?;
+            let filtered: Vec<_> = approved
+                .into_iter()
+                .filter(|r| {
+                    !snap
+                        .held_tools
+                        .contains(&(r.server_name.clone(), r.tool_name.clone()))
+                })
+                .collect();
+            let new_catalog =
+                Arc::new(ToolCatalog::from_approved_tools(filtered).map_err(|err| {
+                    McpError::internal_error(format!("failed to rebuild tool catalog: {err}"), None)
+                })?);
+            let new_exposed = new_catalog
+                .entries()
+                .iter()
+                .map(catalog_entry_to_tool)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| {
+                    McpError::internal_error(
+                        format!("failed to build exposed tool metadata: {err}"),
+                        None,
+                    )
+                })?;
+            snap.catalog = new_catalog;
+            snap.exposed_tools = new_exposed;
+        }
+
+        Ok(changed || held_set_changed)
     })
     .await
     .map_err(|err| {

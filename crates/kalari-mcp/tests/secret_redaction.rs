@@ -2,7 +2,7 @@
 
 use kalari_core::{
     InMemorySecretStore, LockedSecretStore, SecretRef, SecretStore, ServerLaunchSpec,
-    launch_command_hash,
+    launch_command_hash, tool_canonical_hash,
 };
 use kalari_mcp::server::KalariServer;
 use kalari_storage::{ConfigSource, Database, SqliteCatalogStore};
@@ -40,6 +40,7 @@ impl Harness {
                 "FAKE_MCP_SPAWN_MARKER".to_string(),
                 dir.path().join("spawns.log").display().to_string(),
             ),
+            ("FAKE_MCP_INCLUDE_TEST_TOOLS".to_string(), "1".to_string()),
         ]);
         for (key, value) in extra_env {
             env.insert((*key).to_string(), (*value).to_string());
@@ -57,12 +58,18 @@ impl Harness {
                 [&lhash, &serde_json::to_string(&spec).unwrap()],
             )
             .unwrap();
-        for tool in ["get_env", "get_args", "leak"] {
+        for (tool, desc) in [
+            ("get_env", "Reads env var"),
+            ("get_args", "Reads argv"),
+            ("leak", "Leaks test canary"),
+        ] {
+            let hash =
+                tool_canonical_hash(tool, Some(desc), Some(&json!({ "type": "object" })), None);
             db.connection()
                 .execute(
-                    "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, status, approved_at)
-                     VALUES ('demo', ?1, 'h', 'approved', 1)",
-                    [tool],
+                    "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, status, approved_at)
+                     VALUES ('demo', ?1, ?2, ?3, '{\"type\":\"object\"}', 'approved', 1)",
+                    [tool, &hash, desc],
                 )
                 .unwrap();
         }

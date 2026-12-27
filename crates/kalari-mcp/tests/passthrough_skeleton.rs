@@ -24,6 +24,7 @@ fn seed_db(db_path: &Path, marker_path: &Path) {
         "FAKE_MCP_SPAWN_MARKER".to_string(),
         marker_path.to_string_lossy().into_owned(),
     );
+    env_map.insert("FAKE_MCP_INCLUDE_TEST_TOOLS".to_string(), "1".to_string());
     let spec = ServerLaunchSpec {
         command: fake_bin.to_string(),
         args: Vec::new(),
@@ -52,16 +53,21 @@ fn seed_db(db_path: &Path, marker_path: &Path) {
         )
         .unwrap();
 
+    let long_schema = json!({ "type": "object", "properties": { "value": { "type": "string" } } });
+    let long_hash = tool_canonical_hash(LONG_TOOL, Some("Long tool"), Some(&long_schema), None);
+
     db.connection()
         .execute(
             "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
              VALUES ('fake-srv', 'echo', ?1, 'Echoes input text back to the caller.', ?2, ?3, 'approved', 100),
-                    ('fake-srv', ?4, 't2', 'Long tool', '{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}}}', NULL, 'approved', 100)",
+                    ('fake-srv', ?4, ?5, 'Long tool', ?6, NULL, 'approved', 100)",
             [
                 &echo_hash,
                 &echo_schema.to_string(),
                 &echo_ann.to_string(),
                 LONG_TOOL,
+                &long_hash,
+                &long_schema.to_string(),
             ],
         )
         .unwrap();
@@ -313,12 +319,18 @@ async fn evicts_crashed_upstream_and_respawns_on_next_call() {
     let marker_path = dir.path().join("spawns.log");
     seed_db(&db_path, &marker_path);
 
+    let crash_hash = tool_canonical_hash(
+        "crash_now",
+        Some("Exits process immediately"),
+        Some(&json!({ "type": "object" })),
+        None,
+    );
     let db = Database::open(&db_path).unwrap();
     db.connection()
         .execute(
             "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, status, approved_at)
-             VALUES ('fake-srv', 'crash_now', 't3', 'Exits process immediately', '{\"type\":\"object\"}', 'approved', 100)",
-            [],
+             VALUES ('fake-srv', 'crash_now', ?1, 'Exits process immediately', '{\"type\":\"object\"}', 'approved', 100)",
+            [&crash_hash],
         )
         .unwrap();
     drop(db);
@@ -566,12 +578,18 @@ async fn upstream_child_does_not_inherit_parent_canary_env() {
     let marker_path = dir.path().join("spawns.log");
     seed_db(&db_path, &marker_path);
 
+    let get_env_hash = tool_canonical_hash(
+        "get_env",
+        Some("Reads env var"),
+        Some(&json!({ "type": "object" })),
+        None,
+    );
     let db = Database::open(&db_path).unwrap();
     db.connection()
         .execute(
             "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, status, approved_at)
-             VALUES ('fake-srv', 'get_env', 't4', 'Reads env var', '{\"type\":\"object\"}', 'approved', 100)",
-            [],
+             VALUES ('fake-srv', 'get_env', ?1, 'Reads env var', '{\"type\":\"object\"}', 'approved', 100)",
+            [&get_env_hash],
         )
         .unwrap();
     drop(db);

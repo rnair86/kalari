@@ -2,7 +2,10 @@
 //! `tools/list` and lazy upstream stdio spawning on first `tools/call`.
 
 use crate::SUPPORTED_PROTOCOL_VERSIONS;
-use crate::drift::{DriftState, UpstreamHandler, verify_launch_command, verify_upstream_tools};
+use crate::drift::{
+    DriftState, UpstreamHandler, find_held_tool_by_exposed_name, verify_launch_command,
+    verify_upstream_tools,
+};
 use crate::elicitation::{
     DEFAULT_REQUEST_STATE_TTL, RequestStateStore, build_approval_form_params,
     build_input_required_result, canonical_args_hash, validate_elicit_result,
@@ -185,6 +188,7 @@ impl UpstreamPool {
             server_name: server.clone(),
             store: Arc::clone(&deps.store),
             drift: deps.drift.clone(),
+            redactor: redactor.clone(),
             stderr_sink: Arc::clone(&deps.stderr_sink),
         };
         let initialized = tokio::select! {
@@ -203,7 +207,9 @@ impl UpstreamPool {
             }
         };
         // Immediately verify live tools/list against approved_tools before returning.
-        match verify_upstream_tools(server, running.peer(), &deps.store, &deps.drift).await {
+        match verify_upstream_tools(server, running.peer(), &deps.store, &deps.drift, &redactor)
+            .await
+        {
             Ok(true) => deps.drift.notify_client_list_changed().await,
             Ok(false) => {}
             Err(err) => {
@@ -270,7 +276,6 @@ impl UpstreamPool {
 pub struct KalariServer {
     deps: SpawnDeps,
     config: Arc<dyn ConfigStore>,
-    catalog: Arc<ToolCatalog>,
     pool: Arc<UpstreamPool>,
     request_states: Arc<RequestStateStore>,
 }
@@ -298,7 +303,7 @@ impl KalariServer {
             .map(catalog_entry_to_tool)
             .collect::<Result<Vec<_>, _>>()?;
         let request_states = RequestStateStore::new(state_ttl).map_err(ServerError::Elicitation)?;
-        let drift = DriftState::new(Arc::clone(&catalog), exposed_tools);
+        let drift = DriftState::new(catalog, exposed_tools);
         Ok(Self {
             deps: SpawnDeps {
                 store,
@@ -308,7 +313,6 @@ impl KalariServer {
                 drift,
             },
             config,
-            catalog,
             pool: Arc::new(UpstreamPool::default()),
             request_states: Arc::new(request_states),
         })
@@ -569,13 +573,7 @@ impl ServerHandler for KalariServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
         self.deps.drift.set_client_peer(context.peer.clone()).await;
-        let tools = self
-            .deps
-            .drift
-            .exposed_tools
-            .read()
-            .map_err(|_| McpError::internal_error("exposed_tools lock poisoned", None))?
-            .clone();
+        let tools = self.deps.drift.exposed_tools()?;
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -585,9 +583,33 @@ impl ServerHandler for KalariServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         self.deps.drift.set_client_peer(context.peer.clone()).await;
-        let entry = self.catalog.resolve(request.name.as_ref()).ok_or_else(|| {
-            McpError::invalid_params(format!("unknown tool: {}", request.name), None)
-        })?;
+        let entry = match self.deps.drift.resolve(request.name.as_ref())? {
+            Some(entry) => entry,
+            None => {
+                let store = Arc::clone(&self.deps.store);
+                let name = request.name.to_string();
+                let held = tokio::task::spawn_blocking(move || {
+                    find_held_tool_by_exposed_name(store.as_ref(), &name)
+                })
+                .await
+                .map_err(|err| {
+                    McpError::internal_error(format!("held lookup task failed: {err}"), None)
+                })??;
+                if let Some((server, tool)) = held {
+                    return Err(blocked(
+                        "TOOL_HELD_CHANGED",
+                        format!(
+                            "'{server}__{tool}' is held pending review due to a definition change; run 'kalari review {server}'"
+                        ),
+                    ));
+                }
+                return Err(McpError::invalid_params(
+                    format!("unknown tool: {}", request.name),
+                    None,
+                ));
+            }
+        };
+        let entry = &entry;
         let original_name = entry.original_name();
 
         if self.is_tool_held(&entry.server_name, &entry.original_tool_name) {
@@ -828,7 +850,7 @@ mod tests {
         });
 
         let server = KalariServer::from_store(store, no_config()).unwrap();
-        let tools = server.deps.drift.exposed_tools.read().unwrap();
+        let tools = server.deps.drift.exposed_tools().unwrap();
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "demo__ping");
     }
