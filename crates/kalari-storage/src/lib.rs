@@ -3,8 +3,10 @@
 
 pub mod config;
 pub mod db;
+pub mod keychain;
 pub mod lock;
 
 pub use config::ConfigSource;
 pub use db::{Database, SqliteCatalogStore};
+pub use keychain::OsKeychainStore;
 pub use lock::{AdvisoryLock, write_atomic};

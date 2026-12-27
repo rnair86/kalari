@@ -14,6 +14,15 @@ pub enum KalariError {
     #[error("invalid config '{}': {reason}", path.display())]
     InvalidConfig { path: PathBuf, reason: String },
 
+    #[error("KeychainUnavailable: {0}")]
+    KeychainUnavailable(String),
+
+    #[error("no secret stored for '{0}' in the OS keychain")]
+    SecretNotFound(String),
+
+    #[error("invalid secret reference '{0}': expected keychain:<server>/<var>")]
+    InvalidSecretRef(String),
+
     #[error("storage error: {0}")]
     Storage(String),
 

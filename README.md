@@ -52,7 +52,7 @@ Kalari v1 is being built in small vertical slices (a GPUI desktop app will follo
 | Passthrough `kalari serve` (`2025-xx` + `2026-07-28`), lazy upstream spawn, direct cross-OS shim launcher | Done |
 | Permission rule engine (`deny > ask > allow`) and live fail-closed `config.toml` reload | Done |
 | Dual-version `ask` elicitation approvals with pre-dispatch recheck | Planned (Slice S4) |
-| OS keychain secret injection and stderr/error redaction | Planned (Slice S5) |
+| OS keychain secret injection and stderr/error redaction | Done |
 | Pre-spawn command hash and canonical tool-change detection (`kalari review`) | Planned (Slice S6) |
 | Startup/call timeouts, 4 MiB payload cap, and audit history (`kalari history`) | Planned (Slice S7) |
 | Interactive server onboarding (`kalari add`) | Planned (Slice S8) |

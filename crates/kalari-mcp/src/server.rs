@@ -9,19 +9,25 @@ use crate::elicitation::{
 };
 use crate::launcher::{build_tokio_command, resolve_launch_command};
 use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
-use kalari_core::{CatalogStore, ConfigStore, Effect, KalariError, ServerName, evaluate_rule};
+use crate::redactor::Redactor;
+use crate::stderr::{StderrCapture, StderrSink, process_stderr_sink};
+use kalari_core::{
+    CatalogStore, ConfigStore, Effect, KalariError, LockedSecretStore, ResolvedLaunch, SecretStore,
+    ServerName, evaluate_rule, resolve_secrets,
+};
 use rmcp::{
     ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, Implementation, InputRequiredResult, JsonObject,
-        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
-        Tool, ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
+        InputRequiredResult, JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+        ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
     },
     service::{ElicitationMode, RequestContext, RunningService},
     transport::{TokioChildProcess, io::stdio},
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -52,8 +58,22 @@ pub enum ServerError {
     Elicitation(&'static str),
 }
 
-type UpstreamClient = RunningService<RoleClient, ()>;
-type ClientSlot = Arc<Mutex<Option<Arc<UpstreamClient>>>>;
+/// A running upstream and what is needed to keep its secrets out of errors.
+struct Upstream {
+    client: RunningService<RoleClient, ()>,
+    redactor: Redactor,
+    stderr: StderrCapture,
+}
+
+type ClientSlot = Arc<Mutex<Option<Arc<Upstream>>>>;
+
+/// What starting an upstream depends on.
+#[derive(Clone)]
+struct SpawnDeps {
+    store: Arc<dyn CatalogStore>,
+    secrets: Arc<dyn SecretStore>,
+    stderr_sink: StderrSink,
+}
 
 #[cfg(unix)]
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(7);
@@ -83,8 +103,8 @@ impl UpstreamPool {
     async fn get_or_spawn(
         &self,
         server: &ServerName,
-        store: &Arc<dyn CatalogStore>,
-    ) -> Result<Arc<UpstreamClient>, McpError> {
+        deps: &SpawnDeps,
+    ) -> Result<Arc<Upstream>, McpError> {
         let mut shutdown_rx = self.subscribe_shutdown();
         if *shutdown_rx.borrow() {
             return Err(McpError::internal_error(
@@ -109,50 +129,85 @@ impl UpstreamPool {
         };
 
         if let Some(existing) = slot_guard.as_ref() {
-            if !existing.is_closed() && !existing.is_transport_closed() {
+            if !existing.client.is_closed() && !existing.client.is_transport_closed() {
                 return Ok(Arc::clone(existing));
             }
-            existing.cancellation_token().cancel();
+            existing.client.cancellation_token().cancel();
             *slot_guard = None;
         }
 
-        let store = Arc::clone(store);
+        let store = Arc::clone(&deps.store);
+        let secrets = Arc::clone(&deps.secrets);
         let server_name = server.clone();
-        let spec =
-            tokio::task::spawn_blocking(move || store.get_approved_server_command(&server_name))
-                .await
-                .map_err(|err| McpError::internal_error(format!("store task failed: {err}"), None))?
+        // The store and the OS keychain both block.
+        let ResolvedLaunch { spec, secrets } = tokio::task::spawn_blocking(move || {
+            let spec = store
+                .get_approved_server_command(&server_name)
                 .map_err(|err| {
                     McpError::internal_error(format!("store lookup failed: {err}"), None)
                 })?
                 .ok_or_else(|| {
-                    McpError::invalid_params(format!("server '{server}' is not approved"), None)
+                    McpError::invalid_params(
+                        format!("server '{server_name}' is not approved"),
+                        None,
+                    )
                 })?;
+            resolve_secrets(&spec, secrets.as_ref()).map_err(secret_error)
+        })
+        .await
+        .map_err(|err| McpError::internal_error(format!("launch task failed: {err}"), None))??;
+        let redactor = Redactor::new(&secrets);
 
         let resolved = resolve_launch_command(&spec).map_err(|err| {
-            McpError::internal_error(format!("failed to resolve launcher: {err}"), None)
+            McpError::internal_error(
+                redactor.redact(&format!("failed to resolve launcher: {err}")),
+                None,
+            )
         })?;
         let cmd = build_tokio_command(&resolved, &spec.env);
-        let child = TokioChildProcess::new(cmd).map_err(|err| {
-            McpError::internal_error(format!("failed to spawn upstream '{server}': {err}"), None)
-        })?;
-        let running = tokio::select! {
-            res = ().serve(child) => res.map_err(|err| {
+        let (child, pipe) = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
                 McpError::internal_error(
-                    format!("failed to initialize upstream '{server}': {err}"),
+                    redactor.redact(&format!("failed to spawn upstream '{server}': {err}")),
                     None,
                 )
-            })?,
+            })?;
+        let pipe = pipe.ok_or_else(|| {
+            McpError::internal_error(format!("upstream '{server}' has no stderr pipe"), None)
+        })?;
+        let stderr = StderrCapture::start(
+            server.to_string(),
+            pipe,
+            redactor.clone(),
+            Arc::clone(&deps.stderr_sink),
+        );
+        let initialized = tokio::select! {
+            res = ().serve(child) => res,
             _ = shutdown_rx.changed() => {
                 return Err(McpError::internal_error("kalari serve is shutting down", None));
             }
         };
-        let client = Arc::new(running);
+        let running = match initialized {
+            Ok(running) => running,
+            Err(err) => {
+                let message =
+                    redactor.redact(&format!("failed to initialize upstream '{server}': {err}"));
+                let suffix = stderr.error_suffix().await;
+                return Err(McpError::internal_error(format!("{message}{suffix}"), None));
+            }
+        };
+        let client = Arc::new(Upstream {
+            client: running,
+            redactor,
+            stderr,
+        });
         *slot_guard = Some(Arc::clone(&client));
         Ok(client)
     }
 
-    async fn evict_if_same(&self, server: &ServerName, client: &Arc<UpstreamClient>) {
+    async fn evict_if_same(&self, server: &ServerName, client: &Arc<Upstream>) {
         let slot = {
             let guard = self.clients.lock().await;
             guard.get(server).cloned()
@@ -180,9 +235,10 @@ impl UpstreamPool {
             join_set.spawn(async move {
                 let client = slot.lock().await.take();
                 if let Some(client) = client {
-                    client.cancellation_token().cancel();
-                    if let Ok(mut running) = Arc::try_unwrap(client) {
-                        let _ = running.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+                    client.client.cancellation_token().cancel();
+                    if let Ok(mut upstream) = Arc::try_unwrap(client) {
+                        let _ = upstream.client.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+                        upstream.stderr.drain().await;
                     }
                 }
             });
@@ -198,7 +254,7 @@ impl UpstreamPool {
 /// Per-session Passthrough MCP server backed by a `CatalogStore` and `ConfigStore`.
 #[derive(Clone)]
 pub struct KalariServer {
-    store: Arc<dyn CatalogStore>,
+    deps: SpawnDeps,
     config: Arc<dyn ConfigStore>,
     catalog: Arc<ToolCatalog>,
     exposed_tools: Arc<Vec<Tool>>,
@@ -230,13 +286,30 @@ impl KalariServer {
             .collect::<Result<Vec<_>, _>>()?;
         let request_states = RequestStateStore::new(state_ttl).map_err(ServerError::Elicitation)?;
         Ok(Self {
-            store,
+            deps: SpawnDeps {
+                store,
+                secrets: Arc::new(LockedSecretStore),
+                stderr_sink: process_stderr_sink(),
+            },
             config,
             catalog: Arc::new(catalog),
             exposed_tools: Arc::new(exposed_tools),
             pool: Arc::new(UpstreamPool::default()),
             request_states: Arc::new(request_states),
         })
+    }
+
+    /// Resolve `keychain:` references from `secrets`. Without this, any server
+    /// that needs a secret fails closed.
+    pub fn with_secret_store(mut self, secrets: Arc<dyn SecretStore>) -> Self {
+        self.deps.secrets = secrets;
+        self
+    }
+
+    /// Send redacted upstream `stderr` lines to `sink` instead of process `stderr`.
+    pub fn with_stderr_sink(mut self, sink: StderrSink) -> Self {
+        self.deps.stderr_sink = sink;
+        self
     }
 
     async fn evaluate_permission(&self, entry: &CatalogEntry) -> Result<Effect, McpError> {
@@ -524,7 +597,7 @@ impl ServerHandler for KalariServer {
             _ = context.ct.cancelled() => {
                 return Err(McpError::invalid_request("request cancelled", None));
             }
-            res = self.pool.get_or_spawn(&entry.server_name, &self.store) => res?,
+            res = self.pool.get_or_spawn(&entry.server_name, &self.deps) => res?,
         };
         // Starting the upstream can be slow, and the rules may have changed meanwhile.
         self.recheck_before_dispatch(entry, approved).await?;
@@ -549,33 +622,64 @@ impl ServerHandler for KalariServer {
             _ = shutdown_rx.changed() => {
                 return Err(McpError::internal_error("kalari serve is shutting down", None));
             }
-            res = client.call_tool_once(upstream_params) => res,
+            res = client.client.call_tool_once(upstream_params) => res,
         };
 
+        let tool = format!(
+            "upstream tool '{}__{}' failed",
+            entry.server_name, entry.original_tool_name
+        );
         match call_result {
-            Ok(resp) => Ok(resp),
-            Err(ServiceError::McpError(mcp_err)) => Err(mcp_err),
+            Ok(resp) => redact_tool_error(&client.redactor, resp),
+            Err(ServiceError::McpError(mut mcp_err)) => {
+                mcp_err.message = client.redactor.redact(&mcp_err.message).into();
+                if let Some(data) = mcp_err.data.as_mut() {
+                    client.redactor.redact_value(data);
+                }
+                Err(mcp_err)
+            }
             Err(err @ (ServiceError::TransportClosed | ServiceError::TransportSend(_))) => {
                 // Only evict and cancel when the transport itself broke; per-request
                 // decode/shape errors must not abort unrelated in-flight calls.
                 self.pool.evict_if_same(&entry.server_name, &client).await;
-                client.cancellation_token().cancel();
-                Err(McpError::internal_error(
-                    format!(
-                        "upstream tool '{}__{}' failed: {err}",
-                        entry.server_name, entry.original_tool_name
-                    ),
-                    None,
-                ))
+                client.client.cancellation_token().cancel();
+                let message = client.redactor.redact(&format!("{tool}: {err}"));
+                let suffix = client.stderr.error_suffix().await;
+                Err(McpError::internal_error(format!("{message}{suffix}"), None))
             }
             Err(err) => Err(McpError::internal_error(
-                format!(
-                    "upstream tool '{}__{}' failed: {err}",
-                    entry.server_name, entry.original_tool_name
-                ),
+                client.redactor.redact(&format!("{tool}: {err}")),
                 None,
             )),
         }
+    }
+}
+
+/// Redact a result the upstream flagged as an error. Successful results are
+/// returned unchanged.
+fn redact_tool_error(
+    redactor: &Redactor,
+    response: CallToolResponse,
+) -> Result<CallToolResponse, McpError> {
+    let CallToolResponse::Complete(result) = response else {
+        return Ok(response);
+    };
+    if result.is_error != Some(true) {
+        return Ok(CallToolResponse::Complete(result));
+    }
+    let redacted = serde_json::to_value(result).and_then(|mut value| {
+        redactor.redact_value(&mut value);
+        serde_json::from_value::<CallToolResult>(value)
+    });
+    redacted
+        .map(CallToolResponse::Complete)
+        .map_err(|_| McpError::internal_error("upstream returned an unreadable tool error", None))
+}
+
+fn secret_error(err: KalariError) -> McpError {
+    match err {
+        KalariError::KeychainUnavailable(_) => blocked("ERR_KEYCHAIN_UNAVAILABLE", err),
+        _ => blocked("ERR_SECRET_UNRESOLVED", err),
     }
 }
 
@@ -584,8 +688,9 @@ impl ServerHandler for KalariServer {
 pub async fn serve_stdio(
     store: Arc<dyn CatalogStore>,
     config: Arc<dyn ConfigStore>,
+    secrets: Arc<dyn SecretStore>,
 ) -> Result<(), ServerError> {
-    let server = KalariServer::from_store(store, config)?;
+    let server = KalariServer::from_store(store, config)?.with_secret_store(secrets);
     let pool = Arc::clone(&server.pool);
     let running = server
         .serve(stdio())
