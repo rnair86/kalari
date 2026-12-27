@@ -138,9 +138,10 @@ impl LineRedactor {
             .into_iter()
             .find(|found| found.start < cut && cut < found.end)
         {
-            // A match covering the whole buffer has nothing worth holding back.
+            // Cutting before a match that starts the buffer would emit nothing,
+            // so cut after it instead.
             cut = if spanning.start == 0 {
-                self.buffer.len()
+                spanning.end
             } else {
                 spanning.start
             };
@@ -237,5 +238,46 @@ mod tests {
         assert!(!out.contains("canary"));
         assert!(!out.contains("value"));
         assert!(out.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn line_redactor_holds_back_what_follows_a_match_straddling_the_cut() {
+        let mut lines = LineRedactor::new(redactor(&["canary-value"]));
+        let mut input = vec![b'x'; MAX_LINE_BYTES];
+        input.extend_from_slice(b"canary-valuecana");
+
+        let mut out = lines.push(&input).concat();
+        out.push_str(&lines.push(b"ry-value").concat());
+        out.push_str(&lines.finish().unwrap_or_default());
+
+        assert!(!out.contains("cana") && !out.contains("value"));
+        assert_eq!(out.matches("[REDACTED]").count(), 2);
+    }
+
+    #[test]
+    fn line_redactor_cuts_at_the_straddling_match_not_an_earlier_one() {
+        let mut lines = LineRedactor::new(redactor(&["canary-value"]));
+        let mut input = b"canary-value".to_vec();
+        input.extend(vec![b'x'; MAX_LINE_BYTES]);
+        input.extend_from_slice(b"canary-valueyyyy");
+
+        let head = lines.push(&input).concat();
+
+        // Everything before the straddling match is emitted, the first match included.
+        assert_eq!(head.len(), "[REDACTED]".len() + MAX_LINE_BYTES);
+        assert_eq!(lines.finish().as_deref(), Some("[REDACTED]yyyy"));
+    }
+
+    #[test]
+    fn line_redactor_keeps_the_tail_after_a_match_that_starts_the_buffer() {
+        let mut lines = LineRedactor::new(redactor(&["aaaa", "canary-value"]));
+        let mut input = vec![b'a'; MAX_LINE_BYTES + 100];
+        input.extend_from_slice(b"cana");
+
+        let mut out = lines.push(&input).concat();
+        out.push_str(&lines.push(b"ry-value").concat());
+        out.push_str(&lines.finish().unwrap_or_default());
+
+        assert_eq!(out, "[REDACTED][REDACTED]");
     }
 }

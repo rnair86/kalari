@@ -194,6 +194,10 @@ async fn locked_keychain_fails_closed_without_spawning() {
 
     let message = response["error"]["message"].as_str().unwrap();
     assert!(message.contains("KeychainUnavailable"), "{message}");
+    assert_eq!(
+        response["error"]["data"]["code"],
+        "ERR_KEYCHAIN_UNAVAILABLE"
+    );
     assert_eq!(h.spawn_count(), 0);
 }
 
@@ -205,17 +209,29 @@ async fn missing_secret_fails_closed_without_spawning() {
 
     let message = response["error"]["message"].as_str().unwrap();
     assert!(message.contains("demo/API_KEY"), "{message}");
+    assert_eq!(response["error"]["data"]["code"], "ERR_SECRET_UNRESOLVED");
     assert_eq!(h.spawn_count(), 0);
 }
 
 #[tokio::test]
 async fn startup_failure_leaks_no_secret_to_stderr_or_the_agent() {
-    let mut h = Harness::start(store(), &[], &[("FAKE_MCP_FAIL_INIT", "1")]).await;
+    let env = [("FAKE_MCP_FAIL_INIT", "1")];
+    let mut h = Harness::start(store(), &["--token", REF], &env).await;
 
     let response = h.call("get_env", json!({ "key": "API_KEY" })).await;
 
     assert!(response["error"].is_object(), "{response}");
     assert_redacted(&response);
+    // Only the last ten lines are kept: steps 7 to 15, then the key line.
+    let message = response["error"]["message"].as_str().unwrap();
+    let kept: Vec<String> = (7..=15)
+        .map(|step| format!("startup step {step}"))
+        .collect();
+    let tail = format!(
+        "upstream stderr:\n{}\nstarting with key [REDACTED]",
+        kept.join("\n")
+    );
+    assert!(message.ends_with(&tail), "{message}");
     // The stderr tail is what tells the user why the server died.
     assert!(
         response.to_string().contains("starting with key"),

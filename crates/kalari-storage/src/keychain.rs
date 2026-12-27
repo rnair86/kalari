@@ -44,7 +44,7 @@ fn unavailable(err: Error) -> KalariError {
         _ => "the keychain entry could not be read".to_string(),
     };
     KalariError::KeychainUnavailable(format!(
-        "{detail}; unlock the OS keychain (on headless Linux or WSL2, start a Secret Service daemon) and retry"
+        "{detail}; unlock the OS keychain (on headless Linux or WSL2, start a Secret Service daemon), then restart the agent session"
     ))
 }
 

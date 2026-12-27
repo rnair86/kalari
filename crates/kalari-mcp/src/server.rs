@@ -207,7 +207,7 @@ impl UpstreamPool {
         Ok(client)
     }
 
-    async fn evict_if_same(&self, server: &ServerName, client: &Arc<Upstream>) {
+    async fn evict_if_same(&self, server: &ServerName, upstream: &Arc<Upstream>) {
         let slot = {
             let guard = self.clients.lock().await;
             guard.get(server).cloned()
@@ -216,7 +216,7 @@ impl UpstreamPool {
             let mut slot_guard = slot.lock().await;
             if slot_guard
                 .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, client))
+                .is_some_and(|current| Arc::ptr_eq(current, upstream))
             {
                 *slot_guard = None;
             }
@@ -592,7 +592,7 @@ impl ServerHandler for KalariServer {
             }
         };
 
-        let client = tokio::select! {
+        let upstream = tokio::select! {
             biased;
             _ = context.ct.cancelled() => {
                 return Err(McpError::invalid_request("request cancelled", None));
@@ -622,7 +622,7 @@ impl ServerHandler for KalariServer {
             _ = shutdown_rx.changed() => {
                 return Err(McpError::internal_error("kalari serve is shutting down", None));
             }
-            res = client.client.call_tool_once(upstream_params) => res,
+            res = upstream.client.call_tool_once(upstream_params) => res,
         };
 
         let tool = format!(
@@ -630,25 +630,25 @@ impl ServerHandler for KalariServer {
             entry.server_name, entry.original_tool_name
         );
         match call_result {
-            Ok(resp) => redact_tool_error(&client.redactor, resp),
+            Ok(resp) => redact_tool_error(&upstream.redactor, resp),
             Err(ServiceError::McpError(mut mcp_err)) => {
-                mcp_err.message = client.redactor.redact(&mcp_err.message).into();
+                mcp_err.message = upstream.redactor.redact(&mcp_err.message).into();
                 if let Some(data) = mcp_err.data.as_mut() {
-                    client.redactor.redact_value(data);
+                    upstream.redactor.redact_value(data);
                 }
                 Err(mcp_err)
             }
             Err(err @ (ServiceError::TransportClosed | ServiceError::TransportSend(_))) => {
                 // Only evict and cancel when the transport itself broke; per-request
                 // decode/shape errors must not abort unrelated in-flight calls.
-                self.pool.evict_if_same(&entry.server_name, &client).await;
-                client.client.cancellation_token().cancel();
-                let message = client.redactor.redact(&format!("{tool}: {err}"));
-                let suffix = client.stderr.error_suffix().await;
+                self.pool.evict_if_same(&entry.server_name, &upstream).await;
+                upstream.client.cancellation_token().cancel();
+                let message = upstream.redactor.redact(&format!("{tool}: {err}"));
+                let suffix = upstream.stderr.error_suffix().await;
                 Err(McpError::internal_error(format!("{message}{suffix}"), None))
             }
             Err(err) => Err(McpError::internal_error(
-                client.redactor.redact(&format!("{tool}: {err}")),
+                upstream.redactor.redact(&format!("{tool}: {err}")),
                 None,
             )),
         }

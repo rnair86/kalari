@@ -57,6 +57,9 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                 && let Some(req_id) = id
             {
                 let key = leaked_key();
+                for step in 1..=15 {
+                    eprintln!("startup step {step}");
+                }
                 eprintln!("starting with key {key}");
                 return send_error(req_id, -32000, &format!("bad key {key}"));
             }

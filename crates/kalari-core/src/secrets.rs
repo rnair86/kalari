@@ -21,7 +21,8 @@ impl SecretRef {
         let Some(account) = value.strip_prefix(REFERENCE_PREFIX) else {
             return Ok(None);
         };
-        let invalid = || KalariError::InvalidSecretRef(value.to_string());
+        // The value may be a mistyped plaintext token, so it is never quoted.
+        let invalid = || KalariError::InvalidSecretRef("a configured value".to_string());
         let (server, var) = account.split_once('/').ok_or_else(invalid)?;
         if var.is_empty() || var.contains('/') {
             return Err(invalid());
@@ -65,8 +66,19 @@ pub struct ResolvedLaunch {
 pub fn resolve_secrets(spec: &ServerLaunchSpec, store: &dyn SecretStore) -> Result<ResolvedLaunch> {
     let mut spec = spec.clone();
     let mut secrets = Vec::new();
-    for value in spec.args.iter_mut().chain(spec.env.values_mut()) {
-        if let Some(reference) = SecretRef::parse(value)? {
+    let args = spec
+        .args
+        .iter_mut()
+        .enumerate()
+        .map(|(i, value)| (format!("argument {}", i + 1), value));
+    let env = spec
+        .env
+        .iter_mut()
+        .map(|(key, value)| (format!("env var {key}"), value));
+    for (location, value) in args.chain(env) {
+        let parsed =
+            SecretRef::parse(value).map_err(|_| KalariError::InvalidSecretRef(location))?;
+        if let Some(reference) = parsed {
             let secret = store
                 .get(&reference)?
                 .ok_or_else(|| KalariError::SecretNotFound(reference.account()))?;
@@ -220,6 +232,24 @@ mod tests {
             );
         }
         assert!(SecretRef::parse("plain-value").unwrap().is_none());
+    }
+
+    #[test]
+    fn malformed_reference_errors_name_where_it_is_but_not_what_it_holds() {
+        for (spec, location) in [
+            (spec(&["a", "keychain:canary-token"], &[]), "argument 2"),
+            (
+                spec(&[], &[("API_KEY", "keychain:canary-token")]),
+                "env var API_KEY",
+            ),
+        ] {
+            let message = resolve_secrets(&spec, &LockedSecretStore)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(message.contains(location), "{message}");
+            assert!(!message.contains("canary"), "{message}");
+        }
     }
 
     #[test]
