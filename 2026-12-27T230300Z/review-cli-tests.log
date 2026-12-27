@@ -1,0 +1,10 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.89s
+     Running tests\review_cli.rs (.worktrees\5-change-detection-review\target\debug\build\kalari-cli/50eac7a5efe189a6\out\review_cli-50eac7a5efe189a6.exe)
+
+running 3 tests
+test kalari_review_reports_when_no_pending_changes_exist ... ok
+test kalari_review_escapes_control_and_ansi_sequences_in_untrusted_metadata ... ok
+test kalari_review_approves_command_and_tool_changes_and_filters_by_server ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+

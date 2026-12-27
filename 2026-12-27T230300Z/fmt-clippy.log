@@ -1,0 +1,4 @@
+fmt exit: 0
+    Checking kalari-mcp v0.1.0 (D:\Projects\Kalari\.worktrees\5-change-detection-review\crates\kalari-mcp)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 8.01s
+clippy exit: 0

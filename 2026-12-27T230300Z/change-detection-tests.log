@@ -1,0 +1,18 @@
+   Compiling kalari-mcp v0.1.0 (D:\Projects\Kalari\.worktrees\5-change-detection-review\crates\kalari-mcp)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.29s
+     Running tests\change_detection.rs (.worktrees\5-change-detection-review\target\debug\build\kalari-mcp/33cbd073bf7bccb0\out\change_detection-33cbd073bf7bccb0.exe)
+
+running 10 tests
+test direct_call_to_tool_already_held_at_startup_returns_tool_held_changed ... ok
+test altered_config_command_blocks_before_keychain_and_spawn ... ok
+test server_absent_from_config_blocks_when_stored_launch_hash_mismatches ... ok
+test initial_tools_list_error_redacts_keychain_secret ... ok
+test reordered_schema_keys_produce_zero_false_positives ... ok
+test approved_tool_missing_from_live_list_is_held_and_blocked ... ok
+test approving_held_tool_in_store_refreshes_running_session_catalog ... ok
+test notification_tools_list_error_redacts_secret_and_stays_held_after_refresh ... ok
+test connect_time_tool_mutation_blocks_triggering_call_with_tool_held_changed ... ok
+test mid_session_tool_mutation_holds_tool_excludes_from_list_and_blocks_calls ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
+
