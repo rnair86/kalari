@@ -1,0 +1,12 @@
+# ac3-error-and-crash
+## agent replies
+{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"rejected [REDACTED]","data":{"key":"[REDACTED]"}}}
+{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"denied for [REDACTED]"}],"structuredContent":{"key":"[REDACTED]"},"isError":true}}
+{"jsonrpc":"2.0","id":3,"error":{"code":-32603,"message":"upstream tool 'demo__leak' failed: Transport closed\nupstream stderr:\ncrashing with key [REDACTED]"}}
+## kalari stderr
+[demo] crashing with key [REDACTED]
+## counts
+upstream spawns: 1
+canary in replies: 0
+canary in kalari stderr: 0
+canary in kalari.db + config.toml: 0

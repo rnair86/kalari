@@ -1,0 +1,11 @@
+# ac1-injection
+## agent replies
+{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"kalari-proof-canary-5d81c4"}]}}
+{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"<unset>"}]}}
+## kalari stderr
+
+## counts
+upstream spawns: 1
+canary in replies: 1
+canary in kalari stderr: 0
+canary in kalari.db + config.toml: 0

@@ -1,0 +1,109 @@
+$ cargo fmt --all -- --check
+ok
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.02s
+$ cargo test --workspace
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test kalari_serve_refuses_to_start_with_an_invalid_config_beside_the_database ... ok
+test kalari_serve_cli_answers_initialize_and_tools_list_over_stdio ... ok
+test kalari_serve_tears_down_lingering_upstream_on_eof ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.17s
+test policy::tests::unmatched_tool_uses_default_which_is_ask_unless_configured ... ok
+test policy::tests::deny_beats_ask_beats_allow_regardless_of_rule_order ... ok
+test policy::tests::wildcard_matches_any_run_and_everything_else_is_literal ... ok
+test secrets::tests::delete_removes_a_stored_secret ... ok
+test secrets::tests::locked_store_is_never_touched_without_references ... ok
+test secrets::tests::locked_store_fails_closed ... ok
+test secrets::tests::malformed_reference_errors_name_where_it_is_but_not_what_it_holds ... ok
+test secrets::tests::malformed_references_are_rejected_instead_of_passed_through ... ok
+test secrets::tests::missing_secret_is_an_error_naming_the_account_only ... ok
+test secrets::tests::resolves_references_in_env_and_args_and_reports_the_secret_values ... ok
+test types::tests::accepts_valid_server_names ... ok
+test types::tests::rejects_invalid_server_names ... ok
+test policy::tests::tool_is_mutating_unless_explicitly_read_only_and_not_destructive ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test elicitation::tests::validate_elicit_result_accepts_only_explicit_approve ... ok
+test launcher::tests::rejects_empty_command ... ok
+test elicitation::tests::validate_input_responses_requires_valid_approval_entry ... ok
+test launcher::tests::build_tokio_command_clears_inherited_env_and_keeps_declared_vars ... ok
+test naming::tests::exact_48_char_name_is_not_truncated ... ok
+test launcher::tests::rejects_arbitrary_windows_cmd_and_bat_shims ... ok
+test launcher::tests::rejects_explicit_shell_executables_on_windows_and_unix ... ok
+test naming::tests::multibyte_utf8_name_truncates_safely_within_48_bytes ... ok
+test naming::tests::over_48_char_name_truncates_with_deterministic_6_hex_hash_suffix ... ok
+test elicitation::tests::canonical_args_hash_is_order_independent_and_treats_none_as_empty_object ... ok
+test launcher::tests::passes_direct_binary_and_args_unchanged_without_shell ... ok
+test naming::tests::short_names_pass_through_unchanged ... ok
+test naming::tests::catalog_rejects_exposed_name_collisions ... ok
+test naming::tests::catalog_maps_exposed_names_back_to_original_server_and_tool ... ok
+test elicitation::tests::build_approval_form_includes_server_tool_arguments_and_required_decision_enum ... ok
+test redactor::tests::line_redactor_catches_a_secret_split_across_chunks ... ok
+test redactor::tests::overlapping_secrets_leave_no_fragment_behind ... ok
+test elicitation::tests::request_state_store_verifies_valid_token_and_blocks_replay_tamper_and_expiry ... ok
+test redactor::tests::redacts_each_line_of_a_multiline_secret_and_its_json_escaped_form ... ok
+test redactor::tests::redacts_strings_and_keys_throughout_a_json_value ... ok
+test redactor::tests::replaces_every_occurrence_of_secrets_of_four_or_more_chars ... ok
+test server::tests::from_store_loads_tools_from_pure_in_memory_store_without_sqlite ... ok
+test redactor::tests::line_redactor_holds_back_what_follows_a_match_straddling_the_cut ... ok
+test redactor::tests::line_redactor_cuts_at_the_straddling_match_not_an_earlier_one ... ok
+test launcher::tests::resolves_windows_uvx_directly_to_uvx_exe ... ok
+test server::tests::from_store_rejects_corrupt_tool_schema_or_annotations_json ... ok
+test redactor::tests::line_redactor_keeps_the_tail_after_a_match_that_starts_the_buffer ... ok
+test launcher::tests::skips_relative_and_empty_path_entries_and_requires_both_node_and_npx_cli ... ok
+test launcher::tests::resolves_windows_npx_directly_to_node_and_npx_cli_js ... ok
+test redactor::tests::line_redactor_bounds_an_endless_line_without_leaking_across_the_cut ... ok
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test v2025_ask_without_elicitation_capability_fails_closed ... ok
+test v2026_ask_without_elicitation_capability_fails_closed ... ok
+test v2025_ask_rejects_empty_form_decline_cancel_and_deny_without_spawning ... ok
+test v2025_cancelled_notification_aborts_in_flight_elicitation_without_spawning ... ok
+test v2026_retry_blocks_expired_request_state ... ok
+test v2025_mid_wait_deny_rule_blocks_execution_after_approval ... ok
+test v2026_mid_wait_deny_rule_blocks_retry_after_approval ... ok
+test v2026_retry_rejects_empty_form_decline_cancel_deny_and_partial_retry ... ok
+test v2025_ask_approved_dispatches_upstream_and_shows_full_args ... ok
+test v2026_ask_input_required_and_valid_retry_dispatches_upstream ... ok
+test v2026_retry_blocks_tampered_arguments_and_replayed_nonce ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+test fake_mcp_server_handles_initialize_list_and_call ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test stateless_2026_07_28_supports_discover_list_and_lazy_call ... ok
+test legacy_2025_lists_without_spawning_lazily_spawns_once_and_routes_truncated_names ... ok
+test upstream_child_does_not_inherit_parent_canary_env ... ok
+test evicts_crashed_upstream_and_respawns_on_next_call ... ok
+test concurrent_first_calls_spawn_once_and_held_server_returns_invalid_params ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test ask_is_refused_without_spawning_and_is_the_default_without_a_config ... ok
+test deny_beats_overlapping_allow_and_never_spawns_upstream ... ok
+test config_broken_mid_session_blocks_calls_until_it_is_fixed ... ok
+test deny_added_while_upstream_is_starting_blocks_the_waiting_call ... ok
+test deny_added_mid_session_blocks_truncated_tool_by_its_original_name ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
+test locked_keychain_fails_closed_without_spawning ... ok
+test missing_secret_fails_closed_without_spawning ... ok
+test upstream_error_responses_are_redacted ... ok
+test injects_secrets_into_env_and_args_and_strips_unrelated_parent_env ... ok
+test startup_failure_leaks_no_secret_to_stderr_or_the_agent ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test keychain::tests::os_keychain_round_trip ... ignored, needs an unlocked OS keychain
+test keychain::tests::missing_entry_is_none_and_every_other_failure_is_unavailable ... ok
+test keychain::tests::undecodable_secret_bytes_never_reach_the_error_text ... ok
+test config::tests::unreadable_config_is_an_error_not_a_default ... ok
+test config::tests::missing_file_defaults_to_ask ... ok
+test config::tests::parses_servers_and_permission_rules ... ok
+test db::tests::list_approved_tools_filters_to_approved_servers_and_tools_in_order ... ok
+test db::tests::get_approved_server_command_returns_spec_or_none_or_json_error ... ok
+test config::tests::accepts_utf8_bom_written_by_windows_editors ... ok
+test config::tests::reloads_every_change_and_fails_closed_until_a_broken_file_is_fixed ... ok
+test config::tests::errors_never_echo_values_that_may_be_secrets ... ok
+test db::tests::migrations_are_idempotent_and_enable_wal ... ok
+test config::tests::rejects_invalid_configs_naming_the_problem_and_line ... ok
+test db::tests::wal_handles_concurrent_multi_connection_writes ... ok
+test lock::tests::advisory_lock_serializes_concurrent_writers ... ok
+test result: ok. 14 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.29s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

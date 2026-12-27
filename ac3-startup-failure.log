@@ -1,0 +1,25 @@
+# ac3-startup-failure
+## agent replies
+{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"failed to initialize upstream 'demo': JSON-RPC error: -32000: bad key [REDACTED]\nupstream stderr:\nstartup step 7\nstartup step 8\nstartup step 9\nstartup step 10\nstartup step 11\nstartup step 12\nstartup step 13\nstartup step 14\nstartup step 15\nstarting with key [REDACTED]"}}
+## kalari stderr
+[demo] startup step 1
+[demo] startup step 2
+[demo] startup step 3
+[demo] startup step 4
+[demo] startup step 5
+[demo] startup step 6
+[demo] startup step 7
+[demo] startup step 8
+[demo] startup step 9
+[demo] startup step 10
+[demo] startup step 11
+[demo] startup step 12
+[demo] startup step 13
+[demo] startup step 14
+[demo] startup step 15
+[demo] starting with key [REDACTED]
+## counts
+upstream spawns: 1
+canary in replies: 0
+canary in kalari stderr: 0
+canary in kalari.db + config.toml: 0
