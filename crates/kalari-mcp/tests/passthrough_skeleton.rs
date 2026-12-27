@@ -88,10 +88,16 @@ async fn send_json(writer: &mut (impl AsyncWriteExt + Unpin), msg: &Value) {
 }
 
 async fn recv_json(reader: &mut BufReader<impl tokio::io::AsyncRead + Unpin>) -> Value {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).await.unwrap();
-    assert!(n > 0, "unexpected EOF from KalariServer");
-    serde_json::from_str(line.trim()).unwrap()
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.unwrap();
+        assert!(n > 0, "unexpected EOF from KalariServer");
+        let msg: Value = serde_json::from_str(line.trim()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+            continue;
+        }
+        return msg;
+    }
 }
 
 #[tokio::test]

@@ -126,9 +126,16 @@ impl Harness {
         let id = self.next_id;
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await;
-        let mut line = String::new();
-        assert!(self.reader.read_line(&mut line).await.unwrap() > 0);
-        serde_json::from_str(&line).unwrap()
+        loop {
+            let mut line = String::new();
+            assert!(self.reader.read_line(&mut line).await.unwrap() > 0);
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed")
+            {
+                continue;
+            }
+            return msg;
+        }
     }
 
     async fn call(&mut self, tool: &str, arguments: Value) -> Value {

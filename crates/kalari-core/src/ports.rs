@@ -17,34 +17,24 @@ pub trait CatalogStore: Send + Sync {
     fn get_approved_server_command(&self, server: &ServerName) -> Result<Option<ServerLaunchSpec>>;
 
     /// Return the full `approved_servers` record for `server`, regardless of status.
-    fn get_approved_server(&self, _server: &ServerName) -> Result<Option<ApprovedServerRecord>> {
-        Ok(None)
-    }
+    fn get_approved_server(&self, server: &ServerName) -> Result<Option<ApprovedServerRecord>>;
 
     /// Record a pending launch command mismatch and transition `server` to `changed_held`.
     fn hold_server_command_change(
         &self,
-        _server: &ServerName,
-        _pending_hash: &str,
-        _pending_command_json: &str,
-    ) -> Result<()> {
-        Ok(())
-    }
+        server: &ServerName,
+        pending_hash: &str,
+        pending_command_json: &str,
+    ) -> Result<()>;
 
     /// Return all tool rows (approved, held, rejected) for `server`.
-    fn list_server_tools(&self, _server: &ServerName) -> Result<Vec<ToolReviewRecord>> {
-        Ok(Vec::new())
-    }
+    fn list_server_tools(&self, server: &ServerName) -> Result<Vec<ToolReviewRecord>>;
 
     /// Record an unseen upstream tool as `new_held` with its live definition in `pending_*`.
-    fn hold_new_tool(&self, _server: &ServerName, _def: &ToolDefinition) -> Result<()> {
-        Ok(())
-    }
+    fn hold_new_tool(&self, server: &ServerName, def: &ToolDefinition) -> Result<()>;
 
     /// Record a modified upstream tool as `changed_held` with its live definition in `pending_*`.
-    fn hold_changed_tool(&self, _server: &ServerName, _def: &ToolDefinition) -> Result<()> {
-        Ok(())
-    }
+    fn hold_changed_tool(&self, server: &ServerName, def: &ToolDefinition) -> Result<()>;
 }
 
 /// Read port for live runtime configuration and permission rules.

@@ -137,12 +137,19 @@ impl ElicitationSession {
     }
 
     async fn receive(&mut self) -> Value {
-        let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut line))
-            .await
-            .expect("timed out waiting for server message")
-            .unwrap();
-        serde_json::from_str(&line).unwrap()
+        loop {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut line))
+                .await
+                .expect("timed out waiting for server message")
+                .unwrap();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed")
+            {
+                continue;
+            }
+            return msg;
+        }
     }
 
     fn write_config(&self, contents: &str) {

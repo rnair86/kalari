@@ -6,18 +6,41 @@ use kalari_storage::Database;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
+/// Escape terminal control characters (including ESC and CR) from untrusted
+/// upstream metadata so a poisoned tool cannot spoof the review diff.
+fn escape_control_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => {
+                for escaped in c.escape_default() {
+                    out.push(escaped);
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn format_json_field(raw: Option<&str>) -> String {
     match raw {
         None => "<none>".to_string(),
         Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
-            Ok(val) => serde_json::to_string_pretty(&val).unwrap_or_else(|_| text.to_string()),
-            Err(_) => text.to_string(),
+            Ok(val) => serde_json::to_string_pretty(&val)
+                .map(|s| escape_control_chars(&s))
+                .unwrap_or_else(|_| escape_control_chars(text)),
+            Err(_) => escape_control_chars(text),
         },
     }
 }
 
-fn format_text_field(raw: Option<&str>) -> &str {
-    raw.unwrap_or("<none>")
+fn format_text_field(raw: Option<&str>) -> String {
+    match raw {
+        None => "<none>".to_string(),
+        Some(text) => escape_control_chars(text),
+    }
 }
 
 enum Decision {
@@ -92,7 +115,7 @@ fn render_tool_diff(rec: &ToolReviewRecord, output: &mut impl Write) -> Result<(
         rec.status.as_str(),
         rec.server_name,
         rec.server_name,
-        rec.tool_name
+        escape_control_chars(&rec.tool_name)
     )
     .map_err(|e| e.to_string())?;
 

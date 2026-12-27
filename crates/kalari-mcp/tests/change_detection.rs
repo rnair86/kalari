@@ -364,38 +364,41 @@ async fn mid_session_tool_mutation_holds_tool_excludes_from_list_and_blocks_call
     let (first_resp, _) = recv_response(&mut r, 2).await;
     assert_eq!(first_resp["result"]["content"][0]["text"], "__mutate__");
 
-    // Wait for KalariServer to process the upstream notification and mark echo as changed_held.
+    // Wait for KalariServer to process the upstream notification, mark echo as changed_held,
+    // and forward notifications/tools/list_changed to the client.
+    let mut saw_list_changed = false;
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let db = Database::open(&db_path).unwrap();
-        let pending = db
-            .list_pending_tools(Some(&ServerName::parse("demo").unwrap()))
-            .unwrap();
-        if pending
-            .iter()
-            .any(|t| t.tool_name == "echo" && t.status == ToolStatus::ChangedHeld)
-        {
-            let echo = pending.iter().find(|t| t.tool_name == "echo").unwrap();
-            assert!(
-                echo.pending_description
-                    .as_deref()
-                    .unwrap()
-                    .contains("MUTATED")
-            );
-            assert!(
-                pending
-                    .iter()
-                    .any(|t| t.tool_name == "surprise_tool" && t.status == ToolStatus::NewHeld),
-                "unseen tool should be recorded as new_held"
-            );
-            break;
+    while !saw_list_changed {
+        let msg = tokio::time::timeout(
+            deadline.saturating_duration_since(std::time::Instant::now()),
+            recv_json(&mut r),
+        )
+        .await
+        .expect("timed out waiting for notifications/tools/list_changed from KalariServer");
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+            saw_list_changed = true;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "timed out waiting for echo to transition to changed_held"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let db = Database::open(&db_path).unwrap();
+    let pending = db
+        .list_pending_tools(Some(&ServerName::parse("demo").unwrap()))
+        .unwrap();
+    let echo = pending
+        .iter()
+        .find(|t| t.tool_name == "echo" && t.status == ToolStatus::ChangedHeld)
+        .expect("echo should transition to changed_held");
+    assert!(
+        echo.pending_description
+            .as_deref()
+            .unwrap()
+            .contains("MUTATED")
+    );
+    assert!(
+        pending
+            .iter()
+            .any(|t| t.tool_name == "surprise_tool" && t.status == ToolStatus::NewHeld),
+        "unseen tool should be recorded as new_held"
+    );
 
     // tools/list must now exclude held tools (both echo and surprise_tool).
     send_json(
@@ -435,6 +438,120 @@ async fn mid_session_tool_mutation_holds_tool_excludes_from_list_and_blocks_call
             .contains("TOOL_HELD_CHANGED"),
         "expected TOOL_HELD_CHANGED, got {blocked_resp}"
     );
+
+    drop(w);
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn connect_time_tool_mutation_blocks_triggering_call_with_tool_held_changed() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let config_path = dir.path().join("config.toml");
+    let marker_path = dir.path().join("spawns.log");
+    seed_server(&db_path, &marker_path, &[], false);
+    std::fs::write(
+        &config_path,
+        "version = 1\n[permissions]\ndefault = \"allow\"",
+    )
+    .unwrap();
+
+    // Alter the stored approved hash so live tools/list on initial spawn detects drift.
+    Database::open(&db_path)
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE approved_tools SET canonical_hash = 'stale-hash' WHERE server_name = 'demo' AND tool_name = 'echo'",
+            [],
+        )
+        .unwrap();
+
+    let secrets = Arc::new(CountingSecretStore {
+        reads: Arc::new(AtomicUsize::new(0)),
+        value: String::new(),
+    });
+    let (mut w, mut r, handle) = start_session(&db_path, &config_path, secrets).await;
+
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "should-block" } }
+        }),
+    )
+    .await;
+    let (resp, notifications) = recv_response(&mut r, 2).await;
+    assert_eq!(resp["error"]["code"], -32600);
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("TOOL_HELD_CHANGED"),
+        "expected TOOL_HELD_CHANGED, got {resp}"
+    );
+    assert!(
+        notifications.iter().any(|m| {
+            m.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed")
+        }),
+        "expected notifications/tools/list_changed on connect-time drift, got {notifications:?}"
+    );
+
+    drop(w);
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn server_absent_from_config_blocks_when_stored_launch_hash_mismatches() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let config_path = dir.path().join("config.toml");
+    let marker_path = dir.path().join("spawns.log");
+    seed_server(&db_path, &marker_path, &[], true);
+    std::fs::write(
+        &config_path,
+        "version = 1\n[permissions]\ndefault = \"allow\"",
+    )
+    .unwrap();
+
+    Database::open(&db_path)
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE approved_servers SET launch_hash = 'corrupted-hash' WHERE server_name = 'demo'",
+            [],
+        )
+        .unwrap();
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let secrets = Arc::new(CountingSecretStore {
+        reads: Arc::clone(&reads),
+        value: "secret".to_string(),
+    });
+    let (mut w, mut r, handle) = start_session(&db_path, &config_path, secrets).await;
+
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "blocked" } }
+        }),
+    )
+    .await;
+    let (resp, _) = recv_response(&mut r, 2).await;
+    assert_eq!(resp["error"]["code"], -32600);
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("SERVER_COMMAND_CHANGED"),
+        "expected SERVER_COMMAND_CHANGED, got {resp}"
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(spawn_count(&marker_path), 0);
 
     drop(w);
     let _ = handle.await;

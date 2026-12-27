@@ -198,7 +198,12 @@ fn kalari_serve_tears_down_lingering_upstream_on_eof() {
             "params": { "name": "linger__echo", "arguments": { "text": "hi" } }
         }),
     );
-    let call_resp = recv(&mut stdout);
+    let call_resp = loop {
+        let msg = recv(&mut stdout);
+        if msg.get("id").and_then(Value::as_u64) == Some(2) {
+            break msg;
+        }
+    };
     assert_eq!(call_resp["result"]["content"][0]["text"], "hi");
 
     // Close client stdin; kalari serve must force-kill the 15s-lingering child well before 10s.

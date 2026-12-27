@@ -140,9 +140,16 @@ impl Session {
     }
 
     async fn receive(&mut self) -> Value {
-        let mut line = String::new();
-        self.reader.read_line(&mut line).await.unwrap();
-        serde_json::from_str(&line).unwrap()
+        loop {
+            let mut line = String::new();
+            self.reader.read_line(&mut line).await.unwrap();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed")
+            {
+                continue;
+            }
+            return msg;
+        }
     }
 
     async fn call(&mut self, name: &str, arguments: Value) -> Value {

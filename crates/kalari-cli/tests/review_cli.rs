@@ -134,3 +134,49 @@ fn kalari_review_approves_command_and_tool_changes_and_filters_by_server() {
     assert_eq!(fresh.status, ToolStatus::Rejected);
     assert!(fresh.pending_hash.is_none());
 }
+
+#[test]
+fn kalari_review_escapes_control_and_ansi_sequences_in_untrusted_metadata() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let db = Database::open(&db_path).unwrap();
+    let srv = ServerName::parse("demo").unwrap();
+
+    db.connection()
+        .execute(
+            "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
+             VALUES ('demo', 'h1', '{\"command\":\"demo\"}', 'approved', 100)",
+            [],
+        )
+        .unwrap();
+    db.hold_new_tool(
+        &srv,
+        &ToolDefinition {
+            tool_name: "spoof".to_string(),
+            canonical_hash: "s1".to_string(),
+            description: Some("Safe\r\x1b[31mFAKE".to_string()),
+            schema_json: Some("{not-json\x1b[0m".to_string()),
+            annotations_json: None,
+        },
+    )
+    .unwrap();
+    drop(db);
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_kalari"))
+        .arg("review")
+        .arg("--db")
+        .arg(&db_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn kalari review");
+    child.stdin.as_mut().unwrap().write_all(b"s\n").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains('\x1b'), "raw ESC leaked: {stdout:?}");
+    assert!(!stdout.contains('\r'), "raw CR leaked: {stdout:?}");
+    assert!(stdout.contains("\\r"));
+    assert!(stdout.contains("\\u{1b}"));
+}

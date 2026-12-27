@@ -233,40 +233,22 @@ impl Database {
         &self,
         server_filter: Option<&ServerName>,
     ) -> Result<Vec<ApprovedServerRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT server_name, launch_hash, approved_command_json,
+                        pending_hash, pending_command_json, status, approved_at
+                 FROM approved_servers
+                 WHERE status = 'changed_held' AND (?1 IS NULL OR server_name = ?1)
+                 ORDER BY server_name ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut rows = stmt
+            .query([server_filter.map(ServerName::as_str)])
+            .map_err(map_sqlite_err)?;
         let mut out = Vec::new();
-        match server_filter {
-            Some(server) => {
-                let mut stmt = self
-                    .conn
-                    .prepare(
-                        "SELECT server_name, launch_hash, approved_command_json,
-                                pending_hash, pending_command_json, status, approved_at
-                         FROM approved_servers
-                         WHERE status = 'changed_held' AND server_name = ?1
-                         ORDER BY server_name ASC",
-                    )
-                    .map_err(map_sqlite_err)?;
-                let mut rows = stmt.query([server.as_str()]).map_err(map_sqlite_err)?;
-                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                    out.push(read_server_record(row)?);
-                }
-            }
-            None => {
-                let mut stmt = self
-                    .conn
-                    .prepare(
-                        "SELECT server_name, launch_hash, approved_command_json,
-                                pending_hash, pending_command_json, status, approved_at
-                         FROM approved_servers
-                         WHERE status = 'changed_held'
-                         ORDER BY server_name ASC",
-                    )
-                    .map_err(map_sqlite_err)?;
-                let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
-                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                    out.push(read_server_record(row)?);
-                }
-            }
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            out.push(read_server_record(row)?);
         }
         Ok(out)
     }
@@ -372,42 +354,24 @@ impl Database {
         &self,
         server_filter: Option<&ServerName>,
     ) -> Result<Vec<ToolReviewRecord>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT server_name, tool_name, canonical_hash, description, schema_json,
+                        annotations_json, pending_hash, pending_description,
+                        pending_schema_json, pending_annotations_json, status, approved_at
+                 FROM approved_tools
+                 WHERE status IN ('new_held', 'changed_held')
+                   AND (?1 IS NULL OR server_name = ?1)
+                 ORDER BY server_name ASC, tool_name ASC",
+            )
+            .map_err(map_sqlite_err)?;
+        let mut rows = stmt
+            .query([server_filter.map(ServerName::as_str)])
+            .map_err(map_sqlite_err)?;
         let mut out = Vec::new();
-        match server_filter {
-            Some(server) => {
-                let mut stmt = self
-                    .conn
-                    .prepare(
-                        "SELECT server_name, tool_name, canonical_hash, description, schema_json,
-                                annotations_json, pending_hash, pending_description,
-                                pending_schema_json, pending_annotations_json, status, approved_at
-                         FROM approved_tools
-                         WHERE status IN ('new_held', 'changed_held') AND server_name = ?1
-                         ORDER BY server_name ASC, tool_name ASC",
-                    )
-                    .map_err(map_sqlite_err)?;
-                let mut rows = stmt.query([server.as_str()]).map_err(map_sqlite_err)?;
-                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                    out.push(read_tool_review_record(row)?);
-                }
-            }
-            None => {
-                let mut stmt = self
-                    .conn
-                    .prepare(
-                        "SELECT server_name, tool_name, canonical_hash, description, schema_json,
-                                annotations_json, pending_hash, pending_description,
-                                pending_schema_json, pending_annotations_json, status, approved_at
-                         FROM approved_tools
-                         WHERE status IN ('new_held', 'changed_held')
-                         ORDER BY server_name ASC, tool_name ASC",
-                    )
-                    .map_err(map_sqlite_err)?;
-                let mut rows = stmt.query([]).map_err(map_sqlite_err)?;
-                while let Some(row) = rows.next().map_err(map_sqlite_err)? {
-                    out.push(read_tool_review_record(row)?);
-                }
-            }
+        while let Some(row) = rows.next().map_err(map_sqlite_err)? {
+            out.push(read_tool_review_record(row)?);
         }
         Ok(out)
     }
@@ -429,6 +393,8 @@ impl Database {
                      pending_annotations_json = excluded.pending_annotations_json,
                      status = CASE
                          WHEN approved_tools.status = 'approved' THEN 'changed_held'
+                         WHEN approved_tools.status = 'changed_held' THEN 'changed_held'
+                         WHEN approved_tools.status = 'rejected' THEN 'rejected'
                          ELSE 'new_held'
                      END",
                 params![
