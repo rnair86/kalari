@@ -810,7 +810,16 @@ async fn notification_tools_list_error_redacts_secret_and_stays_held_after_refre
     let db_path = dir.path().join("kalari.db");
     let config_path = dir.path().join("config.toml");
     let marker_path = dir.path().join("spawns.log");
-    seed_server(&db_path, &marker_path, &[], true);
+    let recover_gate = dir.path().join("recover.gate");
+    seed_server(
+        &db_path,
+        &marker_path,
+        &[(
+            "FAKE_MCP_RECOVER_GATE",
+            recover_gate.to_string_lossy().as_ref(),
+        )],
+        true,
+    );
     std::fs::write(
         &config_path,
         "version = 1\n[permissions]\ndefault = \"allow\"",
@@ -934,6 +943,49 @@ async fn notification_tools_list_error_redacts_secret_and_stays_held_after_refre
             .contains("TOOL_HELD_CHANGED"),
         "expected TOOL_HELD_CHANGED while verification failed, got {blocked_resp}"
     );
+
+    // Signal upstream recovery; it emits a new list_changed and serves a valid tools/list.
+    std::fs::write(&recover_gate, "go").unwrap();
+    let recover_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_recovery = false;
+    while !saw_recovery {
+        let msg = tokio::time::timeout(
+            recover_deadline.saturating_duration_since(std::time::Instant::now()),
+            recv_json(&mut r),
+        )
+        .await
+        .expect("timed out waiting for recovery notifications/tools/list_changed");
+        if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed") {
+            saw_recovery = true;
+        }
+    }
+
+    send_json(
+        &mut w,
+        &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    let (recovered_list, _) = recv_response(&mut r, 5).await;
+    let recovered_names: Vec<&str> = recovered_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(recovered_names, vec!["demo__echo"]);
+
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "recovered" } }
+        }),
+    )
+    .await;
+    let (recovered_call, _) = recv_response(&mut r, 6).await;
+    assert_eq!(recovered_call["result"]["content"][0]["text"], "recovered");
 
     drop(w);
     let _ = handle.await;

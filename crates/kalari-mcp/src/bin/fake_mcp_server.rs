@@ -101,7 +101,27 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                     || FAIL_TOOLS_LIST.load(Ordering::SeqCst)
                 {
                     let key = leaked_key();
-                    return send_error(req_id, -32000, &format!("tools/list failed with {key}"));
+                    send_error(req_id, -32000, &format!("tools/list failed with {key}"))?;
+                    if let Ok(gate) = std::env::var("FAKE_MCP_RECOVER_GATE")
+                        && FAIL_TOOLS_LIST.swap(false, Ordering::SeqCst)
+                    {
+                        std::thread::spawn(move || {
+                            let deadline =
+                                std::time::Instant::now() + std::time::Duration::from_secs(10);
+                            while !std::path::Path::new(&gate).exists()
+                                && std::time::Instant::now() < deadline
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(10));
+                            }
+                            if std::path::Path::new(&gate).exists() {
+                                let _ = send(&json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/tools/list_changed"
+                                }));
+                            }
+                        });
+                    }
+                    return Ok(());
                 }
                 if !TOOL_MUTATED.load(Ordering::SeqCst)
                     && std::env::var_os("FAKE_MCP_REORDER_ECHO_SCHEMA").is_some()
