@@ -2,6 +2,10 @@
 //! `tools/list` and lazy upstream stdio spawning on first `tools/call`.
 
 use crate::SUPPORTED_PROTOCOL_VERSIONS;
+use crate::drift::{
+    DriftState, UpstreamHandler, find_held_tool_by_exposed_name, refresh_catalog_from_store,
+    verify_launch_command, verify_upstream_tools,
+};
 use crate::elicitation::{
     DEFAULT_REQUEST_STATE_TTL, RequestStateStore, build_approval_form_params,
     build_input_required_result, canonical_args_hash, validate_elicit_result,
@@ -60,7 +64,7 @@ pub enum ServerError {
 
 /// A running upstream and what is needed to keep its secrets out of errors.
 struct Upstream {
-    client: RunningService<RoleClient, ()>,
+    client: RunningService<RoleClient, UpstreamHandler>,
     redactor: Redactor,
     stderr: StderrCapture,
 }
@@ -71,8 +75,10 @@ type ClientSlot = Arc<Mutex<Option<Arc<Upstream>>>>;
 #[derive(Clone)]
 struct SpawnDeps {
     store: Arc<dyn CatalogStore>,
+    config: Arc<dyn ConfigStore>,
     secrets: Arc<dyn SecretStore>,
     stderr_sink: StderrSink,
+    drift: DriftState,
 }
 
 #[cfg(unix)]
@@ -137,22 +143,17 @@ impl UpstreamPool {
         }
 
         let store = Arc::clone(&deps.store);
+        let config = Arc::clone(&deps.config);
         let secrets = Arc::clone(&deps.secrets);
         let server_name = server.clone();
-        // The store and the OS keychain both block.
+        // Step 6: Verify launch_hash BEFORE reading the OS keychain or spawning any process.
+        // The store, config, and OS keychain all block.
         let ResolvedLaunch { spec, secrets } = tokio::task::spawn_blocking(move || {
-            let spec = store
-                .get_approved_server_command(&server_name)
-                .map_err(|err| {
-                    McpError::internal_error(format!("store lookup failed: {err}"), None)
-                })?
-                .ok_or_else(|| {
-                    McpError::invalid_params(
-                        format!("server '{server_name}' is not approved"),
-                        None,
-                    )
-                })?;
-            resolve_secrets(&spec, secrets.as_ref()).map_err(secret_error)
+            let current_cfg = config
+                .current()
+                .map_err(|err| blocked("ERR_CONFIG_INVALID", err))?;
+            let approved_spec = verify_launch_command(&server_name, store.as_ref(), &current_cfg)?;
+            resolve_secrets(&approved_spec, secrets.as_ref()).map_err(secret_error)
         })
         .await
         .map_err(|err| McpError::internal_error(format!("launch task failed: {err}"), None))??;
@@ -183,13 +184,20 @@ impl UpstreamPool {
             redactor.clone(),
             Arc::clone(&deps.stderr_sink),
         );
+        let upstream_handler = UpstreamHandler {
+            server_name: server.clone(),
+            store: Arc::clone(&deps.store),
+            drift: deps.drift.clone(),
+            redactor: redactor.clone(),
+            stderr_sink: Arc::clone(&deps.stderr_sink),
+        };
         let initialized = tokio::select! {
-            res = ().serve(child) => res,
+            res = upstream_handler.serve(child) => res,
             _ = shutdown_rx.changed() => {
                 return Err(McpError::internal_error("kalari serve is shutting down", None));
             }
         };
-        let running = match initialized {
+        let mut running = match initialized {
             Ok(running) => running,
             Err(err) => {
                 let message =
@@ -198,6 +206,18 @@ impl UpstreamPool {
                 return Err(McpError::internal_error(format!("{message}{suffix}"), None));
             }
         };
+        // Immediately verify live tools/list against approved_tools before returning.
+        match verify_upstream_tools(server, running.peer(), &deps.store, &deps.drift, &redactor)
+            .await
+        {
+            Ok(true) => deps.drift.notify_client_list_changed().await,
+            Ok(false) => {}
+            Err(err) => {
+                running.cancellation_token().cancel();
+                let _ = running.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+                return Err(err);
+            }
+        }
         let client = Arc::new(Upstream {
             client: running,
             redactor,
@@ -256,8 +276,6 @@ impl UpstreamPool {
 pub struct KalariServer {
     deps: SpawnDeps,
     config: Arc<dyn ConfigStore>,
-    catalog: Arc<ToolCatalog>,
-    exposed_tools: Arc<Vec<Tool>>,
     pool: Arc<UpstreamPool>,
     request_states: Arc<RequestStateStore>,
 }
@@ -278,25 +296,30 @@ impl KalariServer {
         state_ttl: Duration,
     ) -> Result<Self, ServerError> {
         let records = store.list_approved_tools()?;
-        let catalog = ToolCatalog::from_approved_tools(records)?;
+        let catalog = Arc::new(ToolCatalog::from_approved_tools(records)?);
         let exposed_tools = catalog
             .entries()
             .iter()
             .map(catalog_entry_to_tool)
             .collect::<Result<Vec<_>, _>>()?;
         let request_states = RequestStateStore::new(state_ttl).map_err(ServerError::Elicitation)?;
+        let drift = DriftState::new(catalog, exposed_tools);
         Ok(Self {
             deps: SpawnDeps {
                 store,
+                config: Arc::clone(&config),
                 secrets: Arc::new(LockedSecretStore),
                 stderr_sink: process_stderr_sink(),
+                drift,
             },
             config,
-            catalog: Arc::new(catalog),
-            exposed_tools: Arc::new(exposed_tools),
             pool: Arc::new(UpstreamPool::default()),
             request_states: Arc::new(request_states),
         })
+    }
+
+    fn is_tool_held(&self, server: &ServerName, tool_name: &str) -> bool {
+        self.deps.drift.is_tool_held(server, tool_name)
     }
 
     /// Resolve `keychain:` references from `secrets`. Without this, any server
@@ -475,7 +498,7 @@ impl KalariServer {
     }
 }
 
-fn blocked(code: &'static str, reason: impl std::fmt::Display) -> McpError {
+pub(crate) fn blocked(code: &'static str, reason: impl std::fmt::Display) -> McpError {
     McpError::invalid_request(
         format!("{code}: {reason}"),
         Some(serde_json::json!({ "code": code })),
@@ -491,7 +514,7 @@ fn unsupported_elicitation_error(original_name: &str) -> McpError {
     )
 }
 
-fn catalog_entry_to_tool(entry: &CatalogEntry) -> Result<Tool, ServerError> {
+pub(crate) fn catalog_entry_to_tool(entry: &CatalogEntry) -> Result<Tool, ServerError> {
     let input_schema: JsonObject = match entry.schema_json.as_deref() {
         Some(raw) => serde_json::from_str::<JsonObject>(raw).map_err(|source| {
             ServerError::InvalidToolMetadata {
@@ -547,11 +570,19 @@ impl ServerHandler for KalariServer {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
-        Ok(ListToolsResult::with_all_items(
-            (*self.exposed_tools).clone(),
-        ))
+        self.deps.drift.set_client_peer(context.peer.clone()).await;
+        let store = Arc::clone(&self.deps.store);
+        let drift = self.deps.drift.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || refresh_catalog_from_store(store.as_ref(), &drift))
+                .await
+                .map_err(|err| {
+                    McpError::internal_error(format!("catalog refresh task failed: {err}"), None)
+                })??;
+        let tools = self.deps.drift.exposed_tools()?;
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -559,10 +590,72 @@ impl ServerHandler for KalariServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
-        let entry = self.catalog.resolve(request.name.as_ref()).ok_or_else(|| {
-            McpError::invalid_params(format!("unknown tool: {}", request.name), None)
-        })?;
+        self.deps.drift.set_client_peer(context.peer.clone()).await;
+        let entry = match self.deps.drift.resolve(request.name.as_ref())? {
+            Some(entry) => entry,
+            None => {
+                let store = Arc::clone(&self.deps.store);
+                let drift = self.deps.drift.clone();
+                let name = request.name.to_string();
+                let resolved_after_refresh = tokio::task::spawn_blocking(move || {
+                    refresh_catalog_from_store(store.as_ref(), &drift)?;
+                    drift.resolve(&name)
+                })
+                .await
+                .map_err(|err| {
+                    McpError::internal_error(format!("catalog refresh task failed: {err}"), None)
+                })??;
+                if let Some(entry) = resolved_after_refresh {
+                    entry
+                } else {
+                    if let Some((server, tool)) = self
+                        .deps
+                        .drift
+                        .find_held_exposed_name(request.name.as_ref())
+                    {
+                        return Err(blocked(
+                            "TOOL_HELD_CHANGED",
+                            format!(
+                                "'{server}__{tool}' is held pending review due to a definition change; run 'kalari review {server}'"
+                            ),
+                        ));
+                    }
+                    let store = Arc::clone(&self.deps.store);
+                    let name = request.name.to_string();
+                    let held = tokio::task::spawn_blocking(move || {
+                        find_held_tool_by_exposed_name(store.as_ref(), &name)
+                    })
+                    .await
+                    .map_err(|err| {
+                        McpError::internal_error(format!("held lookup task failed: {err}"), None)
+                    })??;
+                    if let Some((server, tool)) = held {
+                        return Err(blocked(
+                            "TOOL_HELD_CHANGED",
+                            format!(
+                                "'{server}__{tool}' is held pending review due to a definition change; run 'kalari review {server}'"
+                            ),
+                        ));
+                    }
+                    return Err(McpError::invalid_params(
+                        format!("unknown tool: {}", request.name),
+                        None,
+                    ));
+                }
+            }
+        };
+        let entry = &entry;
         let original_name = entry.original_name();
+
+        if self.is_tool_held(&entry.server_name, &entry.original_tool_name) {
+            return Err(blocked(
+                "TOOL_HELD_CHANGED",
+                format!(
+                    "'{original_name}' is held pending review due to a definition change; run 'kalari review {}'",
+                    entry.server_name
+                ),
+            ));
+        }
 
         let approved = match self.evaluate_permission(entry).await? {
             Effect::Allow => false,
@@ -599,8 +692,17 @@ impl ServerHandler for KalariServer {
             }
             res = self.pool.get_or_spawn(&entry.server_name, &self.deps) => res?,
         };
-        // Starting the upstream can be slow, and the rules may have changed meanwhile.
+        // Starting the upstream can be slow, and the rules or tool hashes may have changed meanwhile.
         self.recheck_before_dispatch(entry, approved).await?;
+        if self.is_tool_held(&entry.server_name, &entry.original_tool_name) {
+            return Err(blocked(
+                "TOOL_HELD_CHANGED",
+                format!(
+                    "'{original_name}' is held pending review due to a definition change; run 'kalari review {}'",
+                    entry.server_name
+                ),
+            ));
+        }
 
         let mut upstream_params = CallToolRequestParams::new(entry.original_tool_name.clone());
         if let Some(args) = request.arguments {
@@ -708,7 +810,10 @@ pub async fn serve_stdio(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kalari_core::{ApprovedToolRecord, Config, Result as CoreResult, ServerLaunchSpec};
+    use kalari_core::{
+        ApprovedServerRecord, ApprovedToolRecord, Config, Result as CoreResult, ServerLaunchSpec,
+        ToolDefinition, ToolReviewRecord,
+    };
 
     struct InMemoryCatalogStore {
         tools: Vec<ApprovedToolRecord>,
@@ -724,6 +829,34 @@ mod tests {
             _server: &ServerName,
         ) -> CoreResult<Option<ServerLaunchSpec>> {
             Ok(None)
+        }
+
+        fn get_approved_server(
+            &self,
+            _server: &ServerName,
+        ) -> CoreResult<Option<ApprovedServerRecord>> {
+            Ok(None)
+        }
+
+        fn hold_server_command_change(
+            &self,
+            _server: &ServerName,
+            _pending_hash: &str,
+            _pending_command_json: &str,
+        ) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn list_server_tools(&self, _server: &ServerName) -> CoreResult<Vec<ToolReviewRecord>> {
+            Ok(Vec::new())
+        }
+
+        fn hold_new_tool(&self, _server: &ServerName, _def: &ToolDefinition) -> CoreResult<()> {
+            Ok(())
+        }
+
+        fn hold_changed_tool(&self, _server: &ServerName, _def: &ToolDefinition) -> CoreResult<()> {
+            Ok(())
         }
     }
 
@@ -752,8 +885,9 @@ mod tests {
         });
 
         let server = KalariServer::from_store(store, no_config()).unwrap();
-        assert_eq!(server.exposed_tools.len(), 1);
-        assert_eq!(server.exposed_tools[0].name, "demo__ping");
+        let tools = server.deps.drift.exposed_tools().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "demo__ping");
     }
 
     #[test]

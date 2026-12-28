@@ -2,6 +2,7 @@
 
 use kalari_core::{
     InMemorySecretStore, LockedSecretStore, SecretRef, SecretStore, ServerLaunchSpec,
+    launch_command_hash, tool_canonical_hash,
 };
 use kalari_mcp::server::KalariServer;
 use kalari_storage::{ConfigSource, Database, SqliteCatalogStore};
@@ -39,6 +40,7 @@ impl Harness {
                 "FAKE_MCP_SPAWN_MARKER".to_string(),
                 dir.path().join("spawns.log").display().to_string(),
             ),
+            ("FAKE_MCP_INCLUDE_TEST_TOOLS".to_string(), "1".to_string()),
         ]);
         for (key, value) in extra_env {
             env.insert((*key).to_string(), (*value).to_string());
@@ -48,19 +50,26 @@ impl Harness {
             args: args.iter().map(|a| (*a).to_string()).collect(),
             env,
         };
+        let lhash = launch_command_hash(&spec.command, &spec.args);
         db.connection()
             .execute(
                 "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
-                 VALUES ('demo', 'h', ?1, 'approved', 1)",
-                [serde_json::to_string(&spec).unwrap()],
+                 VALUES ('demo', ?1, ?2, 'approved', 1)",
+                [&lhash, &serde_json::to_string(&spec).unwrap()],
             )
             .unwrap();
-        for tool in ["get_env", "get_args", "leak"] {
+        for (tool, desc) in [
+            ("get_env", "Reads env var"),
+            ("get_args", "Reads argv"),
+            ("leak", "Leaks test canary"),
+        ] {
+            let hash =
+                tool_canonical_hash(tool, Some(desc), Some(&json!({ "type": "object" })), None);
             db.connection()
                 .execute(
-                    "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, status, approved_at)
-                     VALUES ('demo', ?1, 'h', 'approved', 1)",
-                    [tool],
+                    "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, status, approved_at)
+                     VALUES ('demo', ?1, ?2, ?3, '{\"type\":\"object\"}', 'approved', 1)",
+                    [tool, &hash, desc],
                 )
                 .unwrap();
         }
@@ -124,9 +133,16 @@ impl Harness {
         let id = self.next_id;
         self.send(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await;
-        let mut line = String::new();
-        assert!(self.reader.read_line(&mut line).await.unwrap() > 0);
-        serde_json::from_str(&line).unwrap()
+        loop {
+            let mut line = String::new();
+            assert!(self.reader.read_line(&mut line).await.unwrap() > 0);
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed")
+            {
+                continue;
+            }
+            return msg;
+        }
     }
 
     async fn call(&mut self, tool: &str, arguments: Value) -> Value {

@@ -1,4 +1,4 @@
-use kalari_core::ServerLaunchSpec;
+use kalari_core::{ServerLaunchSpec, launch_command_hash, tool_canonical_hash};
 use kalari_mcp::elicitation::{APPROVAL_INPUT_REQUEST_ID, DEFAULT_REQUEST_STATE_TTL};
 use kalari_mcp::server::KalariServer;
 use kalari_storage::{ConfigSource, Database, SqliteCatalogStore};
@@ -29,19 +29,32 @@ impl ElicitationSession {
                 dir.path().join("spawns.log").to_string_lossy().into_owned(),
             )]),
         };
+        let lhash = launch_command_hash(&spec.command, &spec.args);
+        let echo_schema = json!({
+            "type": "object",
+            "properties": { "text": { "type": "string" } },
+            "required": ["text"]
+        });
+        let echo_ann = json!({ "readOnlyHint": true, "destructiveHint": false });
+        let echo_hash = tool_canonical_hash(
+            "echo",
+            Some("Echoes input text back to the caller."),
+            Some(&echo_schema),
+            Some(&echo_ann),
+        );
         let db = Database::open(&db_path).unwrap();
         db.connection()
             .execute(
                 "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
-                 VALUES ('fake-srv', 'h1', ?1, 'approved', 100)",
-                [serde_json::to_string(&spec).unwrap()],
+                 VALUES ('fake-srv', ?1, ?2, 'approved', 100)",
+                [&lhash, &serde_json::to_string(&spec).unwrap()],
             )
             .unwrap();
         db.connection()
             .execute(
-                "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, status, approved_at)
-                 VALUES ('fake-srv', 'echo', 't1', 'approved', 100)",
-                [],
+                "INSERT INTO approved_tools (server_name, tool_name, canonical_hash, description, schema_json, annotations_json, status, approved_at)
+                 VALUES ('fake-srv', 'echo', ?1, 'Echoes input text back to the caller.', ?2, ?3, 'approved', 100)",
+                [&echo_hash, &echo_schema.to_string(), &echo_ann.to_string()],
             )
             .unwrap();
         drop(db);
@@ -124,12 +137,19 @@ impl ElicitationSession {
     }
 
     async fn receive(&mut self) -> Value {
-        let mut line = String::new();
-        tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut line))
-            .await
-            .expect("timed out waiting for server message")
-            .unwrap();
-        serde_json::from_str(&line).unwrap()
+        loop {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut line))
+                .await
+                .expect("timed out waiting for server message")
+                .unwrap();
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg.get("method").and_then(Value::as_str) == Some("notifications/tools/list_changed")
+            {
+                continue;
+            }
+            return msg;
+        }
     }
 
     fn write_config(&self, contents: &str) {

@@ -1,3 +1,5 @@
+mod cmd_review;
+
 use clap::{Parser, Subcommand};
 use kalari_storage::{ConfigSource, OsKeychainStore, SqliteCatalogStore};
 use std::path::PathBuf;
@@ -25,6 +27,16 @@ enum Commands {
 
         /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
         /// Permission rules are read from `config.toml` in the same directory.
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// Inspect and approve or reject held server commands and tool changes.
+    Review {
+        /// Optional server name filter.
+        server: Option<String>,
+
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -122,6 +134,26 @@ async fn main() -> ExitCode {
                     .await
             {
                 eprintln!("kalari serve: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Some(Commands::Review { server, db }) => {
+            let db_path = match resolve_db_path(db) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("kalari review: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut input = stdin.lock();
+            let mut output = stdout.lock();
+            if let Err(err) =
+                cmd_review::run_review(&db_path, server.as_deref(), &mut input, &mut output)
+            {
+                eprintln!("kalari review: {err}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS

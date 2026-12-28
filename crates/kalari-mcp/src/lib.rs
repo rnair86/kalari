@@ -1,3 +1,4 @@
+mod drift;
 pub mod elicitation;
 pub mod launcher;
 pub mod naming;
