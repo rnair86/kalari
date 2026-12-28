@@ -169,3 +169,40 @@ pub(crate) async fn finish_audit_event(
     };
     let _ = tokio::task::spawn_blocking(move || history.finish_event(id, &finish)).await;
 }
+
+/// Best-effort `skill_load` row; loading is read-only, so a failed write does not block it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_skill_load(
+    history: Option<&Arc<dyn HistoryStore>>,
+    session_id: &str,
+    project_root: &str,
+    skill: &str,
+    arg_names_json: &str,
+    decision: &'static str,
+    outcome: ActivityOutcome,
+    error_code: Option<&'static str>,
+) {
+    let Some(history) = history.cloned() else {
+        return;
+    };
+    let event = NewActivityEvent {
+        session_id: session_id.to_string(),
+        project_root: project_root.to_string(),
+        event_kind: "skill_load".to_string(),
+        server_name: None,
+        capability_name: Some(skill.to_string()),
+        decision: Some(decision.to_string()),
+        arg_names_json: Some(arg_names_json.to_string()),
+        redacted_args: None,
+    };
+    let finish = FinishActivityEvent {
+        outcome,
+        latency_ms: 0,
+        error_code: error_code.map(str::to_string),
+    };
+    let _ = tokio::task::spawn_blocking(move || {
+        let id = history.insert_started(&event)?;
+        history.finish_event(id, &finish)
+    })
+    .await;
+}

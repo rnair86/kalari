@@ -1,8 +1,15 @@
 use clap::{Parser, Subcommand};
 use kalari_cli::cmd_add::{AddRequest, run_add};
+use kalari_cli::cmd_skill::{
+    AddSkillRequest, SkillAction, is_skill_source, run_add_skill, run_skill,
+};
 use kalari_cli::{cmd_history, cmd_review};
 use kalari_core::{DEFAULT_RETENTION_DAYS, HistoryStore};
-use kalari_storage::{ConfigSource, OsKeychainStore, SqliteCatalogStore, SqliteHistoryStore};
+use kalari_skills::github::GitHubFetcher;
+use kalari_skills::store::SkillStore;
+use kalari_storage::{
+    ConfigSource, OsKeychainStore, SqliteCatalogStore, SqliteHistoryStore, SqliteSkillCatalog,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -20,14 +27,19 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Review and add an MCP server from `mcpServers` JSON.
+    /// Review and add an MCP server or a skill.
     Add {
-        /// Pasted JSON, or the path to a JSON file.
+        /// Server JSON or its file path; or a skill as `owner/repo`, a GitHub
+        /// URL, or an `npx skills add` command (parsed, never run).
         source: String,
 
         /// Name to add the server under.
         #[arg(long = "as", value_name = "ALIAS")]
         alias: Option<String>,
+
+        /// Skill to install from a repository that holds several.
+        #[arg(long)]
+        skill: Option<String>,
 
         /// Accept the command and proposed rules without asking.
         #[arg(long)]
@@ -60,6 +72,16 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
+    /// Manage installed skills.
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommand,
+
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        #[arg(long, global = true)]
+        db: Option<PathBuf>,
+    },
+
     /// Inspect local tool call and approval history.
     History {
         /// Show the most recent N events.
@@ -74,6 +96,38 @@ enum Commands {
         #[arg(long)]
         db: Option<PathBuf>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillCommand {
+    /// List installed skills and their pinned commits.
+    List,
+    /// Review and apply the newest commit of one or all skills.
+    Update {
+        name: Option<String>,
+        /// Apply without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Serve an earlier installed version.
+    Rollback {
+        name: String,
+        /// Commit SHA or prefix; defaults to the previous version.
+        commit: Option<String>,
+    },
+    /// Uninstall a skill.
+    Remove { name: String },
+}
+
+impl From<SkillCommand> for SkillAction {
+    fn from(command: SkillCommand) -> Self {
+        match command {
+            SkillCommand::List => Self::List,
+            SkillCommand::Update { name, yes } => Self::Update { name, yes },
+            SkillCommand::Rollback { name, commit } => Self::Rollback { name, commit },
+            SkillCommand::Remove { name } => Self::Remove { name },
+        }
+    }
 }
 
 fn resolve_db_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -166,6 +220,7 @@ async fn main() -> ExitCode {
         Some(Commands::Add {
             source,
             alias,
+            skill,
             yes,
             db,
         }) => {
@@ -176,14 +231,36 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let mut input = std::io::stdin().lock();
+            let mut output = std::io::stdout();
+            if is_skill_source(&source) {
+                let request = AddSkillRequest {
+                    source: &source,
+                    alias: alias.as_deref(),
+                    skill: skill.as_deref(),
+                    assume_yes: yes,
+                    db_path: &db_path,
+                };
+                let result = match GitHubFetcher::new() {
+                    Ok(fetcher) => run_add_skill(&request, &fetcher, &mut input, &mut output).await,
+                    Err(err) => Err(err.to_string()),
+                };
+                if let Err(err) = result {
+                    eprintln!("kalari add: {err}");
+                    return ExitCode::FAILURE;
+                }
+                return ExitCode::SUCCESS;
+            }
+            if skill.is_some() {
+                eprintln!("kalari add: --skill applies only to skill sources");
+                return ExitCode::FAILURE;
+            }
             let request = AddRequest {
                 source: &source,
                 alias: alias.as_deref(),
                 assume_yes: yes,
                 db_path: &db_path,
             };
-            let mut input = std::io::stdin().lock();
-            let mut output = std::io::stdout();
             if let Err(err) = run_add(&request, &OsKeychainStore, &mut input, &mut output).await {
                 eprintln!("kalari add: {err}");
                 return ExitCode::FAILURE;
@@ -206,6 +283,8 @@ async fn main() -> ExitCode {
                 }
             };
             let store = Arc::new(SqliteCatalogStore::new(db_path.clone()));
+            let skills_root = SkillStore::root_for(&db_path);
+            let skills = Arc::new(SqliteSkillCatalog::new(db_path.clone()));
             let history = Arc::new(SqliteHistoryStore::new(db_path));
             let retention_days = config
                 .current()
@@ -220,6 +299,8 @@ async fn main() -> ExitCode {
                 Arc::new(OsKeychainStore),
                 history,
                 project_root,
+                skills,
+                skills_root,
             )
             .await
             {
@@ -244,6 +325,28 @@ async fn main() -> ExitCode {
                 cmd_review::run_review(&db_path, server.as_deref(), &mut input, &mut output)
             {
                 eprintln!("kalari review: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Some(Commands::Skill { command, db }) => {
+            let db_path = match resolve_db_path(db).and_then(create_parent_dir) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("kalari skill: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let mut input = std::io::stdin().lock();
+            let mut output = std::io::stdout();
+            let result = match GitHubFetcher::new() {
+                Ok(fetcher) => {
+                    run_skill(&command.into(), &db_path, &fetcher, &mut input, &mut output).await
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            if let Err(err) = result {
+                eprintln!("kalari skill: {err}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS

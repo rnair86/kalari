@@ -23,6 +23,10 @@ pub enum KalariError {
     #[error("invalid secret reference in {0}: expected keychain:<server>/<var>")]
     InvalidSecretRef(String),
 
+    /// A skill request that cannot be carried out as asked.
+    #[error("{0}")]
+    Skill(String),
+
     #[error("storage error: {0}")]
     Storage(String),
 
@@ -32,6 +36,9 @@ pub enum KalariError {
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
 }
+
+/// Namespace of built-in tools such as `kalari__load_skill`; no upstream server may use it.
+pub const RESERVED_SERVER_NAME: &str = "kalari";
 
 /// Approval status of an upstream MCP server launch command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

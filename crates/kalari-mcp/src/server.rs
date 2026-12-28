@@ -19,10 +19,11 @@ use crate::elicitation::{
 use crate::launcher::{build_tokio_command, resolve_launch_command};
 use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
 use crate::redactor::Redactor;
+use crate::skills::{LOAD_SKILL, Skills};
 use crate::stderr::{StderrCapture, StderrSink, process_stderr_sink};
 use kalari_core::{
-    ActivityOutcome, CatalogStore, ConfigStore, Effect, HistoryStore, KalariError,
-    LockedSecretStore, ResolvedLaunch, SecretStore, ServerName, evaluate_rule,
+    ActivityOutcome, CatalogStore, Config, ConfigStore, Effect, HistoryStore, KalariError,
+    LockedSecretStore, ResolvedLaunch, SecretStore, ServerName, SkillCatalog, evaluate_rule,
     extract_arg_names_json, resolve_secrets,
 };
 use rmcp::{
@@ -37,6 +38,7 @@ use rmcp::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -357,6 +359,7 @@ pub struct KalariServer {
     config: Arc<dyn ConfigStore>,
     pool: Arc<UpstreamPool>,
     request_states: Arc<RequestStateStore>,
+    skills: Option<Arc<Skills>>,
 }
 
 impl KalariServer {
@@ -400,6 +403,7 @@ impl KalariServer {
             config,
             pool: Arc::new(UpstreamPool::default()),
             request_states: Arc::new(request_states),
+            skills: None,
         })
     }
 
@@ -418,6 +422,24 @@ impl KalariServer {
     pub fn with_history_store(mut self, history: Arc<dyn HistoryStore>) -> Self {
         self.deps.history = Some(history);
         self
+    }
+
+    /// Serve installed skills from `catalog` and the content store at `root` as `load_skill`.
+    pub fn with_skills(mut self, catalog: Arc<dyn SkillCatalog>, root: PathBuf) -> Self {
+        self.skills = Some(Arc::new(Skills { catalog, root }));
+        self
+    }
+
+    pub(crate) fn history(&self) -> Option<&Arc<dyn HistoryStore>> {
+        self.deps.history.as_ref()
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.deps.session_id
+    }
+
+    pub(crate) fn project_root(&self) -> &str {
+        &self.deps.project_root
     }
 
     /// Attach the project root recorded on each `activity_events` row.
@@ -444,12 +466,16 @@ impl KalariServer {
         self
     }
 
-    async fn evaluate_permission(&self, entry: &CatalogEntry) -> Result<Effect, McpError> {
+    pub(crate) async fn current_config(&self) -> Result<Arc<Config>, McpError> {
         let config = Arc::clone(&self.config);
-        let config = tokio::task::spawn_blocking(move || config.current())
+        tokio::task::spawn_blocking(move || config.current())
             .await
             .map_err(|err| McpError::internal_error(format!("config task failed: {err}"), None))?
-            .map_err(|err| blocked("ERR_CONFIG_INVALID", err))?;
+            .map_err(|err| blocked("ERR_CONFIG_INVALID", err))
+    }
+
+    async fn evaluate_permission(&self, entry: &CatalogEntry) -> Result<Effect, McpError> {
+        let config = self.current_config().await?;
 
         let original_name = entry.original_name();
         Ok(evaluate_rule(&original_name, &config.permissions))
@@ -475,6 +501,26 @@ impl KalariServer {
                 "ERR_TOOL_DENIED",
                 format!("'{original_name}' is denied by a permission rule"),
             )),
+        }
+    }
+
+    /// Approval for either protocol era. `Some` is a `2026-07-28` `input_required`
+    /// reply to return to the client; `None` means approved.
+    pub(crate) async fn request_approval(
+        &self,
+        entry: &CatalogEntry,
+        request: &CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<Option<InputRequiredResult>, McpError> {
+        let stateless = context
+            .protocol_version()
+            .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28);
+        if stateless {
+            self.handle_v2026_approval(entry, request, context)
+        } else {
+            self.request_v2025_approval(entry, request.arguments.as_ref(), context)
+                .await
+                .map(|()| None)
         }
     }
 
@@ -690,7 +736,15 @@ impl ServerHandler for KalariServer {
                 .map_err(|err| {
                     McpError::internal_error(format!("catalog refresh task failed: {err}"), None)
                 })??;
-        let tools = self.deps.drift.exposed_tools()?;
+        let mut tools = self.deps.drift.exposed_tools()?;
+        // An unreadable skill catalog must not hide the upstream tools.
+        if let Some(skills) = self.skills.clone() {
+            match tokio::task::spawn_blocking(move || skills.tool()).await {
+                Ok(Ok(tool)) => tools.push(tool),
+                Ok(Err(err)) => eprintln!("kalari serve: cannot list skills: {}", err.message),
+                Err(err) => eprintln!("kalari serve: skill task failed: {err}"),
+            }
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -700,6 +754,12 @@ impl ServerHandler for KalariServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         self.deps.drift.set_client_peer(context.peer.clone()).await;
+        // Upstream names always contain `__`, so this cannot shadow one.
+        if request.name.as_ref() == LOAD_SKILL
+            && let Some(skills) = self.skills.clone()
+        {
+            return self.load_skill(skills, &request, &context).await;
+        }
         let entry = match self.deps.drift.resolve(request.name.as_ref())? {
             Some(entry) => entry,
             None => {
@@ -786,34 +846,12 @@ impl ServerHandler for KalariServer {
                 ));
             }
             Effect::Ask => {
-                let is_stateless = context
-                    .protocol_version()
-                    .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28);
-                if is_stateless {
-                    match self.handle_v2026_approval(entry, &request, &context) {
-                        Ok(Some(input_required)) => {
-                            return Ok(CallToolResponse::InputRequired(input_required));
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            record_terminal_event(
-                                self.deps.history.as_ref(),
-                                &self.deps.session_id,
-                                &self.deps.project_root,
-                                entry,
-                                "ask",
-                                ActivityOutcome::Blocked,
-                                "ERR_APPROVAL_REQUIRED",
-                            )
-                            .await;
-                            return Err(err);
-                        }
+                match self.request_approval(entry, &request, &context).await {
+                    Ok(Some(input_required)) => {
+                        return Ok(CallToolResponse::InputRequired(input_required));
                     }
-                } else {
-                    if let Err(err) = self
-                        .request_v2025_approval(entry, request.arguments.as_ref(), &context)
-                        .await
-                    {
+                    Ok(None) => {}
+                    Err(err) => {
                         record_terminal_event(
                             self.deps.history.as_ref(),
                             &self.deps.session_id,
@@ -826,20 +864,20 @@ impl ServerHandler for KalariServer {
                         .await;
                         return Err(err);
                     }
-                    // Recheck rules immediately after elicitation resolves, before spawning upstream.
-                    if let Err(err) = self.recheck_before_dispatch(entry, true).await {
-                        record_terminal_event(
-                            self.deps.history.as_ref(),
-                            &self.deps.session_id,
-                            &self.deps.project_root,
-                            entry,
-                            "ask",
-                            ActivityOutcome::Blocked,
-                            "ERR_TOOL_DENIED",
-                        )
-                        .await;
-                        return Err(err);
-                    }
+                }
+                // Recheck rules right after approval resolves, before spawning upstream.
+                if let Err(err) = self.recheck_before_dispatch(entry, true).await {
+                    record_terminal_event(
+                        self.deps.history.as_ref(),
+                        &self.deps.session_id,
+                        &self.deps.project_root,
+                        entry,
+                        "ask",
+                        ActivityOutcome::Blocked,
+                        "ERR_TOOL_DENIED",
+                    )
+                    .await;
+                    return Err(err);
                 }
                 (true, "ask")
             }
@@ -1151,8 +1189,11 @@ pub async fn serve_stdio_with_history(
     secrets: Arc<dyn SecretStore>,
     history: Arc<dyn HistoryStore>,
     project_root: String,
+    skills: Arc<dyn SkillCatalog>,
+    skills_root: PathBuf,
 ) -> Result<(), ServerError> {
     let server = KalariServer::from_store(store, config)?
+        .with_skills(skills, skills_root)
         .with_secret_store(secrets)
         .with_history_store(history)
         .with_project_root(project_root);
@@ -1174,7 +1215,7 @@ pub async fn serve_stdio_with_history(
 mod tests {
     use super::*;
     use kalari_core::{
-        ApprovedServerRecord, ApprovedToolRecord, Config, Result as CoreResult, ServerLaunchSpec,
+        ApprovedServerRecord, ApprovedToolRecord, Result as CoreResult, ServerLaunchSpec,
         ToolDefinition, ToolReviewRecord,
     };
 

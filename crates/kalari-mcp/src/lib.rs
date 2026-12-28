@@ -6,6 +6,7 @@ pub mod launcher;
 pub mod naming;
 pub mod redactor;
 pub mod server;
+mod skills;
 mod stderr;
 
 pub use stderr::StderrSink;
