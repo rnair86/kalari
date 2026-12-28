@@ -776,7 +776,6 @@ impl ServerHandler for KalariServer {
                     &self.deps.project_root,
                     entry,
                     "deny",
-                    raw_arg_names,
                     ActivityOutcome::Blocked,
                     "ERR_TOOL_DENIED",
                 )
@@ -803,7 +802,6 @@ impl ServerHandler for KalariServer {
                                 &self.deps.project_root,
                                 entry,
                                 "ask",
-                                raw_arg_names,
                                 ActivityOutcome::Blocked,
                                 "ERR_APPROVAL_REQUIRED",
                             )
@@ -822,7 +820,6 @@ impl ServerHandler for KalariServer {
                             &self.deps.project_root,
                             entry,
                             "ask",
-                            raw_arg_names,
                             ActivityOutcome::Blocked,
                             "ERR_APPROVAL_REQUIRED",
                         )
@@ -830,7 +827,19 @@ impl ServerHandler for KalariServer {
                         return Err(err);
                     }
                     // Recheck rules immediately after elicitation resolves, before spawning upstream.
-                    self.recheck_before_dispatch(entry, true).await?;
+                    if let Err(err) = self.recheck_before_dispatch(entry, true).await {
+                        record_terminal_event(
+                            self.deps.history.as_ref(),
+                            &self.deps.session_id,
+                            &self.deps.project_root,
+                            entry,
+                            "ask",
+                            ActivityOutcome::Blocked,
+                            "ERR_TOOL_DENIED",
+                        )
+                        .await;
+                        return Err(err);
+                    }
                 }
                 (true, "ask")
             }
@@ -853,7 +862,6 @@ impl ServerHandler for KalariServer {
                             &self.deps.project_root,
                             entry,
                             decision,
-                            raw_arg_names,
                             ActivityOutcome::Timeout,
                             "ERR_SERVER_STARTUP_TIMEOUT",
                         )
@@ -864,8 +872,30 @@ impl ServerHandler for KalariServer {
             },
         };
         // Starting the upstream can be slow, and the rules or tool hashes may have changed meanwhile.
-        self.recheck_before_dispatch(entry, approved).await?;
+        if let Err(err) = self.recheck_before_dispatch(entry, approved).await {
+            record_terminal_event(
+                self.deps.history.as_ref(),
+                &self.deps.session_id,
+                &self.deps.project_root,
+                entry,
+                decision,
+                ActivityOutcome::Blocked,
+                "ERR_TOOL_DENIED",
+            )
+            .await;
+            return Err(err);
+        }
         if self.is_tool_held(&entry.server_name, &entry.original_tool_name) {
+            record_terminal_event(
+                self.deps.history.as_ref(),
+                &self.deps.session_id,
+                &self.deps.project_root,
+                entry,
+                decision,
+                ActivityOutcome::Blocked,
+                "TOOL_HELD_CHANGED",
+            )
+            .await;
             return Err(blocked(
                 "TOOL_HELD_CHANGED",
                 format!(

@@ -115,6 +115,7 @@ pub(crate) async fn record_started_event(
 }
 
 /// Best-effort single-shot record for blocked calls and startup timeouts.
+/// Argument names are omitted because no redactor is available on these paths.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_terminal_event(
     history: Option<&Arc<dyn HistoryStore>>,
@@ -122,7 +123,6 @@ pub(crate) async fn record_terminal_event(
     project_root: &str,
     entry: &CatalogEntry,
     decision: &'static str,
-    arg_names_json: String,
     outcome: ActivityOutcome,
     error_code: &'static str,
 ) {
@@ -136,7 +136,7 @@ pub(crate) async fn record_terminal_event(
         server_name: Some(entry.server_name.clone()),
         capability_name: Some(entry.original_tool_name.clone()),
         decision: Some(decision.to_string()),
-        arg_names_json: Some(arg_names_json),
+        arg_names_json: None,
         redacted_args: None,
     };
     let finish = FinishActivityEvent {
