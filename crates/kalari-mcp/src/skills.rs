@@ -5,8 +5,8 @@ use crate::audit::record_skill_load;
 use crate::naming::CatalogEntry;
 use crate::server::{KalariServer, blocked};
 use kalari_core::{
-    ActivityOutcome, Effect, InstalledSkill, PermissionsConfig, ServerName, SkillCatalog,
-    evaluate_rule, extract_arg_names_json, frontmatter,
+    ActivityOutcome, Effect, InstalledSkill, PermissionsConfig, RESERVED_SERVER_NAME, ServerName,
+    SkillCatalog, evaluate_rule, extract_arg_names_json, frontmatter,
 };
 use rmcp::{
     ErrorData as McpError, RoleServer,
@@ -36,7 +36,7 @@ pub(crate) struct Skills {
 fn permission_entry() -> Result<CatalogEntry, McpError> {
     Ok(CatalogEntry {
         exposed_name: LOAD_SKILL.to_string(),
-        server_name: ServerName::parse("kalari")
+        server_name: ServerName::parse(RESERVED_SERVER_NAME)
             .map_err(|err| McpError::internal_error(err.to_string(), None))?,
         original_tool_name: LOAD_SKILL.to_string(),
         description: None,

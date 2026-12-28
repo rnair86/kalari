@@ -37,6 +37,9 @@ pub enum KalariError {
     Json(#[from] serde_json::Error),
 }
 
+/// Namespace of built-in tools such as `kalari__load_skill`; no upstream server may use it.
+pub const RESERVED_SERVER_NAME: &str = "kalari";
+
 /// Approval status of an upstream MCP server launch command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

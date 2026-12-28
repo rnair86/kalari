@@ -245,6 +245,17 @@ async fn install_update_and_rollback_move_the_active_version() {
 }
 
 #[test]
+fn rejects_very_long_or_deep_paths() {
+    let deep = format!("{}x", "a/".repeat(40));
+    let long = format!("{}/x", "a".repeat(1100));
+    for path in [deep, long] {
+        let archive = tarball(&[Entry::file("SKILL.md", PDF), Entry::long(&path, "x")]);
+        let err = read_skill(&archive, &any()).unwrap_err().to_string();
+        assert!(err.contains("too long"), "{err}");
+    }
+}
+
+#[test]
 fn rejects_folders_that_merge_on_case_insensitive_disks() {
     let archive = tarball(&[
         Entry::file("SKILL.md", PDF),
@@ -284,6 +295,18 @@ fn an_oversized_neighbour_does_not_block_another_skill() {
         nested: true,
     };
     assert_eq!(read_skill(&archive, &selector).unwrap().path, "skills/pdf");
+
+    // An exact folder wins over skills nested below it.
+    let nested = tarball(&[
+        Entry::file("skills/pdf/SKILL.md", PDF),
+        Entry::file("skills/pdf/examples/SKILL.md", PDF),
+    ]);
+    let exact = Selector {
+        path: Some("skills/pdf"),
+        skill: None,
+        nested: true,
+    };
+    assert_eq!(read_skill(&nested, &exact).unwrap().path, "skills/pdf");
 }
 
 /// Reports whatever it is told as the resolved commit.

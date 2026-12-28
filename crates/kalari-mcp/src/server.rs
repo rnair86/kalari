@@ -738,10 +738,12 @@ impl ServerHandler for KalariServer {
                 })??;
         let mut tools = self.deps.drift.exposed_tools()?;
         // An unreadable skill catalog must not hide the upstream tools.
-        if let Some(skills) = self.skills.clone()
-            && let Ok(Ok(tool)) = tokio::task::spawn_blocking(move || skills.tool()).await
-        {
-            tools.push(tool);
+        if let Some(skills) = self.skills.clone() {
+            match tokio::task::spawn_blocking(move || skills.tool()).await {
+                Ok(Ok(tool)) => tools.push(tool),
+                Ok(Err(err)) => eprintln!("kalari serve: cannot list skills: {}", err.message),
+                Err(err) => eprintln!("kalari serve: skill task failed: {err}"),
+            }
         }
         Ok(ListToolsResult::with_all_items(tools))
     }

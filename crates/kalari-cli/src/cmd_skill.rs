@@ -1,6 +1,6 @@
 //! Skill installation through `kalari add` and `kalari skill ...`.
 
-use crate::cmd_add::confirm;
+use crate::cmd_add::{CANCELLED, confirm};
 use crate::cmd_review::escape_control_chars;
 use kalari_core::{InstalledSkill, KalariError};
 use kalari_skills::SkillError;
@@ -11,9 +11,6 @@ use kalari_skills::store::SkillStore;
 use kalari_storage::Database;
 use std::io::{BufRead, Write};
 use std::path::Path;
-
-/// The message `confirm` returns when the answer is no.
-const CANCELLED: &str = "cancelled";
 
 pub struct AddSkillRequest<'a> {
     pub source: &'a str,

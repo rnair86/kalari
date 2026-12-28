@@ -2,8 +2,8 @@
 //! keychain, and approve its tools and initial permission rules.
 
 use kalari_core::{
-    InMemorySecretStore, KalariError, SecretRef, SecretStore, ServerLaunchSpec, ServerName,
-    migrate_secrets, propose_initial_rules, resolve_secrets,
+    InMemorySecretStore, KalariError, RESERVED_SERVER_NAME, SecretRef, SecretStore,
+    ServerLaunchSpec, ServerName, migrate_secrets, propose_initial_rules, resolve_secrets,
 };
 use kalari_mcp::inspect::inspect_server;
 use kalari_mcp::server::DEFAULT_SERVER_STARTUP_TIMEOUT;
@@ -36,7 +36,11 @@ fn read_source(source: &str) -> Result<Value, String> {
         // Mistyped JSON, not a path: it must not be echoed back.
         return Err("input is not valid JSON and is not a file path".to_string());
     } else {
-        std::fs::read_to_string(source).map_err(|err| format!("cannot read '{source}': {err}"))?
+        std::fs::read_to_string(source).map_err(|err| {
+            format!(
+                "cannot read '{source}': {err}; for a skill, use https://github.com/<owner>/<repo>"
+            )
+        })?
     };
     // serde's message can quote the input, which may hold a secret.
     serde_json::from_str(text.trim().trim_start_matches('\u{feff}')).map_err(|err| {
@@ -78,8 +82,8 @@ fn candidates(json: Value, alias: Option<&str>) -> Result<Vec<Candidate>, String
                 .ok_or("a single server object has no name; pass --as <name>")?;
             let name = ServerName::parse(raw).map_err(|err| format!("{err}; {rename}"))?;
             // `kalari__*` rules belong to built-in tools such as `load_skill`.
-            if name.as_str() == "kalari" {
-                return Err(format!("server name 'kalari' is reserved; {rename}"));
+            if name.as_str() == RESERVED_SERVER_NAME {
+                return Err(format!("server name '{name}' is reserved; {rename}"));
             }
             candidate(name, entry)
         })
@@ -135,6 +139,9 @@ fn write_failed(err: std::io::Error) -> String {
     format!("failed to write output: {err}")
 }
 
+/// The message `confirm` returns when the answer is no.
+pub(crate) const CANCELLED: &str = "cancelled";
+
 pub(crate) fn confirm(
     question: &str,
     assume_yes: bool,
@@ -152,7 +159,7 @@ pub(crate) fn confirm(
         .map_err(|err| format!("failed to read input: {err}"))?;
     match line.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Ok(()),
-        _ => Err("cancelled".to_string()),
+        _ => Err(CANCELLED.to_string()),
     }
 }
 

@@ -1,4 +1,4 @@
-use kalari_core::{HistoryQuery, HistoryStore, InstalledSkill};
+use kalari_core::{HistoryQuery, HistoryStore, InstalledSkill, KalariError, SkillCatalog};
 use kalari_mcp::elicitation::APPROVAL_INPUT_REQUEST_ID;
 use kalari_mcp::server::KalariServer;
 use kalari_storage::{
@@ -60,6 +60,10 @@ fn serve(data_dir: &Path) -> (DuplexStream, BufReader<DuplexStream>) {
         Arc::new(SqliteSkillCatalog::new(db_path)),
         data_dir.join("skills"),
     );
+    connect(server)
+}
+
+fn connect(server: KalariServer) -> (DuplexStream, BufReader<DuplexStream>) {
     let (writer, server_rx) = tokio::io::duplex(64 * 1024);
     let (server_tx, reader) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
@@ -351,4 +355,63 @@ async fn history_keeps_only_known_argument_names() {
         session.events()[0].arg_names_json.as_deref(),
         Some("[\"name\"]")
     );
+}
+
+struct BrokenCatalog;
+
+impl SkillCatalog for BrokenCatalog {
+    fn list_skills(&self) -> kalari_core::Result<Vec<InstalledSkill>> {
+        Err(KalariError::Storage("skills are unreadable".to_string()))
+    }
+}
+
+#[tokio::test]
+async fn upstream_tools_stay_listed_when_the_skill_catalog_fails() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    Database::open(&db_path)
+        .unwrap()
+        .connection()
+        .execute_batch(
+            "INSERT INTO approved_servers (server_name, launch_hash, approved_command_json, status, approved_at)
+             VALUES ('demo', 'h', '{}', 'approved', 1);
+             INSERT INTO approved_tools (server_name, tool_name, status, approved_at)
+             VALUES ('demo', 'ping', 'approved', 1);",
+        )
+        .unwrap();
+    std::fs::write(dir.path().join("config.toml"), "version = 1\n").unwrap();
+    let server = KalariServer::from_store(
+        Arc::new(SqliteCatalogStore::new(db_path)),
+        Arc::new(ConfigSource::open(dir.path().join("config.toml")).unwrap()),
+    )
+    .unwrap()
+    .with_skills(Arc::new(BrokenCatalog), dir.path().join("skills"));
+    let (writer, reader) = connect(server);
+    let mut session = Session {
+        dir,
+        writer,
+        reader,
+        next_id: 0,
+    };
+    session
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "skill-test", "version": "0.1.0" }
+            }),
+        )
+        .await;
+    session
+        .send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .await;
+    let listed = session.request("tools/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{listed}"))
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert_eq!(names, ["demo__ping"]);
 }

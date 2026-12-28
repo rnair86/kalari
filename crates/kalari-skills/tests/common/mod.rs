@@ -26,6 +26,11 @@ impl Entry {
         Self::new(path, EntryType::Regular, data, "")
     }
 
+    /// A file whose path does not fit the fixed header field.
+    pub fn long(path: &str, data: &str) -> Self {
+        Self::file(path, data)
+    }
+
     pub fn symlink(path: &str, target: &str) -> Self {
         Self::new(path, EntryType::Symlink, "", target)
     }
@@ -49,6 +54,14 @@ pub fn tarball(entries: &[Entry]) -> Vec<u8> {
             format!("repo-sha/{}", entry.path)
         };
         let mut header = Header::new_gnu();
+        if path.len() > 100 {
+            header.set_size(entry.data.len() as u64);
+            header.set_mode(0o644);
+            builder
+                .append_data(&mut header, &path, entry.data.as_slice())
+                .unwrap();
+            continue;
+        }
         header.as_old_mut().name[..path.len()].copy_from_slice(path.as_bytes());
         header.as_old_mut().linkname[..entry.link.len()].copy_from_slice(entry.link.as_bytes());
         header.set_entry_type(entry.kind);

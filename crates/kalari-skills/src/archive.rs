@@ -13,6 +13,9 @@ const MAX_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SKILL_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_SKILL_FILES: usize = 1000;
+/// Per-path work grows with the square of the depth, so both are capped.
+const MAX_PATH_BYTES: usize = 1024;
+const MAX_PATH_DEPTH: usize = 32;
 /// Enough for any frontmatter; discovery must not fail on an unrelated huge file.
 const FRONTMATTER_BYTES: u64 = 64 * 1024;
 
@@ -91,6 +94,9 @@ fn walk_entries(
         let path = String::from_utf8(raw)
             .map_err(|_| SkillError::Unsafe("a path is not UTF-8".to_string()))?;
         let path = path.strip_suffix('/').unwrap_or(&path);
+        if path.len() > MAX_PATH_BYTES || path.split('/').count() > MAX_PATH_DEPTH {
+            return Err(SkillError::Unsafe("a path is too long".to_string()));
+        }
         // Control characters would forge lines in the review and error messages.
         let traverses = path.split('/').any(|part| {
             part.is_empty()
@@ -164,6 +170,12 @@ fn select(mut found: Vec<Found>, selector: &Selector<'_>) -> Result<Found, Skill
                         .is_some_and(|rest| rest.starts_with('/')))
         });
     }
+    if selector.skill.is_none()
+        && let Some(path) = selector.path
+        && found.iter().any(|f| f.path == path)
+    {
+        found.retain(|f| f.path == path);
+    }
     if let Some(skill) = selector.skill {
         found.retain(|f| f.name == skill || folder_name(&f.path) == skill);
     } else if found.len() > 1 && found.iter().any(|f| f.path.is_empty()) {
@@ -203,7 +215,7 @@ fn read_folder(
 ) -> Result<BTreeMap<String, Vec<u8>>, SkillError> {
     let mut files = BTreeMap::new();
     let mut lowercase = HashSet::new();
-    // Every file and folder, by its case-folded name.
+    // Every folder, by its case-folded name.
     let mut spellings = HashMap::new();
     let mut total = 0u64;
     walk(tarball, max_bytes, |path, entry| {

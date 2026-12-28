@@ -45,6 +45,10 @@ fn push_lines(out: &mut String, before: &str, after: &str) {
         .count();
     a.truncate(a.len() - suffix);
     b.truncate(b.len() - suffix);
+    if a.is_empty() && b.is_empty() && (before.is_empty() || after.is_empty()) {
+        out.push_str("  (empty file)\n");
+        return;
+    }
     if a.is_empty() && b.is_empty() {
         out.push_str("  (only line endings or the final newline differ)\n");
     } else if a.len() > MAX_DIFF_LINES || b.len() > MAX_DIFF_LINES {

@@ -2,9 +2,11 @@
 mod common;
 
 use common::{Entry, tarball};
+use kalari_cli::cmd_add::{AddRequest, run_add};
 use kalari_cli::cmd_skill::{
     AddSkillRequest, SkillAction, is_skill_source, run_add_skill, run_skill,
 };
+use kalari_core::InMemorySecretStore;
 use kalari_skills::SkillError;
 use kalari_skills::lifecycle::SkillFetcher;
 use kalari_storage::Database;
@@ -130,6 +132,8 @@ fn tells_skill_sources_apart_from_server_input() {
         "configs/servers.json",
         r"C:\configs\servers.json",
         "./servers.txt",
+        // `src` is a folder here, so this is a mistyped file path.
+        "src/servers",
     ] {
         assert!(!is_skill_source(source), "{source}");
     }
@@ -165,4 +169,20 @@ async fn declining_one_update_still_offers_the_rest() {
     assert_eq!(active(&db), "a");
     let second = Database::open(&db).unwrap().get_skill("second").unwrap();
     assert!(second.unwrap().active_commit.starts_with('b'));
+}
+
+#[tokio::test]
+async fn no_server_may_take_the_built_in_name() {
+    let dir = TempDir::new().unwrap();
+    let request = AddRequest {
+        source: r#"{"mcpServers":{"kalari":{"command":"never-started"}}}"#,
+        alias: None,
+        assume_yes: true,
+        db_path: &dir.path().join("kalari.db"),
+    };
+    let secrets = InMemorySecretStore::default();
+    let err = run_add(&request, &secrets, &mut "".as_bytes(), &mut Vec::new())
+        .await
+        .unwrap_err();
+    assert!(err.contains("reserved"), "{err}");
 }

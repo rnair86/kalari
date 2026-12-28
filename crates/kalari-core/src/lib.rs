@@ -24,6 +24,6 @@ pub use secrets::{
 };
 pub use skill::{InstalledSkill, frontmatter, is_valid_skill_name};
 pub use types::{
-    ApprovedServerRecord, ApprovedToolRecord, KalariError, Result, ServerLaunchSpec, ServerName,
-    ServerStatus, ToolDefinition, ToolReviewRecord, ToolStatus,
+    ApprovedServerRecord, ApprovedToolRecord, KalariError, RESERVED_SERVER_NAME, Result,
+    ServerLaunchSpec, ServerName, ServerStatus, ToolDefinition, ToolReviewRecord, ToolStatus,
 };
