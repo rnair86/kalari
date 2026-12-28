@@ -1,0 +1,115 @@
+### AC1 install from pasted npx command, then load
+$ kalari add npx skills add anthropics/skills --skill pdf -y
+skill: pdf
+source: anthropics/skills at 719bc4d770751e89b8937629f83a2f87bcdef070 (folder 'skills/pdf')
+description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.
+files:
+  FORMS.md (11857 bytes)
+  LICENSE.txt (11357 bytes)
+  REFERENCE.md (16724 bytes)
+  SKILL.md (8058 bytes)
+  scripts/check_bounding_boxes.py (2774 bytes)
+  scripts/check_fillable_fields.py (268 bytes)
+  scripts/convert_pdf_to_images.py (1008 bytes)
+  scripts/create_validation_image.py (1258 bytes)
+  scripts/extract_form_field_info.py (4300 bytes)
+  scripts/extract_form_structure.py (3945 bytes)
+  scripts/fill_fillable_fields.py (3819 bytes)
+  scripts/fill_pdf_form_with_annotations.py (3235 bytes)
+--- FORMS.md --- [body omitted from proof]
+--- LICENSE.txt --- [body omitted from proof]
+--- REFERENCE.md --- [body omitted from proof]
+--- SKILL.md --- [body omitted from proof]
+--- scripts/check_bounding_boxes.py --- [body omitted from proof]
+--- scripts/check_fillable_fields.py --- [body omitted from proof]
+--- scripts/convert_pdf_to_images.py --- [body omitted from proof]
+--- scripts/create_validation_image.py --- [body omitted from proof]
+--- scripts/extract_form_field_info.py --- [body omitted from proof]
+--- scripts/extract_form_structure.py --- [body omitted from proof]
+--- scripts/fill_fillable_fields.py --- [body omitted from proof]
+--- scripts/fill_pdf_form_with_annotations.py --- [body omitted from proof]
+Install this skill? [y/N]: installed 'pdf' at 719bc4d77075
+[exit 0]
+
+select skill_name, source_repo, source_path, active_commit from installed_skills -> [('pdf', 'anthropics/skills', 'skills/pdf', '719bc4d770751e89b8937629f83a2f87bcdef070')] 
+
+tools/list load_skill description (257 chars): Load an installed skill's instructions (SKILL.md), or one of its files. Installed skills:
+- pdf: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple P
+load_skill {'name': 'pdf'} -> 8397 chars; first 3 lines: ['---', 'name: pdf', 'description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.']
+load_skill {'name': 'pdf', 'file': '../../kalari.db'} -> error: no such file in this skill
+
+select event_kind, capability_name, decision, outcome from activity_events -> [('skill_load', 'pdf', 'allow', 'ok'), ('skill_load', 'pdf', 'allow', 'error')] 
+
+### AC2 invalid input
+$ kalari add npx evil-pkg
+kalari add: unsupported skill source: only 'npx skills add' is supported
+[exit 1]
+
+$ kalari add npx skills add anthropics/skills --skill pdf; echo pwned
+kalari add: unsupported skill source: shell syntax is not allowed
+[exit 1]
+
+### collision
+$ kalari add anthropics/skills --skill pdf --yes
+kalari add: skill 'pdf' already exists; pass --as <alias> to install it under another name, or run 'kalari skill update pdf'
+[exit 1]
+
+### AC3 update A -> B, then rollback
+$ kalari add https://github.com/anthropics/skills/tree/4e6907a33c3c0c9ce7c1836980546aaba78a34b5/skills/pdf --as pdf-old --yes
+skill: pdf-old
+source: anthropics/skills#4e6907a33c3c0c9ce7c1836980546aaba78a34b5 at 4e6907a33c3c0c9ce7c1836980546aaba78a34b5 (folder 'skills/pdf')
+description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.
+files:
+  LICENSE.txt (1467 bytes)
+  SKILL.md (8072 bytes)
+  forms.md (11854 bytes)
+  reference.md (16692 bytes)
+  scripts/check_bounding_boxes.py (2774 bytes)
+  scripts/check_fillable_fields.py (268 bytes)
+  scripts/convert_pdf_to_images.py (1008 bytes)
+  scripts/create_validation_image.py (1258 bytes)
+  scripts/extract_form_field_info.py (4300 bytes)
+  scripts/extract_form_structure.py (3945 bytes)
+  scripts/fill_fillable_fields.py (3819 bytes)
+  scripts/fill_pdf_form_with_annotations.py (3235 bytes)
+--- LICENSE.txt --- [body omitted from proof]
+--- SKILL.md --- [body omitted from proof]
+--- forms.md --- [body omitted from proof]
+--- reference.md --- [body omitted from proof]
+--- scripts/check_bounding_boxes.py --- [body omitted from proof]
+--- scripts/check_fillable_fields.py --- [body omitted from proof]
+--- scripts/convert_pdf_to_images.py --- [body omitted from proof]
+--- scripts/create_validation_image.py --- [body omitted from proof]
+--- scripts/extract_form_field_info.py --- [body omitted from proof]
+--- scripts/extract_form_structure.py --- [body omitted from proof]
+--- scripts/fill_fillable_fields.py --- [body omitted from proof]
+--- scripts/fill_pdf_form_with_annotations.py --- [body omitted from proof]
+installed 'pdf-old' at 4e6907a33c3c
+[exit 0]
+
+load_skill {'name': 'pdf-old'} -> 8411 chars; first 3 lines: ['---', 'name: pdf', 'description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.']
+
+$ kalari skill update pdf-old
+'pdf-old': 4e6907a33c3c -> 719bc4d77075
+[full file diff of the third-party skill omitted from the published proof]
+
+Update 'pdf-old'? [y/N]: updated 'pdf-old' to 719bc4d77075
+[exit 0]
+
+select active_commit, active_digest from installed_skills where skill_name='pdf-old' -> [('719bc4d770751e89b8937629f83a2f87bcdef070', 'a25b37bdd4b509a39313bde61e1350b44023812764319ebbb89843684e7533ff')] 
+
+load_skill {'name': 'pdf-old'} -> 8397 chars; first 3 lines: ['---', 'name: pdf', 'description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.']
+
+$ kalari skill rollback pdf-old
+'pdf-old' now serves 4e6907a33c3c
+[exit 0]
+
+select active_commit, active_digest from installed_skills where skill_name='pdf-old' -> [('4e6907a33c3c0c9ce7c1836980546aaba78a34b5', '71e5cb758ac213f53229d60a2b44f420e3450179a7da94065bbcec976a4eed30')] 
+
+load_skill {'name': 'pdf-old'} -> 8411 chars; first 3 lines: ['---', 'name: pdf', 'description: Use this skill whenever the user wants to do anything with PDF files. This includes reading or extracting text/tables from PDFs, combining or merging multiple PDFs into one, splitting PDFs apart, rotating pages, adding watermarks, creating new PDFs, filling PDF forms, encrypting/decrypting PDFs, extracting images, and OCR on scanned PDFs to make them searchable. If the user mentions a .pdf file or asks to produce one, use this skill.']
+
+$ kalari skill list
+pdf  719bc4d77075  anthropics/skills
+pdf-old  4e6907a33c3c  anthropics/skills
+[exit 0]
+

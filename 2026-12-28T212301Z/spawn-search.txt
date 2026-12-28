@@ -1,0 +1,16 @@
+$ git grep -nE "process::Command|Command::new|tokio::process" HEAD -- crates/kalari-skills crates/kalari-cli/src/cmd_skill.rs crates/kalari-mcp/src/skills.rs
+exit 1 (1 means no matches)
+files searched:
+crates/kalari-cli/src/cmd_skill.rs
+crates/kalari-mcp/src/skills.rs
+crates/kalari-skills/Cargo.toml
+crates/kalari-skills/src/archive.rs
+crates/kalari-skills/src/diff.rs
+crates/kalari-skills/src/error.rs
+crates/kalari-skills/src/github.rs
+crates/kalari-skills/src/lib.rs
+crates/kalari-skills/src/lifecycle.rs
+crates/kalari-skills/src/parser.rs
+crates/kalari-skills/src/store.rs
+crates/kalari-skills/tests/common/mod.rs
+crates/kalari-skills/tests/skill_lifecycle.rs
