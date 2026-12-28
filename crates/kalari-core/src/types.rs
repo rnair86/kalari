@@ -167,6 +167,10 @@ impl ServerLaunchSpec {
         let package = loop {
             match args.next()? {
                 "-p" | "--package" => break args.next()?,
+                // These take a value that is not the package.
+                "--registry" | "--cache" | "--prefix" | "--userconfig" => {
+                    args.next()?;
+                }
                 arg => match arg.strip_prefix("--package=") {
                     Some(package) => break package,
                     None if !arg.starts_with('-') => break arg,
@@ -264,6 +268,7 @@ mod tests {
             ("npx", &["-y", "@scope/pkg@0.4.0-rc.1"], None),
             ("npx", &["-p", "tool@2.0.0", "run-it"], None),
             ("npx", &["-y"], None),
+            ("npx", &["--registry", "https://r.test", "pkg@1.0.0"], None),
             ("node", &["server.js"], None),
         ] {
             let spec = ServerLaunchSpec {

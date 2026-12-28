@@ -18,6 +18,12 @@ impl Redactor {
     pub fn new(secrets: &[String]) -> Self {
         let mut patterns = Vec::new();
         for secret in secrets {
+            // A server may log the token without its scheme.
+            if let Some((_, token)) = secret.split_once("Bearer ")
+                && token.chars().count() >= MIN_SECRET_CHARS
+            {
+                patterns.push(token.as_bytes().to_vec());
+            }
             let escaped = Value::from(secret.as_str()).to_string();
             let escaped = &escaped[1..escaped.len() - 1];
             // `stderr` is read line by line, so a multi-line secret is matched per line.

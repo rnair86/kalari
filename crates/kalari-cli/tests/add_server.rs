@@ -108,6 +108,37 @@ async fn adds_a_server_with_its_secret_in_the_store_and_reviewed_rules() {
 }
 
 #[tokio::test]
+async fn a_cli_argument_secret_is_saved_as_a_reference() {
+    let dir = TempDir::new().unwrap();
+    let store = InMemorySecretStore::default();
+    let source = json!({ "command": fake_server(), "args": [format!("--token={CANARY}")] });
+
+    let run = add(&dir, &source.to_string(), Some("demo"), "y\ny\n", &store).await;
+
+    run.result.unwrap();
+    assert_eq!(stored(&store, "demo/TOKEN").as_deref(), Some(CANARY));
+    assert!(config_text(&dir).contains(r#"["--token", "keychain:demo/TOKEN"]"#));
+}
+
+#[tokio::test]
+async fn a_batch_that_stops_partway_says_what_was_already_added() {
+    let dir = TempDir::new().unwrap();
+    let store = InMemorySecretStore::default();
+    let server = json!({ "command": fake_server() });
+    let source = json!({ "mcpServers": { "first": server, "second": server } });
+
+    let run = add(&dir, &source.to_string(), None, "y\ny\nn\n", &store).await;
+
+    let error = run.result.unwrap_err();
+    assert!(error.contains("'second' was not saved"), "{error}");
+    assert!(error.contains("already added: first"), "{error}");
+
+    let run = add(&dir, &source.to_string(), None, "", &store).await;
+    let error = run.result.unwrap_err();
+    assert!(error.contains("remove or rename"), "{error}");
+}
+
+#[tokio::test]
 async fn an_existing_name_needs_an_alias() {
     let dir = TempDir::new().unwrap();
     let store = InMemorySecretStore::default();
@@ -241,6 +272,16 @@ async fn rejects_unusable_input_without_echoing_it() {
             "another server",
         ),
         ("no-such-file.json", None, "no-such-file.json"),
+        (
+            r#""mcpServers": {"a": {"env": {"T": "canary-secret-value"}}}"#,
+            None,
+            "not valid JSON",
+        ),
+        (
+            r#"'{"command":"canary-secret-value"}'"#,
+            None,
+            "not valid JSON",
+        ),
     ] {
         let run = add(&dir, source, alias, "y\ny\n", &store).await;
         let error = run.result.unwrap_err();

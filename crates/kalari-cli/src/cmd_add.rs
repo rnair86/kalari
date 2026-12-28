@@ -2,8 +2,8 @@
 //! keychain, and approve its tools and initial permission rules.
 
 use kalari_core::{
-    KalariError, SecretRef, SecretStore, ServerLaunchSpec, ServerName, migrate_secrets,
-    propose_initial_rules, resolve_secrets,
+    InMemorySecretStore, KalariError, SecretRef, SecretStore, ServerLaunchSpec, ServerName,
+    migrate_secrets, propose_initial_rules, resolve_secrets,
 };
 use kalari_mcp::inspect::inspect_server;
 use kalari_mcp::server::DEFAULT_SERVER_STARTUP_TIMEOUT;
@@ -29,13 +29,17 @@ struct Candidate {
 }
 
 fn read_source(source: &str) -> Result<Value, String> {
-    let text = if source.trim_start().starts_with('{') {
+    let start = source.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
+    let text = if start.starts_with('{') {
         source.to_string()
+    } else if source.contains(['{', '"', '\n']) {
+        // Mistyped JSON, not a path: it must not be echoed back.
+        return Err("input is not valid JSON and is not a file path".to_string());
     } else {
         std::fs::read_to_string(source).map_err(|err| format!("cannot read '{source}': {err}"))?
     };
     // serde's message can quote the input, which may hold a secret.
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|err| {
+    serde_json::from_str(text.trim().trim_start_matches('\u{feff}')).map_err(|err| {
         format!(
             "input is not valid JSON at line {} column {}",
             err.line(),
@@ -139,7 +143,7 @@ fn confirm(
         .map_err(|err| format!("failed to read input: {err}"))?;
     match line.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Ok(()),
-        _ => Err("cancelled; nothing was saved".to_string()),
+        _ => Err("cancelled".to_string()),
     }
 }
 
@@ -159,6 +163,16 @@ fn preview(
     }
     for (key, value) in &spec.env {
         text.push_str(&format!("  env:     {key:?} = {value:?}\n"));
+    }
+    if spec
+        .args
+        .iter()
+        .chain(spec.env.values())
+        .any(|v| v.contains("${"))
+    {
+        text.push_str(
+            "Warning: ${...} placeholders are not expanded; they are passed to the server as written.\n",
+        );
     }
     if let Some(package) = server.spec.unpinned_npx_package() {
         text.push_str(&format!(
@@ -219,18 +233,17 @@ async fn onboard(
     server: Candidate,
     request: &AddRequest<'_>,
     db: &Database,
+    config_path: &Path,
     store: &dyn SecretStore,
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<(), String> {
     let name = &server.name;
     let (spec, found) = migrate_secrets(name, &server.spec);
-    let secrets_in_args = server.spec.args != spec.args
-        || server
-            .spec
-            .args
-            .iter()
-            .any(|arg| arg.starts_with("keychain:"));
+    let secrets_in_args = spec
+        .args
+        .iter()
+        .any(|arg| matches!(SecretRef::parse(arg), Ok(Some(_))));
     preview(&server, &spec, secrets_in_args, output)?;
     confirm(
         "Store its secrets and start this server?",
@@ -239,16 +252,24 @@ async fn onboard(
         output,
     )?;
 
-    let mut stored = StoredSecrets {
-        store,
-        previous: Vec::new(),
-    };
-    for (reference, value) in found {
-        stored
-            .set(reference, &value)
+    // The server is inspected with secrets held in memory, so cancelling later
+    // leaves the keychain untouched. Reading first fails closed before a spawn.
+    let staged = InMemorySecretStore::default();
+    for value in spec.args.iter().chain(spec.env.values()) {
+        if let Some(reference) = SecretRef::parse(value).map_err(|err| err.to_string())?
+            && let Some(secret) = store.get(&reference).map_err(|err| err.to_string())?
+        {
+            staged
+                .set(&reference, &secret)
+                .map_err(|err| err.to_string())?;
+        }
+    }
+    for (reference, value) in &found {
+        staged
+            .set(reference, value)
             .map_err(|err| err.to_string())?;
     }
-    let resolved = resolve_secrets(&spec, store).map_err(|err| err.to_string())?;
+    let resolved = resolve_secrets(&spec, &staged).map_err(|err| err.to_string())?;
     let tools = inspect_server(
         name,
         &resolved.spec,
@@ -270,9 +291,18 @@ async fn onboard(
         output,
     )?;
 
+    let mut stored = StoredSecrets {
+        store,
+        previous: Vec::new(),
+    };
+    for (reference, value) in found {
+        stored
+            .set(reference, &value)
+            .map_err(|err| err.to_string())?;
+    }
     add_server(
         db,
-        &request.db_path.with_file_name("config.toml"),
+        config_path,
         &NewServer {
             name,
             spec: &spec,
@@ -302,14 +332,26 @@ pub async fn run_add(
     for server in &servers {
         reject_foreign_references(&server.name, &server.spec)?;
         if server_exists(&db, &config_path, &server.name).map_err(|err| err.to_string())? {
-            return Err(format!(
-                "server '{}' already exists; pass --as <alias> to add it under another name",
-                server.name
-            ));
+            // `--as` is refused for a batch, so it needs different advice.
+            let advice = if servers.len() == 1 {
+                "pass --as <alias> to add it under another name"
+            } else {
+                "remove or rename it in the input"
+            };
+            return Err(format!("server '{}' already exists; {advice}", server.name));
         }
     }
+    let mut added: Vec<String> = Vec::new();
     for server in servers {
-        onboard(server, request, &db, store, input, output).await?;
+        let name = server.name.to_string();
+        if let Err(err) = onboard(server, request, &db, &config_path, store, input, output).await {
+            let mut message = format!("{err}\n'{name}' was not saved");
+            if !added.is_empty() {
+                message.push_str(&format!("; already added: {}", added.join(", ")));
+            }
+            return Err(message);
+        }
+        added.push(name);
     }
     Ok(())
 }

@@ -89,9 +89,30 @@ pub fn resolve_secrets(spec: &ServerLaunchSpec, store: &dyn SecretStore) -> Resu
     Ok(ResolvedLaunch { spec, secrets })
 }
 
-const SECRET_WORDS: &[&str] = &["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PAT"];
+const SECRET_WORDS: &[&str] = &[
+    "KEY",
+    "TOKEN",
+    "SECRET",
+    "PASSWORD",
+    "PASSWD",
+    "PAT",
+    "AUTH",
+    "AUTHORIZATION",
+    "COOKIE",
+    "CREDENTIAL",
+    "CREDENTIALS",
+];
 const SECRET_SUFFIXES: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "APIKEY"];
-const SECRET_PREFIXES: &[&str] = &["ghp_", "github_pat_", "sk-", "Bearer "];
+const SECRET_PREFIXES: &[&str] = &[
+    "ghp_",
+    "github_pat_",
+    "glpat-",
+    "xoxb-",
+    "xoxp-",
+    "sk-",
+    "Bearer ",
+    "Basic ",
+];
 
 /// Whether an env var or flag name (`API_KEY`, `--api-key`) says it holds a secret.
 /// Only the last word counts, so `TOKEN_FILE` and `MAX_TOKENS` are left alone.
@@ -102,7 +123,21 @@ fn is_secret_name(name: &str) -> bool {
 }
 
 fn is_secret_value(value: &str) -> bool {
-    SECRET_PREFIXES.iter().any(|p| value.starts_with(p)) || value.contains("Bearer ")
+    let lower = value.to_ascii_lowercase();
+    SECRET_PREFIXES.iter().any(|p| value.starts_with(p))
+        || value.contains("Bearer ")
+        || lower.contains("password=")
+        || has_url_password(value)
+}
+
+/// `scheme://user:password@host`.
+fn has_url_password(value: &str) -> bool {
+    value.split_once("://").is_some_and(|(_, rest)| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        authority
+            .rsplit_once('@')
+            .is_some_and(|(userinfo, _)| userinfo.contains(':'))
+    })
 }
 
 /// `--api-key` -> `API_KEY`.
@@ -174,7 +209,9 @@ pub fn migrate_secrets(
         let flag_for_this = secret_flag.take();
         if arg.starts_with('-') {
             match arg.split_once('=') {
-                Some((flag, value)) if is_secret_name(flag) && is_plaintext(value) => {
+                Some((flag, value))
+                    if is_plaintext(value) && (is_secret_name(flag) || is_secret_value(value)) =>
+                {
                     out.args.push(flag.to_string());
                     out.args.push(migration.take(&account_name(flag), value));
                     continue;
@@ -183,7 +220,8 @@ pub fn migrate_secrets(
                 _ => {}
             }
         }
-        let value_of_flag = flag_for_this.filter(|_| !arg.starts_with('-'));
+        // A single dash can start a password; `--` starts the next flag.
+        let value_of_flag = flag_for_this.filter(|_| !arg.starts_with("--"));
         if is_plaintext(arg) && (value_of_flag.is_some() || is_secret_value(arg)) {
             let name = value_of_flag.map_or_else(|| format!("ARG_{}", index + 1), account_name);
             out.args.push(migration.take(&name, arg));
@@ -447,6 +485,48 @@ mod tests {
                 ("demo/ARG_4", "sk-live-789"),
                 ("demo/ARG_5", "Authorization: Bearer abc.def"),
             ])
+        );
+    }
+
+    #[test]
+    fn migrates_credential_shapes_the_name_alone_would_miss() {
+        for value in [
+            "postgres://app:hunter2@db.internal/app",
+            "Server=db;User Id=app;Password=hunter2;",
+            "Basic dXNlcjpwYXNz",
+            "xoxb-123-456",
+            "glpat-abc123",
+        ] {
+            let (out, secrets) = migrate(&[value], &[("TARGET", value)]);
+            assert!(out.env["TARGET"].starts_with("keychain:"), "{value}");
+            assert!(out.args[0].starts_with("keychain:"), "{value}");
+            assert!(secrets.iter().all(|(_, v)| v == value));
+        }
+        for name in ["AUTHORIZATION", "SESSION_COOKIE", "GCP_CREDENTIALS"] {
+            let (out, _) = migrate(&[], &[(name, "v-1234")]);
+            assert!(out.env[name].starts_with("keychain:"), "{name}");
+        }
+        for value in ["https://example.test/a@b", "https://user@host/x", "plain"] {
+            assert!(migrate(&[value], &[]).1.is_empty(), "{value}");
+        }
+    }
+
+    #[test]
+    fn splits_secret_shaped_flag_values_and_keeps_dash_prefixed_passwords() {
+        let (out, secrets) = migrate(&["--auth=ghp_abc123", "--password", "-s3cret"], &[]);
+
+        assert_eq!(
+            out.args,
+            [
+                "--auth",
+                "keychain:demo/AUTH",
+                "--password",
+                "keychain:demo/PASSWORD"
+            ]
+        );
+        assert_eq!(
+            secrets,
+            pairs(&[("demo/AUTH", "ghp_abc123"), ("demo/PASSWORD", "-s3cret")])
         );
     }
 

@@ -42,13 +42,20 @@ pub async fn inspect_server(
                 process_stderr_sink(),
             ));
         }
-        let mut running = ().serve(child).await.map_err(|err| fail("initialize", &err))?;
+        let running = ().serve(child).await.map_err(|err| fail("initialize", &err))?;
         let listed = running.peer().list_all_tools().await;
-        running.cancellation_token().cancel();
-        let _ = running.close_with_timeout(SHUTDOWN_TIMEOUT).await;
-        listed.map_err(|err| fail("list tools from", &err))
+        Ok::<_, String>((running, listed))
     })
     .await;
+    let outcome = match outcome {
+        Ok(Ok((mut running, listed))) => {
+            running.cancellation_token().cancel();
+            let _ = running.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+            Ok(listed.map_err(|err| fail("list tools from", &err)))
+        }
+        Ok(Err(error)) => Ok(Err(error)),
+        Err(elapsed) => Err(elapsed),
+    };
 
     let error = match outcome {
         Ok(Ok(tools)) => {
@@ -73,18 +80,18 @@ pub async fn inspect_server(
     Err(format!("{error}{suffix}"))
 }
 
-/// Short values are skipped, matching what the redactor treats as a secret.
+/// Matches the way the redactor does, including JSON-escaped forms.
 fn mentions(tool: &ToolDefinition, secrets: &[String]) -> bool {
-    let fields = [
+    let redactor = Redactor::new(secrets);
+    [
         Some(&tool.tool_name),
         tool.description.as_ref(),
         tool.schema_json.as_ref(),
         tool.annotations_json.as_ref(),
-    ];
-    secrets
-        .iter()
-        .filter(|secret| secret.len() >= 4)
-        .any(|secret| fields.iter().flatten().any(|f| f.contains(secret.as_str())))
+    ]
+    .into_iter()
+    .flatten()
+    .any(|field| redactor.redact(field) != *field)
 }
 
 #[cfg(test)]
@@ -101,6 +108,11 @@ mod tests {
             annotations_json: None,
         };
         assert!(mentions(&tool, &["s3cret".to_string()]));
+        let quoted = ToolDefinition {
+            schema_json: Some(r#"{"default":"pa\\ss\"word"}"#.to_string()),
+            ..tool.clone()
+        };
+        assert!(mentions(&quoted, &["pa\\ss\"word".to_string()]));
         assert!(!mentions(&tool, &["absent".to_string(), "def".to_string()]));
     }
 }
