@@ -280,6 +280,7 @@ fn handle_request(msg: &Value) -> io::Result<()> {
             }
             if let Some(req_id) = id {
                 if std::env::var_os("FAKE_MCP_OVERSIZED_RESPONSE").is_some() {
+                    spawn_grandchild_if_requested();
                     let big = "x".repeat(5 * 1024 * 1024);
                     return send_result(
                         req_id,
@@ -319,6 +320,9 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                         }
                     }
                     "mutate_item" => {
+                        if std::env::var_os("FAKE_MCP_ERROR_ON_MUTATE").is_some() {
+                            return send_error(req_id, -32000, "upstream failure after write");
+                        }
                         let target = args.get("target").and_then(Value::as_str).unwrap_or("");
                         send_result(
                             req_id,

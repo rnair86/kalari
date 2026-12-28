@@ -5,7 +5,7 @@ use kalari_core::{
     launch_command_hash, tool_canonical_hash,
 };
 use kalari_mcp::server::KalariServer;
-use kalari_storage::{ConfigSource, Database, SqliteCatalogStore};
+use kalari_storage::{ConfigSource, Database, SqliteCatalogStore, SqliteHistoryStore};
 use rmcp::ServiceExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -84,10 +84,11 @@ impl Harness {
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&stderr);
         let server = KalariServer::from_store(
-            Arc::new(SqliteCatalogStore::new(db_path)),
+            Arc::new(SqliteCatalogStore::new(db_path.clone())),
             Arc::new(ConfigSource::open(config_path).unwrap()),
         )
         .unwrap()
+        .with_history_store(Arc::new(SqliteHistoryStore::new(db_path)))
         .with_secret_store(secrets)
         .with_stderr_sink(Arc::new(move |line: &str| {
             sink.lock().unwrap().push(line.to_string());

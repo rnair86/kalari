@@ -170,7 +170,7 @@ async fn main() -> ExitCode {
                 store,
                 Arc::new(config),
                 Arc::new(OsKeychainStore),
-                Some(history),
+                history,
                 project_root,
             )
             .await

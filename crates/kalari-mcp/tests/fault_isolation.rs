@@ -241,9 +241,11 @@ async fn hung_initialize_triggers_startup_timeout_and_kills_grandchild() {
     );
     seed_db(&db_path, "hang-init", env);
 
-    let store = Arc::new(SqliteCatalogStore::new(db_path));
+    let store = Arc::new(SqliteCatalogStore::new(db_path.clone()));
+    let history = Arc::new(SqliteHistoryStore::new(db_path));
     let server = KalariServer::from_store(store, allow_all_config())
         .unwrap()
+        .with_history_store(history.clone())
         .with_startup_timeout(Duration::from_millis(400));
     let pool_server = server.clone();
 
@@ -270,6 +272,14 @@ async fn hung_initialize_triggers_startup_timeout_and_kills_grandchild() {
     assert!(
         wait_until_pid_dead(grandchild_pid).await,
         "grandchild process {grandchild_pid} survived startup timeout teardown"
+    );
+
+    let events = history.query_history(&HistoryQuery::default()).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].outcome, ActivityOutcome::Timeout);
+    assert_eq!(
+        events[0].error_code.as_deref(),
+        Some("ERR_SERVER_STARTUP_TIMEOUT")
     );
 
     pool_server.shutdown().await;
@@ -344,8 +354,13 @@ async fn hung_mid_call_times_out_kills_grandchild_and_warns_on_mutating_call() {
 async fn oversized_5mib_response_is_rejected_with_payload_too_large() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("kalari.db");
+    let pid_file = dir.path().join("grandchild-huge.pid");
     let mut env = BTreeMap::new();
     env.insert("FAKE_MCP_OVERSIZED_RESPONSE".to_string(), "1".to_string());
+    env.insert(
+        "FAKE_MCP_GRANDCHILD_PID_FILE".to_string(),
+        pid_file.to_string_lossy().into_owned(),
+    );
     seed_db(&db_path, "huge", env);
 
     let store = Arc::new(SqliteCatalogStore::new(db_path.clone()));
@@ -373,6 +388,12 @@ async fn oversized_5mib_response_is_rejected_with_payload_too_large() {
     assert!(msg.contains("ERR_PAYLOAD_TOO_LARGE"), "got: {msg}");
     assert!(msg.contains("may already have run"), "got: {msg}");
 
+    let grandchild_pid = wait_for_pid_file(&pid_file).await;
+    assert!(
+        wait_until_pid_dead(grandchild_pid).await,
+        "grandchild process {grandchild_pid} survived oversized response teardown"
+    );
+
     let events = history.query_history(&HistoryQuery::default()).unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].outcome, ActivityOutcome::Error);
@@ -380,6 +401,97 @@ async fn oversized_5mib_response_is_rejected_with_payload_too_large() {
         events[0].error_code.as_deref(),
         Some("ERR_PAYLOAD_TOO_LARGE")
     );
+
+    pool_server.shutdown().await;
+    drop(client);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn mutating_mcp_error_includes_may_already_have_run_warning() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_MCP_ERROR_ON_MUTATE".to_string(), "1".to_string());
+    seed_db(&db_path, "err-mut", env);
+
+    let store = Arc::new(SqliteCatalogStore::new(db_path.clone()));
+    let history = Arc::new(SqliteHistoryStore::new(db_path));
+    let server = KalariServer::from_store(store, allow_all_config())
+        .unwrap()
+        .with_history_store(history.clone());
+    let pool_server = server.clone();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ClientConfig::default().serve(client_io).await.unwrap();
+
+    let err = client
+        .call_tool(
+            CallToolRequestParams::new("err-mut__mutate_item")
+                .with_arguments(json_args(json!({ "target": "row" }))),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("may already have run"),
+        "expected mutating warning on MCP error, got: {err}"
+    );
+
+    let events = history.query_history(&HistoryQuery::default()).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].outcome, ActivityOutcome::Error);
+    assert_eq!(events[0].error_code.as_deref(), Some("ERR_UPSTREAM"));
+
+    pool_server.shutdown().await;
+    drop(client);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn denied_call_records_blocked_event_in_history() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    seed_db(&db_path, "denied", BTreeMap::new());
+
+    let cfg = Config {
+        permissions: PermissionsConfig {
+            default: Effect::Deny,
+            rules: Vec::new(),
+        },
+        ..Config::default()
+    };
+    let store = Arc::new(SqliteCatalogStore::new(db_path.clone()));
+    let history = Arc::new(SqliteHistoryStore::new(db_path));
+    let server = KalariServer::from_store(store, Arc::new(StaticConfig(Arc::new(cfg))))
+        .unwrap()
+        .with_history_store(history.clone());
+    let pool_server = server.clone();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ClientConfig::default().serve(client_io).await.unwrap();
+
+    let err = client
+        .call_tool(
+            CallToolRequestParams::new("denied__echo")
+                .with_arguments(json_args(json!({ "text": "nope" }))),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("ERR_TOOL_DENIED"));
+
+    let events = history.query_history(&HistoryQuery::default()).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].outcome, ActivityOutcome::Blocked);
+    assert_eq!(events[0].decision.as_deref(), Some("deny"));
+    assert_eq!(events[0].error_code.as_deref(), Some("ERR_TOOL_DENIED"));
 
     pool_server.shutdown().await;
     drop(client);

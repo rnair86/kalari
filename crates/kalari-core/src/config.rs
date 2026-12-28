@@ -43,4 +43,7 @@ pub struct ServerConfig {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Optional per-server startup timeout override in seconds (defaults to 30s).
+    #[serde(default)]
+    pub startup_timeout_secs: Option<u64>,
 }
