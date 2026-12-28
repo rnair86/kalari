@@ -1,4 +1,5 @@
 use kalari_core::{HistoryQuery, HistoryStore, InstalledSkill};
+use kalari_mcp::elicitation::APPROVAL_INPUT_REQUEST_ID;
 use kalari_mcp::server::KalariServer;
 use kalari_storage::{
     ConfigSource, Database, SqliteCatalogStore, SqliteHistoryStore, SqliteSkillCatalog,
@@ -47,8 +48,33 @@ fn install(data_dir: &Path, name: &str, description: &str, body: &str) {
         .unwrap();
 }
 
+fn serve(data_dir: &Path) -> (DuplexStream, BufReader<DuplexStream>) {
+    let db_path = data_dir.join("kalari.db");
+    let server = KalariServer::from_store(
+        Arc::new(SqliteCatalogStore::new(db_path.clone())),
+        Arc::new(ConfigSource::open(data_dir.join("config.toml")).unwrap()),
+    )
+    .unwrap()
+    .with_history_store(Arc::new(SqliteHistoryStore::new(db_path.clone())))
+    .with_skills(
+        Arc::new(SqliteSkillCatalog::new(db_path)),
+        data_dir.join("skills"),
+    );
+    let (writer, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, reader) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let running = server.serve((server_rx, server_tx)).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    (writer, BufReader::new(reader))
+}
+
 impl Session {
     async fn start(config: &str, skills: &[(&str, &str)]) -> Self {
+        Self::start_with(config, skills, json!({})).await
+    }
+
+    async fn start_with(config: &str, skills: &[(&str, &str)], capabilities: Value) -> Self {
         let dir = TempDir::new().unwrap();
         let db_path = dir.path().join("kalari.db");
         Database::open(&db_path).unwrap();
@@ -57,26 +83,11 @@ impl Session {
         }
         std::fs::write(dir.path().join("secret.txt"), "outside").unwrap();
         std::fs::write(dir.path().join("config.toml"), config).unwrap();
-        let server = KalariServer::from_store(
-            Arc::new(SqliteCatalogStore::new(db_path.clone())),
-            Arc::new(ConfigSource::open(dir.path().join("config.toml")).unwrap()),
-        )
-        .unwrap()
-        .with_history_store(Arc::new(SqliteHistoryStore::new(db_path.clone())))
-        .with_skills(
-            Arc::new(SqliteSkillCatalog::new(db_path)),
-            dir.path().join("skills"),
-        );
-        let (writer, server_rx) = tokio::io::duplex(64 * 1024);
-        let (server_tx, reader) = tokio::io::duplex(64 * 1024);
-        tokio::spawn(async move {
-            let running = server.serve((server_rx, server_tx)).await.unwrap();
-            let _ = running.waiting().await;
-        });
+        let (writer, reader) = serve(dir.path());
         let mut session = Self {
             dir,
             writer,
-            reader: BufReader::new(reader),
+            reader,
             next_id: 0,
         };
         let init = session
@@ -84,7 +95,7 @@ impl Session {
                 "initialize",
                 json!({
                     "protocolVersion": "2025-11-25",
-                    "capabilities": {},
+                    "capabilities": capabilities,
                     "clientInfo": { "name": "skill-test", "version": "0.1.0" }
                 }),
             )
@@ -93,6 +104,27 @@ impl Session {
         session
             .send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
             .await;
+        session
+    }
+
+    /// A fresh connection that speaks only `2026-07-28`.
+    async fn restart_stateless(self) -> Self {
+        let (writer, reader) = serve(self.dir.path());
+        let mut session = Self {
+            dir: self.dir,
+            writer,
+            reader,
+            next_id: 0,
+        };
+        let meta = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": { "name": "skill-test", "version": "0.1.0" },
+            "io.modelcontextprotocol/clientCapabilities": {}
+        });
+        let found = session
+            .request("server/discover", json!({ "_meta": meta }))
+            .await;
+        assert!(found.get("result").is_some(), "{found}");
         session
     }
 
@@ -108,6 +140,10 @@ impl Session {
         let id = self.next_id;
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
             .await;
+        self.receive().await
+    }
+
+    async fn receive(&mut self) -> Value {
         let mut line = String::new();
         tokio::time::timeout(Duration::from_secs(10), self.reader.read_line(&mut line))
             .await
@@ -224,6 +260,95 @@ async fn catalog_stays_within_2000_characters() {
     let mut session = Session::start("version = 1\n", &skills).await;
     let catalog = session.catalog().await;
     assert!(catalog.chars().count() <= 2000, "{}", catalog.len());
-    assert!(catalog.contains("- skill-00"), "{catalog}");
+    for name in &names {
+        assert!(catalog.contains(name.as_str()), "{name} is not listed");
+    }
+
+    let names: Vec<String> = (0..300).map(|i| format!("skill-{i:03}")).collect();
+    let skills: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), long.as_str())).collect();
+    let mut session = Session::start("version = 1\n", &skills).await;
+    let catalog = session.catalog().await;
+    assert!(catalog.chars().count() <= 2000, "{}", catalog.len());
     assert!(catalog.contains("more"), "{catalog}");
+}
+
+const ASK: &str =
+    "version = 1\n[[permissions.rules]]\nmatch = \"kalari__load_skill\"\neffect = \"ask\"\n";
+
+/// Start a `load_skill` call, let `before_answer` run while the approval is open, then approve.
+async fn approve(before_answer: impl FnOnce(&Path)) -> (Value, Session) {
+    let capabilities = json!({ "elicitation": { "form": {} } });
+    let mut session = Session::start_with(ASK, &[("pdf", "PDFs")], capabilities).await;
+    let request = session.load(json!({ "name": "pdf" })).await;
+    assert_eq!(request["method"], "elicitation/create", "{request}");
+    before_answer(session.dir.path());
+    session
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": request["id"],
+            "result": { "action": "accept", "content": { "decision": "approve" } }
+        }))
+        .await;
+    let response = session.receive().await;
+    (response, session)
+}
+
+#[tokio::test]
+async fn an_approved_ask_serves_the_skill() {
+    let (response, session) = approve(|_| {}).await;
+    assert!(text(&response).contains("Use pdf."));
+    assert_eq!(session.events()[0].decision.as_deref(), Some("ask"));
+}
+
+#[tokio::test]
+async fn a_deny_rule_added_during_approval_wins() {
+    let (response, _session) = approve(|dir| {
+        // A different length, so the reload is seen even within one mtime tick.
+        std::fs::write(dir.join("config.toml"), ASK.replace("\"ask\"", "\"deny\"")).unwrap();
+    })
+    .await;
+    assert_eq!(
+        response["error"]["data"]["code"], "ERR_TOOL_DENIED",
+        "{response}"
+    );
+}
+
+#[tokio::test]
+async fn a_stateless_client_approves_through_input_required() {
+    let dir_session = Session::start(ASK, &[("pdf", "PDFs")]).await;
+    let mut session = dir_session.restart_stateless().await;
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "skill-test", "version": "0.1.0" },
+        "io.modelcontextprotocol/clientCapabilities": { "elicitation": { "form": {} } }
+    });
+    let call = json!({ "_meta": meta, "name": "load_skill", "arguments": { "name": "pdf" } });
+    let first = session.request("tools/call", call.clone()).await;
+    assert_eq!(first["result"]["resultType"], "input_required", "{first}");
+    let mut retry = call;
+    retry["requestState"] = first["result"]["requestState"].clone();
+    retry["inputResponses"] = json!({
+        APPROVAL_INPUT_REQUEST_ID: { "action": "accept", "content": { "decision": "approve" } }
+    });
+    let second = session.request("tools/call", retry).await;
+    assert!(text(&second).contains("Use pdf."));
+}
+
+#[tokio::test]
+async fn refuses_a_file_argument_that_is_not_a_string() {
+    let mut session = Session::start("version = 1\n", &[("pdf", "PDFs")]).await;
+    let response = session.load(json!({ "name": "pdf", "file": 5 })).await;
+    assert!(response.get("error").is_some(), "{response}");
+}
+
+#[tokio::test]
+async fn history_keeps_only_known_argument_names() {
+    let mut session = Session::start("version = 1\n", &[("pdf", "PDFs")]).await;
+    session
+        .load(json!({ "name": "pdf", "sk-secret-value": 1 }))
+        .await;
+    assert_eq!(
+        session.events()[0].arg_names_json.as_deref(),
+        Some("[\"name\"]")
+    );
 }

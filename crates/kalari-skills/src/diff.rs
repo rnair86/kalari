@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Longer files are reported without a line diff.
+/// Longest differing region that is aligned line by line.
 const MAX_DIFF_LINES: usize = 2000;
 
 /// Added, removed and changed files, with changed lines marked `-` and `+`.
@@ -29,14 +29,38 @@ pub fn describe_changes(
     out
 }
 
-/// Line diff from the longest common subsequence.
+/// Line diff of the region that differs. Nothing is ever left out: a region too
+/// long to align is listed as removed lines followed by added lines.
 fn push_lines(out: &mut String, before: &str, after: &str) {
-    let a: Vec<&str> = before.lines().collect();
-    let b: Vec<&str> = after.lines().collect();
-    if a.len() > MAX_DIFF_LINES || b.len() > MAX_DIFF_LINES {
-        out.push_str("  (too long to diff)\n");
-        return;
+    let mut a: Vec<&str> = before.lines().collect();
+    let mut b: Vec<&str> = after.lines().collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    a.drain(..prefix);
+    b.drain(..prefix);
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    a.truncate(a.len() - suffix);
+    b.truncate(b.len() - suffix);
+    if a.is_empty() && b.is_empty() {
+        out.push_str("  (only line endings or the final newline differ)\n");
+    } else if a.len() > MAX_DIFF_LINES || b.len() > MAX_DIFF_LINES {
+        a.iter().for_each(|line| push(out, '-', line));
+        b.iter().for_each(|line| push(out, '+', line));
+    } else {
+        align(out, &a, &b);
     }
+}
+
+fn push(out: &mut String, mark: char, line: &str) {
+    out.push_str(&format!("  {mark} {line}\n"));
+}
+
+/// Longest-common-subsequence alignment.
+fn align(out: &mut String, a: &[&str], b: &[&str]) {
     let mut common = vec![vec![0u16; b.len() + 1]; a.len() + 1];
     for i in (0..a.len()).rev() {
         for j in (0..b.len()).rev() {
@@ -53,10 +77,10 @@ fn push_lines(out: &mut String, before: &str, after: &str) {
             i += 1;
             j += 1;
         } else if j == b.len() || (i < a.len() && common[i + 1][j] >= common[i][j + 1]) {
-            out.push_str(&format!("  - {}\n", a[i]));
+            push(out, '-', a[i]);
             i += 1;
         } else {
-            out.push_str(&format!("  + {}\n", b[j]));
+            push(out, '+', b[j]);
             j += 1;
         }
     }

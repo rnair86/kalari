@@ -77,6 +77,10 @@ fn candidates(json: Value, alias: Option<&str>) -> Result<Vec<Candidate>, String
                 .or(key)
                 .ok_or("a single server object has no name; pass --as <name>")?;
             let name = ServerName::parse(raw).map_err(|err| format!("{err}; {rename}"))?;
+            // `kalari__*` rules belong to built-in tools such as `load_skill`.
+            if name.as_str() == "kalari" {
+                return Err(format!("server name 'kalari' is reserved; {rename}"));
+            }
             candidate(name, entry)
         })
         .collect()

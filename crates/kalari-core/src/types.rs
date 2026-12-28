@@ -23,6 +23,10 @@ pub enum KalariError {
     #[error("invalid secret reference in {0}: expected keychain:<server>/<var>")]
     InvalidSecretRef(String),
 
+    /// A skill request that cannot be carried out as asked.
+    #[error("{0}")]
+    Skill(String),
+
     #[error("storage error: {0}")]
     Storage(String),
 

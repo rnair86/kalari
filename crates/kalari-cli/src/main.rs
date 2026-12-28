@@ -6,6 +6,7 @@ use kalari_cli::cmd_skill::{
 use kalari_cli::{cmd_history, cmd_review};
 use kalari_core::{DEFAULT_RETENTION_DAYS, HistoryStore};
 use kalari_skills::github::GitHubFetcher;
+use kalari_skills::store::SkillStore;
 use kalari_storage::{
     ConfigSource, OsKeychainStore, SqliteCatalogStore, SqliteHistoryStore, SqliteSkillCatalog,
 };
@@ -282,7 +283,7 @@ async fn main() -> ExitCode {
                 }
             };
             let store = Arc::new(SqliteCatalogStore::new(db_path.clone()));
-            let skills_root = db_path.with_file_name("skills");
+            let skills_root = SkillStore::root_for(&db_path);
             let skills = Arc::new(SqliteSkillCatalog::new(db_path.clone()));
             let history = Arc::new(SqliteHistoryStore::new(db_path));
             let retention_days = config

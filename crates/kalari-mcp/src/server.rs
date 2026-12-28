@@ -504,7 +504,27 @@ impl KalariServer {
         }
     }
 
-    pub(crate) async fn request_v2025_approval(
+    /// Approval for either protocol era. `Some` is a `2026-07-28` `input_required`
+    /// reply to return to the client; `None` means approved.
+    pub(crate) async fn request_approval(
+        &self,
+        entry: &CatalogEntry,
+        request: &CallToolRequestParams,
+        context: &RequestContext<RoleServer>,
+    ) -> Result<Option<InputRequiredResult>, McpError> {
+        let stateless = context
+            .protocol_version()
+            .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28);
+        if stateless {
+            self.handle_v2026_approval(entry, request, context)
+        } else {
+            self.request_v2025_approval(entry, request.arguments.as_ref(), context)
+                .await
+                .map(|()| None)
+        }
+    }
+
+    async fn request_v2025_approval(
         &self,
         entry: &CatalogEntry,
         arguments: Option<&JsonObject>,
@@ -558,7 +578,7 @@ impl KalariServer {
         })
     }
 
-    pub(crate) fn handle_v2026_approval(
+    fn handle_v2026_approval(
         &self,
         entry: &CatalogEntry,
         request: &CallToolRequestParams,
@@ -717,12 +737,10 @@ impl ServerHandler for KalariServer {
                     McpError::internal_error(format!("catalog refresh task failed: {err}"), None)
                 })??;
         let mut tools = self.deps.drift.exposed_tools()?;
-        if let Some(skills) = self.skills.clone() {
-            let tool = tokio::task::spawn_blocking(move || skills.tool())
-                .await
-                .map_err(|err| {
-                    McpError::internal_error(format!("skill task failed: {err}"), None)
-                })??;
+        // An unreadable skill catalog must not hide the upstream tools.
+        if let Some(skills) = self.skills.clone()
+            && let Ok(Ok(tool)) = tokio::task::spawn_blocking(move || skills.tool()).await
+        {
             tools.push(tool);
         }
         Ok(ListToolsResult::with_all_items(tools))
@@ -826,34 +844,12 @@ impl ServerHandler for KalariServer {
                 ));
             }
             Effect::Ask => {
-                let is_stateless = context
-                    .protocol_version()
-                    .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28);
-                if is_stateless {
-                    match self.handle_v2026_approval(entry, &request, &context) {
-                        Ok(Some(input_required)) => {
-                            return Ok(CallToolResponse::InputRequired(input_required));
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            record_terminal_event(
-                                self.deps.history.as_ref(),
-                                &self.deps.session_id,
-                                &self.deps.project_root,
-                                entry,
-                                "ask",
-                                ActivityOutcome::Blocked,
-                                "ERR_APPROVAL_REQUIRED",
-                            )
-                            .await;
-                            return Err(err);
-                        }
+                match self.request_approval(entry, &request, &context).await {
+                    Ok(Some(input_required)) => {
+                        return Ok(CallToolResponse::InputRequired(input_required));
                     }
-                } else {
-                    if let Err(err) = self
-                        .request_v2025_approval(entry, request.arguments.as_ref(), &context)
-                        .await
-                    {
+                    Ok(None) => {}
+                    Err(err) => {
                         record_terminal_event(
                             self.deps.history.as_ref(),
                             &self.deps.session_id,
@@ -866,20 +862,20 @@ impl ServerHandler for KalariServer {
                         .await;
                         return Err(err);
                     }
-                    // Recheck rules immediately after elicitation resolves, before spawning upstream.
-                    if let Err(err) = self.recheck_before_dispatch(entry, true).await {
-                        record_terminal_event(
-                            self.deps.history.as_ref(),
-                            &self.deps.session_id,
-                            &self.deps.project_root,
-                            entry,
-                            "ask",
-                            ActivityOutcome::Blocked,
-                            "ERR_TOOL_DENIED",
-                        )
-                        .await;
-                        return Err(err);
-                    }
+                }
+                // Recheck rules right after approval resolves, before spawning upstream.
+                if let Err(err) = self.recheck_before_dispatch(entry, true).await {
+                    record_terminal_event(
+                        self.deps.history.as_ref(),
+                        &self.deps.session_id,
+                        &self.deps.project_root,
+                        entry,
+                        "ask",
+                        ActivityOutcome::Blocked,
+                        "ERR_TOOL_DENIED",
+                    )
+                    .await;
+                    return Err(err);
                 }
                 (true, "ask")
             }

@@ -32,6 +32,11 @@ impl SkillStore {
         Self { root }
     }
 
+    /// `skills/` next to the Kalari database.
+    pub fn root_for(db_path: &Path) -> PathBuf {
+        db_path.with_file_name("skills")
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

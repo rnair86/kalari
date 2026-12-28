@@ -91,9 +91,9 @@ In v1, configured servers, approved tool/command definitions, permission rules, 
 | Command | Purpose | Safety / Idempotency Behavior |
 |---|---|---|
 | `kalari serve [--project <path>]` | Run per-session Passthrough stdio MCP server | Warns to stderr if bypassing direct entries exist; tears down child process groups on EOF/signal. |
-| `kalari add <source> [--as <alias>]` | Add MCP server (JSON paste/file) or skill (`owner/repo`, URL, parsed-only `npx skills add`) | Rejects colliding names unless `--as` is given; warns on unpinned `npx -y`; migrates env/arg secrets to keychain; proposes initial per-tool rules for review. |
+| `kalari add <source> [--as <alias>] [--skill <name>]` | Add MCP server (JSON paste/file) or skill (`owner/repo`, URL, parsed-only `npx skills add`) | Rejects colliding names unless `--as` is given; warns on unpinned `npx -y`; migrates env/arg secrets to keychain; proposes initial per-tool rules for review. |
 | `kalari review [<server>]` | Inspect and approve/reject `new_held`, `changed_held`, or command-changed servers | Shows field-level diff between approved and `pending_*` schema, description, annotations, and `approved_command_json` vs. `pending_command_json`. |
-| `kalari skill update [<name>]` / `kalari skill rollback <name> [<sha>]` | Update with diff review or roll back to a previous installed commit | Updates atomic pointer in `skill_versions`; never silent. |
+| `kalari skill list` / `update [<name>]` / `rollback <name> [<sha>]` / `remove <name>` | Update with diff review or roll back to a previous installed commit | Updates atomic pointer in `skill_versions`; never silent. |
 | `kalari connect <claude-code\|opencode>` | Wire project-local agent config to `kalari serve` | Shows diff, writes secret-scrubbed backup, updates `managed-configs.json` under `kalari.lock`. |
 | `kalari disconnect <agent> --restore` | Escape hatch back to direct setup | Restores untouched backup or removes Kalari entries and re-adds originals in place; offers keychain secret refill after plaintext warning. Manual restore steps documented in `README`. |
 | `kalari doctor` | Audit keychain, config health, and bypassing servers | Detects direct server entries (including from `apm install`) across project and global agent configs. |

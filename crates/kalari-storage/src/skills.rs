@@ -54,7 +54,7 @@ fn activate(conn: &Connection, name: &str, commit: &str, digest: &str) -> Result
 }
 
 fn not_installed(name: &str) -> KalariError {
-    KalariError::Storage(format!("skill '{name}' is not installed"))
+    KalariError::Skill(format!("skill '{name}' is not installed"))
 }
 
 impl Database {
@@ -83,7 +83,7 @@ impl Database {
     pub fn insert_skill(&self, skill: &InstalledSkill) -> Result<()> {
         let tx = self.write_transaction()?;
         if get(&tx, &skill.skill_name)?.is_some() {
-            return Err(KalariError::Storage(format!(
+            return Err(KalariError::Skill(format!(
                 "skill '{}' already exists; pass --as <alias>",
                 skill.skill_name
             )));
@@ -111,7 +111,7 @@ impl Database {
         let tx = self.write_transaction()?;
         let current = get(&tx, &next.skill_name)?.ok_or_else(|| not_installed(&next.skill_name))?;
         if current.active_commit != expected_commit {
-            return Err(KalariError::Storage(format!(
+            return Err(KalariError::Skill(format!(
                 "skill '{}' changed during the update; run it again",
                 next.skill_name
             )));
@@ -128,7 +128,13 @@ impl Database {
 
     /// Activate an installed version: `target` (a commit or unique prefix), or
     /// the one installed before the active version.
-    pub fn rollback_skill(&self, name: &str, target: Option<&str>) -> Result<InstalledSkill> {
+    /// `check` vets the chosen version's digest before anything is switched.
+    pub fn rollback_skill(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        check: impl FnOnce(&str) -> Result<()>,
+    ) -> Result<InstalledSkill> {
         let tx = self.write_transaction()?;
         let mut current = get(&tx, name)?.ok_or_else(|| not_installed(name))?;
         let versions: Vec<(String, String)> = {
@@ -159,11 +165,12 @@ impl Database {
         };
         let (commit, digest) = found.ok_or_else(|| {
             let known: Vec<&str> = versions.iter().map(|(sha, _)| sha.as_str()).collect();
-            KalariError::Storage(format!(
+            KalariError::Skill(format!(
                 "no such earlier version of '{name}'; installed commits: {}",
                 known.join(", ")
             ))
         })?;
+        check(digest)?;
         activate(&tx, name, commit, digest)?;
         tx.commit().map_err(map_sqlite_err)?;
         current.active_commit = commit.clone();

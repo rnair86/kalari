@@ -134,3 +134,35 @@ fn tells_skill_sources_apart_from_server_input() {
         assert!(!is_skill_source(source), "{source}");
     }
 }
+
+#[tokio::test]
+async fn declining_one_update_still_offers_the_rest() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("kalari.db");
+    let repo = FakeRepo {
+        head: Cell::new('a'),
+    };
+    add(&repo, &db, "", true).await.0.unwrap();
+    let second = AddSkillRequest {
+        source: "anthropics/skills",
+        alias: Some("second"),
+        skill: Some("pdf"),
+        assume_yes: true,
+        db_path: &db,
+    };
+    run_add_skill(&second, &repo, &mut "".as_bytes(), &mut Vec::new())
+        .await
+        .unwrap();
+
+    repo.head.set('b');
+    let update = SkillAction::Update {
+        name: None,
+        yes: false,
+    };
+    // Decline 'pdf', accept 'second'.
+    let shown = run(&repo, &db, update, "n\ny\n").await;
+    assert!(shown.contains("skipped 'pdf'"), "{shown}");
+    assert_eq!(active(&db), "a");
+    let second = Database::open(&db).unwrap().get_skill("second").unwrap();
+    assert!(second.unwrap().active_commit.starts_with('b'));
+}

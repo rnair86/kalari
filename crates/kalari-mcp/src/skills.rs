@@ -11,8 +11,8 @@ use kalari_core::{
 use rmcp::{
     ErrorData as McpError, RoleServer,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, JsonObject,
-        ProtocolVersion, Tool, ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, JsonObject, Tool,
+        ToolAnnotations,
     },
     service::RequestContext,
 };
@@ -59,6 +59,12 @@ impl Skills {
         }
         // Room for the closing "and N more" line.
         let limit = DESCRIPTION_BUDGET - 60;
+        let names: usize = skills
+            .iter()
+            .map(|skill| skill.skill_name.chars().count() + "\n- : ".len())
+            .sum();
+        let spare = limit.saturating_sub(description.chars().count() + names);
+        let per_summary = (spare / skills.len().max(1)).min(SUMMARY_CHARS);
         for (index, skill) in skills.iter().enumerate() {
             let text = fs::read_to_string(skill_dir(&self.root, skill).join("SKILL.md"))
                 .unwrap_or_default();
@@ -66,7 +72,7 @@ impl Skills {
                 .1
                 .unwrap_or_default()
                 .chars()
-                .take(SUMMARY_CHARS)
+                .take(per_summary)
                 .collect();
             let line = format!("\n- {}: {summary}", skill.skill_name);
             if description.chars().count() + line.chars().count() > limit {
@@ -185,12 +191,16 @@ impl KalariServer {
                 .arguments
                 .as_ref()
                 .and_then(|args| args.get(key))
-                .and_then(|value| value.as_str())
-                .map(str::to_string)
+                .map(|value| {
+                    value.as_str().map(str::to_string).ok_or_else(|| {
+                        McpError::invalid_params("'name' and 'file' must be strings", None)
+                    })
+                })
+                .transpose()
         };
-        let name =
-            argument("name").ok_or_else(|| McpError::invalid_params("'name' is required", None))?;
-        let file = argument("file");
+        let name = argument("name")?
+            .ok_or_else(|| McpError::invalid_params("'name' is required", None))?;
+        let file = argument("file")?;
         // Only an installed name is written to history.
         let lookup = Arc::clone(&skills);
         let wanted = name.clone();
@@ -202,7 +212,9 @@ impl KalariServer {
         if !installed {
             return Err(McpError::invalid_params("unknown skill", None));
         }
-        let arg_names = extract_arg_names_json(request.arguments.as_ref());
+        let mut known = request.arguments.clone().unwrap_or_default();
+        known.retain(|key, _| key == "name" || key == "file");
+        let arg_names = extract_arg_names_json(Some(&known));
         let record = |decision, outcome, error_code| {
             record_skill_load(
                 self.history(),
@@ -226,17 +238,7 @@ impl KalariServer {
         }
         if effect == Effect::Ask {
             let entry = permission_entry()?;
-            let stateless = context
-                .protocol_version()
-                .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28);
-            let approval = if stateless {
-                self.handle_v2026_approval(&entry, request, context)
-            } else {
-                self.request_v2025_approval(&entry, request.arguments.as_ref(), context)
-                    .await
-                    .map(|()| None)
-            };
-            match approval {
+            match self.request_approval(&entry, request, context).await {
                 Ok(Some(input_required)) => {
                     return Ok(CallToolResponse::InputRequired(input_required));
                 }

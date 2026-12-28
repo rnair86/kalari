@@ -2,7 +2,7 @@
 
 use crate::cmd_add::confirm;
 use crate::cmd_review::escape_control_chars;
-use kalari_core::InstalledSkill;
+use kalari_core::{InstalledSkill, KalariError};
 use kalari_skills::SkillError;
 use kalari_skills::diff::describe_changes;
 use kalari_skills::lifecycle::{SkillFetcher, Staged, apply, stage_install, stage_update};
@@ -11,6 +11,9 @@ use kalari_skills::store::SkillStore;
 use kalari_storage::Database;
 use std::io::{BufRead, Write};
 use std::path::Path;
+
+/// The message `confirm` returns when the answer is no.
+const CANCELLED: &str = "cancelled";
 
 pub struct AddSkillRequest<'a> {
     pub source: &'a str,
@@ -42,7 +45,13 @@ pub fn is_skill_source(source: &str) -> bool {
     if source.starts_with("npx ") || source.starts_with("https://") {
         return true;
     }
-    !source.ends_with(".json") && parse_skill_source(source).is_ok() && !Path::new(source).is_file()
+    let local_folder = source
+        .split_once('/')
+        .is_some_and(|(first, _)| Path::new(first).is_dir());
+    !source.ends_with(".json")
+        && !local_folder
+        && parse_skill_source(source).is_ok()
+        && !Path::new(source).is_file()
 }
 
 fn say(output: &mut impl Write, text: &str) -> Result<(), String> {
@@ -52,7 +61,7 @@ fn say(output: &mut impl Write, text: &str) -> Result<(), String> {
 
 fn open(db_path: &Path) -> Result<(Database, SkillStore), String> {
     let db = Database::open(db_path).map_err(|err| err.to_string())?;
-    let store = SkillStore::new(db_path.with_file_name("skills"));
+    let store = SkillStore::new(SkillStore::root_for(db_path));
     Ok((db, store))
 }
 
@@ -82,10 +91,13 @@ fn show_new(staged: &Staged, output: &mut impl Write) -> Result<(), String> {
     for (path, data) in &staged.package.files {
         say(output, &format!("  {path} ({} bytes)", data.len()))?;
     }
-    if let Some(text) = staged.package.files.get("SKILL.md") {
-        say(output, "--- SKILL.md ---")?;
-        say(output, &String::from_utf8_lossy(text))?;
-        say(output, "--- end of SKILL.md ---")?;
+    // `load_skill` serves every file, so every text file is shown for review.
+    for (path, data) in &staged.package.files {
+        if let Ok(text) = std::str::from_utf8(data) {
+            say(output, &format!("--- {path} ---"))?;
+            say(output, text)?;
+            say(output, &format!("--- end of {path} ---"))?;
+        }
     }
     Ok(())
 }
@@ -139,7 +151,15 @@ async fn update_one(
 ) -> Result<(), String> {
     let name = &current.skill_name;
     let Some(staged) = stage_update(fetcher, current).await.map_err(message)? else {
-        return say(output, &format!("'{name}' is up to date"));
+        let pinned = current
+            .source_repo
+            .ends_with(&format!("#{}", current.active_commit));
+        let state = if pinned {
+            "is pinned to a commit and does not update"
+        } else {
+            "is up to date"
+        };
+        return say(output, &format!("'{name}' {state}"));
     };
     say(
         output,
@@ -203,22 +223,31 @@ pub async fn run_skill(
                 Some(name) => vec![installed(name)?],
                 None => db.list_skills().map_err(|err| err.to_string())?,
             };
+            // One declined or broken skill must not stop the others.
+            let mut failures = Vec::new();
             for current in &targets {
-                update_one(current, *yes, &db, &store, fetcher, input, output).await?;
+                match update_one(current, *yes, &db, &store, fetcher, input, output).await {
+                    Err(err) if err == CANCELLED => {
+                        say(output, &format!("skipped '{}'", current.skill_name))?;
+                    }
+                    Err(err) => failures.push(format!("'{}': {err}", current.skill_name)),
+                    Ok(()) => {}
+                }
             }
-            Ok(())
+            if failures.is_empty() {
+                Ok(())
+            } else {
+                Err(failures.join("; "))
+            }
         }
         SkillAction::Rollback { name, commit } => {
-            // Refuse before switching to a version whose files are gone.
-            let before = installed(name)?;
             let skill = db
-                .rollback_skill(name, commit.as_deref())
+                .rollback_skill(name, commit.as_deref(), |digest| {
+                    store.files(digest).map(drop).map_err(|err| {
+                        KalariError::Skill(format!("that version's files are unreadable: {err}"))
+                    })
+                })
                 .map_err(|err| err.to_string())?;
-            if let Err(err) = store.files(&skill.active_digest) {
-                db.rollback_skill(name, Some(&before.active_commit))
-                    .map_err(|err| err.to_string())?;
-                return Err(format!("that version's files are unreadable: {err}"));
-            }
             say(
                 output,
                 &format!("'{name}' now serves {}", short(&skill.active_commit)),

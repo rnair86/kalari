@@ -1,6 +1,7 @@
 mod common;
 
 use common::{Entry, tarball};
+use kalari_core::KalariError;
 use kalari_skills::SkillError;
 use kalari_skills::archive::{Selector, read_skill};
 use kalari_skills::diff::describe_changes;
@@ -9,6 +10,7 @@ use kalari_skills::parser::{SkillSourceSpec, parse_skill_source};
 use kalari_skills::store::SkillStore;
 use kalari_storage::Database;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 fn spec(git_ref: Option<&str>, path: Option<&str>, skill: Option<&str>) -> SkillSourceSpec {
     SkillSourceSpec {
@@ -103,6 +105,7 @@ fn reads_the_selected_skill_folder_only() {
         &Selector {
             skill: Some("pdf"),
             path: None,
+            nested: false,
         },
     )
     .unwrap();
@@ -133,6 +136,8 @@ fn rejects_hostile_archives() {
         Entry::file("NUL.txt", "x"),
         Entry::file("trailing.", "x"),
         Entry::file("skill.md", "shadows SKILL.md on Windows and macOS"),
+        Entry::file("con .txt", "x"),
+        Entry::file("bad\u{1b}name/x", "x"),
     ] {
         let name = bad.name().to_string();
         assert!(
@@ -214,18 +219,115 @@ async fn install_update_and_rollback_move_the_active_version() {
         "stale update applied"
     );
 
-    let back = db.rollback_skill("pdf", None).unwrap();
+    let back = db.rollback_skill("pdf", None, |_| Ok(())).unwrap();
     assert_eq!(back.active_commit, SHA_A);
     assert_eq!(back.active_digest, installed.active_digest);
     assert_eq!(db.get_skill("pdf").unwrap().unwrap(), back);
+    let ok = |_: &str| Ok(());
     assert!(
-        db.rollback_skill("pdf", None).is_err(),
+        db.rollback_skill("pdf", None, ok).is_err(),
         "nothing older than A"
     );
-    assert_eq!(db.rollback_skill("pdf", Some("bbbbbbb")).unwrap(), updated);
-    assert!(db.rollback_skill("pdf", Some("cccc")).is_err());
+    let refused = db.rollback_skill("pdf", Some("bbbbbbb"), |_| {
+        Err(KalariError::Skill("files are gone".to_string()))
+    });
+    assert!(refused.is_err());
+    assert_eq!(db.get_skill("pdf").unwrap().unwrap(), back);
+    assert_eq!(
+        db.rollback_skill("pdf", Some("bbbbbbb"), ok).unwrap(),
+        updated
+    );
+    assert!(db.rollback_skill("pdf", Some("cccc"), ok).is_err());
 
     db.remove_skill("pdf").unwrap();
     assert!(db.get_skill("pdf").unwrap().is_none());
-    assert!(db.rollback_skill("pdf", None).is_err());
+    assert!(db.rollback_skill("pdf", None, |_| Ok(())).is_err());
+}
+
+#[test]
+fn rejects_folders_that_merge_on_case_insensitive_disks() {
+    let archive = tarball(&[
+        Entry::file("SKILL.md", PDF),
+        Entry::file("A/x", "1"),
+        Entry::file("a/y", "2"),
+    ]);
+    assert!(read_skill(&archive, &any()).is_err());
+}
+
+#[test]
+fn limits_the_number_and_total_size_of_files() {
+    let big = "x".repeat(2 * 1024 * 1024);
+    let many: Vec<Entry> = (0..1001)
+        .map(|i| Entry::file(&format!("f{i}"), ""))
+        .collect();
+    let heavy: Vec<Entry> = (0..11)
+        .map(|i| Entry::file(&format!("f{i}"), &big))
+        .collect();
+    for mut entries in [many, heavy] {
+        entries.push(Entry::file("SKILL.md", PDF));
+        let err = read_skill(&tarball(&entries), &any()).unwrap_err();
+        assert!(err.to_string().contains("too large"), "{err}");
+    }
+}
+
+#[test]
+fn an_oversized_neighbour_does_not_block_another_skill() {
+    let big = format!("---\nname: big\n---\n{}", "x".repeat(3 * 1024 * 1024));
+    let archive = tarball(&[
+        Entry::file("skills/big/SKILL.md", &big),
+        Entry::file("skills/pdf/SKILL.md", PDF),
+    ]);
+    // A parent folder URL narrows to the skills below it.
+    let selector = Selector {
+        path: Some("skills"),
+        skill: Some("pdf"),
+        nested: true,
+    };
+    assert_eq!(read_skill(&archive, &selector).unwrap().path, "skills/pdf");
+}
+
+/// Reports whatever it is told as the resolved commit.
+struct BadCommit(&'static str);
+
+impl SkillFetcher for BadCommit {
+    async fn resolve_commit(&self, _: &str, _: &str, _: &str) -> Result<String, SkillError> {
+        Ok(self.0.to_string())
+    }
+
+    async fn tarball(&self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, SkillError> {
+        Ok(tarball(&[Entry::file("SKILL.md", PDF)]))
+    }
+}
+
+#[tokio::test]
+async fn pins_only_a_full_commit_sha() {
+    let spec = parse_skill_source("o/r").unwrap();
+    for commit in [
+        "main",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "gggggggggggggggggggggggggggggggggggggggg",
+    ] {
+        let result = stage_install(&BadCommit(commit), &spec, None).await;
+        assert!(result.is_err(), "pinned {commit}");
+    }
+}
+
+#[test]
+fn update_diffs_never_hide_changes() {
+    let files = |text: String| BTreeMap::from([("SKILL.md".to_string(), text.into_bytes())]);
+    let padding = "line\n".repeat(3000);
+    let changes = describe_changes(
+        &files(padding.clone()),
+        &files(format!("{padding}hidden instruction\n")),
+    );
+    assert!(changes.contains("+ hidden instruction"), "{changes}");
+
+    let rewritten = describe_changes(
+        &files(padding.clone()),
+        &files("other\n".repeat(3000) + "hidden instruction\n"),
+    );
+    assert!(rewritten.contains("+ hidden instruction"));
+
+    let endings = describe_changes(&files("a\n".to_string()), &files("a\r\n".to_string()));
+    assert!(endings.contains("line endings"), "{endings}");
 }

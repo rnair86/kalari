@@ -33,11 +33,10 @@ pub struct Staged {
     pub package: SkillPackage,
 }
 
-async fn fetch(
+async fn resolve(
     fetcher: &impl SkillFetcher,
     spec: &SkillSourceSpec,
-    selector: &Selector<'_>,
-) -> Result<(String, SkillPackage), SkillError> {
+) -> Result<String, SkillError> {
     let git_ref = spec.git_ref.as_deref().unwrap_or("HEAD");
     let commit = fetcher
         .resolve_commit(&spec.owner, &spec.repo, git_ref)
@@ -47,8 +46,17 @@ async fn fetch(
             "the source did not return a full commit SHA".to_string(),
         ));
     }
-    let tarball = fetcher.tarball(&spec.owner, &spec.repo, &commit).await?;
-    Ok((commit, read_skill(&tarball, selector)?))
+    Ok(commit)
+}
+
+async fn fetch(
+    fetcher: &impl SkillFetcher,
+    spec: &SkillSourceSpec,
+    commit: &str,
+    selector: &Selector<'_>,
+) -> Result<SkillPackage, SkillError> {
+    let tarball = fetcher.tarball(&spec.owner, &spec.repo, commit).await?;
+    read_skill(&tarball, selector)
 }
 
 pub async fn stage_install(
@@ -59,8 +67,10 @@ pub async fn stage_install(
     let selector = Selector {
         path: spec.path.as_deref(),
         skill: spec.skill.as_deref(),
+        nested: true,
     };
-    let (commit, package) = fetch(fetcher, spec, &selector).await?;
+    let commit = resolve(fetcher, spec).await?;
+    let package = fetch(fetcher, spec, &commit, &selector).await?;
     let name = alias.unwrap_or(&package.name);
     if !is_valid_skill_name(name) {
         return Err(SkillError::Invalid(format!(
@@ -96,11 +106,13 @@ pub async fn stage_update(
     let selector = Selector {
         path: Some(&current.source_path),
         skill: None,
+        nested: false,
     };
-    let (commit, package) = fetch(fetcher, &spec, &selector).await?;
+    let commit = resolve(fetcher, &spec).await?;
     if commit == current.active_commit {
         return Ok(None);
     }
+    let package = fetch(fetcher, &spec, &commit, &selector).await?;
     let skill = InstalledSkill {
         active_commit: commit,
         active_digest: String::new(),
