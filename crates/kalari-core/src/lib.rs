@@ -1,5 +1,6 @@
 pub mod config;
 pub mod hash;
+pub mod history;
 pub mod policy;
 pub mod ports;
 pub mod secrets;
@@ -7,8 +8,12 @@ pub mod types;
 
 pub use config::{CONFIG_VERSION, Config, ServerConfig};
 pub use hash::{canonical_json, launch_command_hash, sha256_hex, tool_canonical_hash};
+pub use history::{
+    ActivityEvent, ActivityOutcome, DEFAULT_RETENTION_DAYS, FinishActivityEvent, HistoryQuery,
+    NewActivityEvent, extract_arg_names_json,
+};
 pub use policy::{Effect, PermissionsConfig, Rule, ToolAnnotations, evaluate_rule, is_mutating};
-pub use ports::{CatalogStore, ConfigStore};
+pub use ports::{CatalogStore, ConfigStore, HistoryStore};
 pub use secrets::{
     InMemorySecretStore, LockedSecretStore, ResolvedLaunch, SecretRef, SecretStore, resolve_secrets,
 };

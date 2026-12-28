@@ -381,11 +381,19 @@ pub(crate) async fn verify_upstream_tools(
     drift: &DriftState,
     redactor: &Redactor,
 ) -> Result<bool, McpError> {
-    let live_tools = upstream_peer.list_all_tools().await.map_err(|err| {
-        let message = redactor.redact(&format!(
-            "failed to list tools from upstream '{server_name}': {err}"
-        ));
-        McpError::internal_error(message, None)
+    let live_tools = upstream_peer.list_all_tools().await.map_err(|err| match err {
+        rmcp::ServiceError::ResponseTooLarge { max_line_length } => blocked(
+            "ERR_PAYLOAD_TOO_LARGE",
+            format!(
+                "upstream '{server_name}' tools/list response exceeded {max_line_length} byte limit"
+            ),
+        ),
+        other => {
+            let message = redactor.redact(&format!(
+                "failed to list tools from upstream '{server_name}': {other}"
+            ));
+            McpError::internal_error(message, None)
+        }
     })?;
 
     let store_clone = Arc::clone(store);

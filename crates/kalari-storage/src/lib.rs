@@ -7,6 +7,6 @@ pub mod keychain;
 pub mod lock;
 
 pub use config::ConfigSource;
-pub use db::{Database, SqliteCatalogStore};
+pub use db::{Database, SqliteCatalogStore, SqliteHistoryStore};
 pub use keychain::OsKeychainStore;
 pub use lock::{AdvisoryLock, write_atomic};

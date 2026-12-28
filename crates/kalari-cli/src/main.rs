@@ -1,7 +1,9 @@
+mod cmd_history;
 mod cmd_review;
 
 use clap::{Parser, Subcommand};
-use kalari_storage::{ConfigSource, OsKeychainStore, SqliteCatalogStore};
+use kalari_core::{DEFAULT_RETENTION_DAYS, HistoryStore};
+use kalari_storage::{ConfigSource, OsKeychainStore, SqliteCatalogStore, SqliteHistoryStore};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -34,6 +36,21 @@ enum Commands {
     /// Inspect and approve or reject held server commands and tool changes.
     Review {
         /// Optional server name filter.
+        server: Option<String>,
+
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// Inspect local tool call and approval history.
+    History {
+        /// Show the most recent N events.
+        #[arg(long)]
+        tail: Option<usize>,
+
+        /// Filter history to a single server name.
+        #[arg(long)]
         server: Option<String>,
 
         /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
@@ -100,10 +117,7 @@ fn resolve_db_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        Some(Commands::Serve {
-            project: _project,
-            db,
-        }) => {
+        Some(Commands::Serve { project, db }) => {
             let db_path = match resolve_db_path(db) {
                 Ok(path) => path,
                 Err(msg) => {
@@ -128,10 +142,21 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let store = Arc::new(SqliteCatalogStore::new(db_path));
-            if let Err(err) =
-                kalari_mcp::server::serve_stdio(store, Arc::new(config), Arc::new(OsKeychainStore))
-                    .await
+            let store = Arc::new(SqliteCatalogStore::new(db_path.clone()));
+            let history = Arc::new(SqliteHistoryStore::new(db_path));
+            // Startup retention pruning is best-effort so old history never blocks serving.
+            let _ = history.prune_older_than(DEFAULT_RETENTION_DAYS);
+            let project_root = project
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if let Err(err) = kalari_mcp::server::serve_stdio_with_history(
+                store,
+                Arc::new(config),
+                Arc::new(OsKeychainStore),
+                Some(history),
+                project_root,
+            )
+            .await
             {
                 eprintln!("kalari serve: {err}");
                 return ExitCode::FAILURE;
@@ -154,6 +179,24 @@ async fn main() -> ExitCode {
                 cmd_review::run_review(&db_path, server.as_deref(), &mut input, &mut output)
             {
                 eprintln!("kalari review: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Some(Commands::History { tail, server, db }) => {
+            let db_path = match resolve_db_path(db) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("kalari history: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let stdout = std::io::stdout();
+            let mut output = stdout.lock();
+            if let Err(err) =
+                cmd_history::run_history(&db_path, tail, server.as_deref(), &mut output)
+            {
+                eprintln!("kalari history: {err}");
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS

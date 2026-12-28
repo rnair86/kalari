@@ -50,6 +50,40 @@ fn leaked_key() -> String {
     std::env::var("API_KEY").unwrap_or_default()
 }
 
+fn spawn_grandchild_if_requested() {
+    let Ok(pid_file) = std::env::var("FAKE_MCP_GRANDCHILD_PID_FILE") else {
+        return;
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Ok(child) = std::process::Command::new(exe)
+        .env("FAKE_MCP_SLEEP_GRANDCHILD", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let _ = std::fs::write(pid_file, child.id().to_string());
+    // Intentionally leak handle so the grandchild outlives any simple child-only kill
+    // unless OS process-group / Job Object teardown terminates the tree.
+    std::mem::forget(child);
+}
+
+fn record_call_marker() {
+    if let Ok(marker_path) = std::env::var("FAKE_MCP_CALL_COUNT_MARKER")
+        && let Ok(mut f) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(marker_path)
+    {
+        let _ = writeln!(f, "call");
+        let _ = f.flush();
+    }
+}
+
 fn handle_request(msg: &Value) -> io::Result<()> {
     let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
     let id = msg.get("id");
@@ -57,6 +91,11 @@ fn handle_request(msg: &Value) -> io::Result<()> {
 
     match method {
         "initialize" => {
+            if std::env::var_os("FAKE_MCP_HANG_INIT").is_some() {
+                spawn_grandchild_if_requested();
+                std::thread::sleep(std::time::Duration::from_secs(120));
+                return Ok(());
+            }
             if let Ok(gate) = std::env::var("FAKE_MCP_INIT_GATE") {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
                 while !std::path::Path::new(&gate).exists() && std::time::Instant::now() < deadline
@@ -233,7 +272,22 @@ fn handle_request(msg: &Value) -> io::Result<()> {
             }
         }
         "tools/call" => {
+            record_call_marker();
+            if std::env::var_os("FAKE_MCP_HANG_CALL").is_some() {
+                spawn_grandchild_if_requested();
+                std::thread::sleep(std::time::Duration::from_secs(120));
+                return Ok(());
+            }
             if let Some(req_id) = id {
+                if std::env::var_os("FAKE_MCP_OVERSIZED_RESPONSE").is_some() {
+                    let big = "x".repeat(5 * 1024 * 1024);
+                    return send_result(
+                        req_id,
+                        json!({
+                            "content": [{ "type": "text", "text": big }]
+                        }),
+                    );
+                }
                 let name = params.get("name").and_then(Value::as_str).unwrap_or("");
                 let args = params
                     .get("arguments")
@@ -345,6 +399,10 @@ fn handle_request(msg: &Value) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::var_os("FAKE_MCP_SLEEP_GRANDCHILD").is_some() {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        return Ok(());
+    }
     if let Ok(marker_path) = std::env::var("FAKE_MCP_SPAWN_MARKER") {
         let mut f = OpenOptions::new()
             .create(true)
