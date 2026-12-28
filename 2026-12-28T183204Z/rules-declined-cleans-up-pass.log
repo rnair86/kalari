@@ -1,0 +1,28 @@
+$ kalari add <proof-dir>\servers.json --as s8proof-no
+stdin: 'y\nn\n'
+exit: 1
+canary in output: False
+--- stdout
+
+=== Add server: s8proof-no ===
+  command: "<repo>\\target\\debug\\fake_mcp_server.exe"
+  arg:     "keychain:s8proof-no/TOKEN"
+  env:     "API_KEY" = "keychain:s8proof-no/API_KEY"
+  env:     "FAKE_MCP_INCLUDE_TEST_TOOLS" = "1"
+Warning: secrets passed as arguments stay visible in the OS process list. Use an env var instead if the server supports one.
+Plain values above are saved as shown in config.toml.
+Store its secrets and start this server? [y/N]: 
+Proposed rules for 7 tool(s):
+  allow "s8proof-no__echo"
+  ask   "s8proof-no__mutate_item"
+  ask   "s8proof-no__very_long_tool_name_exceeding_forty_eight_characters_total"
+  ask   "s8proof-no__crash_now"
+  ask   "s8proof-no__get_env"
+  ask   "s8proof-no__get_args"
+  ask   "s8proof-no__leak"
+Save the server, its tools, and these rules? [y/N]: --- stderr
+kalari add: cancelled
+'s8proof-no' was not saved
+
+--- keychain targets
+['s8proof-two/API_KEY.kalari', 's8proof-two/TOKEN.kalari', 's8proof/API_KEY.kalari', 's8proof/TOKEN.kalari']

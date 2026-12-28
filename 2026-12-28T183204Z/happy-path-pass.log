@@ -1,0 +1,53 @@
+$ kalari add <proof-dir>\servers.json
+stdin: 'y\ny\n'
+exit: 0
+canary in output: False
+--- stdout
+
+=== Add server: s8proof ===
+  command: "<repo>\\target\\debug\\fake_mcp_server.exe"
+  arg:     "keychain:s8proof/TOKEN"
+  env:     "API_KEY" = "keychain:s8proof/API_KEY"
+  env:     "FAKE_MCP_INCLUDE_TEST_TOOLS" = "1"
+Warning: secrets passed as arguments stay visible in the OS process list. Use an env var instead if the server supports one.
+Plain values above are saved as shown in config.toml.
+Store its secrets and start this server? [y/N]: 
+Proposed rules for 7 tool(s):
+  allow "s8proof__echo"
+  ask   "s8proof__mutate_item"
+  ask   "s8proof__very_long_tool_name_exceeding_forty_eight_characters_total"
+  ask   "s8proof__crash_now"
+  ask   "s8proof__get_env"
+  ask   "s8proof__get_args"
+  ask   "s8proof__leak"
+Save the server, its tools, and these rules? [y/N]: Added 's8proof'. Edit its rules in config.toml at any time.
+--- stderr
+
+--- config.toml
+# hand-written comment
+version = 1
+
+[permissions]
+rules = [
+  { match = "other__*", effect = "deny" }, # keep me
+  { match = "s8proof__echo", effect = "allow" },
+  { match = "s8proof__mutate_item", effect = "ask" },
+  { match = "s8proof__very_long_tool_name_exceeding_forty_eight_characters_total", effect = "ask" },
+  { match = "s8proof__crash_now", effect = "ask" },
+  { match = "s8proof__get_env", effect = "ask" },
+  { match = "s8proof__get_args", effect = "ask" },
+  { match = "s8proof__leak", effect = "ask" },
+]
+
+[servers.s8proof]
+command = '<repo>\target\debug\fake_mcp_server.exe'
+args = ["keychain:s8proof/TOKEN"]
+env = { API_KEY = "keychain:s8proof/API_KEY", FAKE_MCP_INCLUDE_TEST_TOOLS = "1" }
+
+--- approved_servers
+[('s8proof', 'approved', '{"command":"<repo>\\\\target\\\\debug\\\\fake_mcp_server.exe","args":["keychain:s8proof/TOKEN"],"env":{"API_KEY":"keychain:s8proof/API_KEY","FAKE_MCP_INCLUDE_TEST_TOOLS":"1"}}')]
+--- approved_tools
+[('echo', 'approved'), ('mutate_item', 'approved'), ('very_long_tool_name_exceeding_forty_eight_characters_total', 'approved'), ('crash_now', 'approved'), ('get_env', 'approved'), ('get_args', 'approved'), ('leak', 'approved')]
+--- keychain targets
+['s8proof/API_KEY.kalari', 's8proof/TOKEN.kalari']
+--- plaintext canaries in state files: 0

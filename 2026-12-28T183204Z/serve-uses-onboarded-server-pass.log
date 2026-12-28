@@ -1,0 +1,4 @@
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"kalari","version":"0.1.0"}}}
+{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"hello"}]}}
+{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"<ENV_CANARY>"}]}}
+{"jsonrpc":"2.0","id":4,"error":{"code":-32600,"message":"ERR_APPROVAL_REQUIRED: 's8proof__mutate_item' needs approval, but this client does not support form elicitation; ask the user to review its rule in config.toml, and do not change Kalari's config yourself","data":{"code":"ERR_APPROVAL_REQUIRED"}}}

@@ -1,0 +1,17 @@
+$ kalari add {"command": "npx", "args": ["-y", "example-mcp", "--token=<ARG_CANARY>"]} --as s8proof-npx
+stdin: 'n\n'
+exit: 1
+canary in output: False
+--- stdout
+
+=== Add server: s8proof-npx ===
+  command: "npx"
+  arg:     "-y"
+  arg:     "example-mcp"
+  arg:     "keychain:s8proof-npx/TOKEN"
+Warning: unpinned npx package "example-mcp"; its code can change between runs. Pin an exact version, such as name@1.2.3.
+Warning: secrets passed as arguments stay visible in the OS process list. Use an env var instead if the server supports one.
+Plain values above are saved as shown in config.toml.
+Store its secrets and start this server? [y/N]: --- stderr
+kalari add: cancelled
+'s8proof-npx' was not saved

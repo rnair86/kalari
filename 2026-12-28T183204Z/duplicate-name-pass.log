@@ -1,0 +1,7 @@
+$ kalari add <proof-dir>\servers.json
+stdin: ''
+exit: 1
+canary in output: False
+--- stdout
+--- stderr
+kalari add: server 's8proof' already exists; pass --as <alias> to add it under another name
