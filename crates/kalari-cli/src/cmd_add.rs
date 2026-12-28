@@ -32,7 +32,7 @@ fn read_source(source: &str) -> Result<Value, String> {
     let start = source.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
     let text = if start.starts_with('{') {
         source.to_string()
-    } else if source.contains(['{', '"', '\n']) {
+    } else if source.contains(['{', '"', '\n']) && !Path::new(source).is_file() {
         // Mistyped JSON, not a path: it must not be echoed back.
         return Err("input is not valid JSON and is not a file path".to_string());
     } else {
@@ -63,6 +63,12 @@ fn candidates(json: Value, alias: Option<&str>) -> Result<Vec<Candidate>, String
     if alias.is_some() && entries.len() > 1 {
         return Err("--as renames one server, but the input holds several".to_string());
     }
+    // `--as` is refused for a batch, so it needs different advice.
+    let rename = if entries.len() == 1 {
+        "pass --as <alias>"
+    } else {
+        "rename it in the input"
+    };
     entries
         .into_iter()
         .map(|(key, entry)| {
@@ -70,8 +76,7 @@ fn candidates(json: Value, alias: Option<&str>) -> Result<Vec<Candidate>, String
                 .map(str::to_string)
                 .or(key)
                 .ok_or("a single server object has no name; pass --as <name>")?;
-            let name = ServerName::parse(raw)
-                .map_err(|err| format!("{err}; pass --as <alias> to rename it"))?;
+            let name = ServerName::parse(raw).map_err(|err| format!("{err}; {rename}"))?;
             candidate(name, entry)
         })
         .collect()
@@ -164,10 +169,12 @@ fn preview(
     for (key, value) in &spec.env {
         text.push_str(&format!("  env:     {key:?} = {value:?}\n"));
     }
-    if spec
+    // Checked before migration, which hides a placeholder behind a reference.
+    let input = &server.spec;
+    if input
         .args
         .iter()
-        .chain(spec.env.values())
+        .chain(input.env.values())
         .any(|v| v.contains("${"))
     {
         text.push_str(

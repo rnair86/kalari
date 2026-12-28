@@ -19,7 +19,7 @@ pub use policy::{
 pub use ports::{CatalogStore, ConfigStore, HistoryStore};
 pub use secrets::{
     InMemorySecretStore, LockedSecretStore, ResolvedLaunch, SecretRef, SecretStore,
-    migrate_secrets, resolve_secrets,
+    migrate_secrets, resolve_secrets, secret_parts,
 };
 pub use types::{
     ApprovedServerRecord, ApprovedToolRecord, KalariError, Result, ServerLaunchSpec, ServerName,

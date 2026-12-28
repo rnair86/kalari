@@ -122,10 +122,37 @@ fn is_secret_name(name: &str) -> bool {
     SECRET_WORDS.contains(&last) || SECRET_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
+/// Switches and mode names that sit under secret-sounding names.
+const NOT_SECRETS: &[&str] = &[
+    "true", "false", "yes", "no", "on", "off", "none", "null", "0", "1", "oauth",
+];
+
+/// Whether `name` marks `value` as a secret.
+fn is_named_secret(name: &str, value: &str) -> bool {
+    is_secret_name(name)
+        && !NOT_SECRETS
+            .iter()
+            .any(|word| word.eq_ignore_ascii_case(value))
+}
+
+/// The pieces of a stored secret that a server may log without the rest.
+pub fn secret_parts(secret: &str) -> Vec<&str> {
+    let token = ["Bearer ", "Basic "]
+        .iter()
+        .filter_map(|scheme| secret.split_once(scheme))
+        .map(|(_, token)| token);
+    let assigned = secret
+        .split_once('=')
+        .filter(|(name, _)| is_env_name(name))
+        .map(|(_, value)| value);
+    token.chain(assigned).collect()
+}
+
 fn is_secret_value(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     SECRET_PREFIXES.iter().any(|p| value.starts_with(p))
         || value.contains("Bearer ")
+        || (lower.contains("authorization:") && lower.contains("basic "))
         || lower.contains("password=")
         || has_url_password(value)
 }
@@ -138,6 +165,14 @@ fn has_url_password(value: &str) -> bool {
             .rsplit_once('@')
             .is_some_and(|(userinfo, _)| userinfo.contains(':'))
     })
+}
+
+/// `--no-auth` and friends take no value.
+fn is_switch(flag: &str) -> bool {
+    let name = account_name(flag);
+    ["NO_", "DISABLE_", "SKIP_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
 }
 
 fn is_env_name(name: &str) -> bool {
@@ -202,7 +237,7 @@ pub fn migrate_secrets(
     let is_plaintext = |value: &str| !value.is_empty() && !value.starts_with(REFERENCE_PREFIX);
 
     for (key, value) in &mut out.env {
-        if is_plaintext(value) && (is_secret_name(key) || is_secret_value(value)) {
+        if is_plaintext(value) && (is_named_secret(key, value) || is_secret_value(value)) {
             *value = migration.take(key, value);
         }
     }
@@ -214,29 +249,34 @@ pub fn migrate_secrets(
         if arg.starts_with('-') {
             match arg.split_once('=') {
                 Some((flag, value))
-                    if is_plaintext(value) && (is_secret_name(flag) || is_secret_value(value)) =>
+                    if is_plaintext(value)
+                        && (is_named_secret(flag, value) || is_secret_value(value)) =>
                 {
                     out.args.push(flag.to_string());
                     out.args.push(migration.take(&account_name(flag), value));
                     continue;
                 }
-                None if is_secret_name(arg) => secret_flag = Some(arg),
+                None if is_secret_name(arg) && !is_switch(arg) => secret_flag = Some(arg),
                 _ => {}
             }
         }
-        // A single dash can start a password; `--` starts the next flag.
         // `-e NAME=value`: the whole argument is stored, so the server sees it unchanged.
         if let Some((name, value)) = arg.split_once('=')
             && !name.starts_with('-')
             && is_plaintext(value)
             && is_env_name(name)
-            && (is_secret_name(name) || is_secret_value(value))
+            && (is_named_secret(name, value) || is_secret_value(value))
         {
             out.args.push(migration.take(name, arg));
             continue;
         }
-        let value_of_flag = flag_for_this.filter(|_| !arg.starts_with("--"));
-        if is_plaintext(arg) && (value_of_flag.is_some() || is_secret_value(arg)) {
+        // A single dash can start a password, but `-v` and `--x` are flags.
+        let is_flag = arg.starts_with("--") || (arg.starts_with('-') && arg.len() == 2);
+        let value_of_flag = flag_for_this.filter(|flag| !is_flag && is_named_secret(flag, arg));
+        let flag_with_value = arg.starts_with('-') && arg.contains('=');
+        if is_plaintext(arg)
+            && (value_of_flag.is_some() || (!flag_with_value && is_secret_value(arg)))
+        {
             let name = value_of_flag.map_or_else(|| format!("ARG_{}", index + 1), account_name);
             out.args.push(migration.take(&name, arg));
         } else {
@@ -247,7 +287,7 @@ pub fn migrate_secrets(
     (out, migration.secrets)
 }
 
-/// Process-local store for tests.
+/// Process-local store, for tests and for holding secrets during `kalari add`.
 #[derive(Default)]
 pub struct InMemorySecretStore {
     secrets: Mutex<HashMap<SecretRef, String>>,
@@ -576,6 +616,48 @@ mod tests {
                 ("demo/TARGET", "TARGET=ghp_abc"),
             ])
         );
+    }
+
+    #[test]
+    fn leaves_toggles_and_mode_names_alone() {
+        let (_, secrets) = migrate(
+            &[
+                "--auth",
+                "none",
+                "--no-auth",
+                "-x9y8",
+                "--token",
+                "-v",
+                "USE_AUTH=false",
+                "--auth=oauth",
+            ],
+            &[
+                ("DISABLE_AUTH", "true"),
+                ("MCP_AUTH", "OAuth"),
+                ("AUTH", "0"),
+            ],
+        );
+
+        assert_eq!(secrets, []);
+    }
+
+    #[test]
+    fn migrates_basic_authorization_headers() {
+        for args in [
+            &["--header", "Authorization: Basic dXNlcjpwYXNz"][..],
+            &["--header=authorization:basic dXNlcjpwYXNz"],
+        ] {
+            let (_, secrets) = migrate(args, &[]);
+            assert_eq!(secrets.len(), 1, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn names_the_parts_a_server_may_log_on_their_own() {
+        assert_eq!(secret_parts("Bearer abc123"), ["abc123"]);
+        assert_eq!(secret_parts("Authorization: Basic dXNl"), ["dXNl"]);
+        assert_eq!(secret_parts("Password=hunter2"), ["hunter2"]);
+        assert!(secret_parts("plain-value").is_empty());
     }
 
     #[test]

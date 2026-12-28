@@ -98,7 +98,8 @@ fn sounds_mutating(tool: &str) -> bool {
     let mut words = vec![String::new()];
     for (i, ch) in chars.iter().enumerate() {
         // Break at `getIssue` and `HTTPPost`, but keep `DELETE` whole.
-        let after_lower = i > 0 && chars[i - 1].is_ascii_lowercase();
+        let after_lower =
+            i > 0 && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit());
         let ends_acronym = i > 0
             && chars[i - 1].is_ascii_uppercase()
             && chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
@@ -235,6 +236,8 @@ mod tests {
             ("DELETE_ISSUE", Some(read_only), Effect::Ask),
             ("GITHUB_DELETE_REPO", Some(read_only), Effect::Ask),
             ("HTTPPost", Some(read_only), Effect::Ask),
+            ("S3DeleteObject", Some(read_only), Effect::Ask),
+            ("v2Delete", Some(read_only), Effect::Ask),
             ("GET_ISSUE", Some(read_only), Effect::Allow),
         ] {
             let tool = ToolDefinition {

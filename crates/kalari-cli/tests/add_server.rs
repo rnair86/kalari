@@ -158,6 +158,29 @@ async fn warns_about_referenced_argument_secrets_and_ignored_settings_only_when_
 }
 
 #[tokio::test]
+async fn warns_about_a_placeholder_even_when_it_is_stored_as_a_secret() {
+    let dir = TempDir::new().unwrap();
+    let store = InMemorySecretStore::default();
+    let source = json!({ "command": "x", "env": { "API_KEY": "${API_KEY}" } });
+
+    let run = add(&dir, &source.to_string(), Some("demo"), "n\n", &store).await;
+
+    assert!(run.output.contains("placeholders"), "{}", run.output);
+}
+
+#[tokio::test]
+async fn reads_a_source_file_whose_path_looks_like_json() {
+    let dir = TempDir::new().unwrap();
+    let store = InMemorySecretStore::default();
+    let path = dir.path().join("servers{1}.json");
+    std::fs::write(&path, r#"{"mcpServers":{"demo":{"command":"x"}}}"#).unwrap();
+
+    let run = add(&dir, path.to_str().unwrap(), None, "n\n", &store).await;
+
+    assert!(run.output.contains("Add server: demo"), "{}", run.output);
+}
+
+#[tokio::test]
 async fn an_existing_name_needs_an_alias() {
     let dir = TempDir::new().unwrap();
     let store = InMemorySecretStore::default();
@@ -269,6 +292,11 @@ async fn rejects_unusable_input_without_echoing_it() {
             "Bad_Name",
         ),
         (r#"{"mcpServers":{}}"#, None, "no servers"),
+        (
+            r#"{"mcpServers":{"a":{"command":"x"},"B":{"command":"y"}}}"#,
+            None,
+            "rename it in the input",
+        ),
         (
             r#"{"mcpServers":{"a":{"command":"x"},"b":{"command":"y"}}}"#,
             Some("c"),

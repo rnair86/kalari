@@ -1,5 +1,6 @@
 //! Replaces known secret values in upstream `stderr` and error responses.
 
+use kalari_core::secret_parts;
 use serde_json::Value;
 use std::ops::Range;
 
@@ -18,25 +19,17 @@ impl Redactor {
     pub fn new(secrets: &[String]) -> Self {
         let mut patterns = Vec::new();
         for secret in secrets {
-            // A server may log the token without its scheme or `NAME=` prefix.
-            let assigned = secret.split_once('=').filter(|(name, _)| {
-                name.bytes()
-                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            });
-            for (_, part) in secret.split_once("Bearer ").into_iter().chain(assigned) {
-                if part.chars().count() >= MIN_SECRET_CHARS {
-                    patterns.push(part.as_bytes().to_vec());
-                }
-            }
-            let escaped = Value::from(secret.as_str()).to_string();
-            let escaped = &escaped[1..escaped.len() - 1];
             // `stderr` is read line by line, so a multi-line secret is matched per line.
-            for candidate in [secret.as_str(), escaped]
-                .into_iter()
-                .chain(secret.lines().map(str::trim))
+            let lines = secret.lines().map(str::trim);
+            for part in std::iter::once(secret.as_str())
+                .chain(secret_parts(secret))
+                .chain(lines)
             {
-                if candidate.chars().count() >= MIN_SECRET_CHARS {
-                    patterns.push(candidate.as_bytes().to_vec());
+                let escaped = Value::from(part).to_string();
+                for candidate in [part, &escaped[1..escaped.len() - 1]] {
+                    if candidate.chars().count() >= MIN_SECRET_CHARS {
+                        patterns.push(candidate.as_bytes().to_vec());
+                    }
                 }
             }
         }
