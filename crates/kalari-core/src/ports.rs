@@ -3,6 +3,7 @@
 
 use crate::config::Config;
 use crate::history::{ActivityEvent, FinishActivityEvent, HistoryQuery, NewActivityEvent};
+use crate::skill::InstalledSkill;
 use crate::types::{
     ApprovedServerRecord, ApprovedToolRecord, Result, ServerLaunchSpec, ServerName, ToolDefinition,
     ToolReviewRecord,
@@ -57,4 +58,10 @@ pub trait HistoryStore: Send + Sync {
 
     /// Return matching activity events ordered oldest-to-newest within the requested tail window.
     fn query_history(&self, query: &HistoryQuery) -> Result<Vec<ActivityEvent>>;
+}
+
+/// Read port for installed skills served by `load_skill`.
+pub trait SkillCatalog: Send + Sync {
+    /// Return installed skills ordered by name.
+    fn list_skills(&self) -> Result<Vec<InstalledSkill>>;
 }

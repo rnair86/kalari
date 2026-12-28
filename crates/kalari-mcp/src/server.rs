@@ -19,10 +19,11 @@ use crate::elicitation::{
 use crate::launcher::{build_tokio_command, resolve_launch_command};
 use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
 use crate::redactor::Redactor;
+use crate::skills::{LOAD_SKILL, Skills};
 use crate::stderr::{StderrCapture, StderrSink, process_stderr_sink};
 use kalari_core::{
-    ActivityOutcome, CatalogStore, ConfigStore, Effect, HistoryStore, KalariError,
-    LockedSecretStore, ResolvedLaunch, SecretStore, ServerName, evaluate_rule,
+    ActivityOutcome, CatalogStore, Config, ConfigStore, Effect, HistoryStore, KalariError,
+    LockedSecretStore, ResolvedLaunch, SecretStore, ServerName, SkillCatalog, evaluate_rule,
     extract_arg_names_json, resolve_secrets,
 };
 use rmcp::{
@@ -37,6 +38,7 @@ use rmcp::{
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -357,6 +359,7 @@ pub struct KalariServer {
     config: Arc<dyn ConfigStore>,
     pool: Arc<UpstreamPool>,
     request_states: Arc<RequestStateStore>,
+    skills: Option<Arc<Skills>>,
 }
 
 impl KalariServer {
@@ -400,6 +403,7 @@ impl KalariServer {
             config,
             pool: Arc::new(UpstreamPool::default()),
             request_states: Arc::new(request_states),
+            skills: None,
         })
     }
 
@@ -418,6 +422,24 @@ impl KalariServer {
     pub fn with_history_store(mut self, history: Arc<dyn HistoryStore>) -> Self {
         self.deps.history = Some(history);
         self
+    }
+
+    /// Serve installed skills from `catalog` and the content store at `root` as `load_skill`.
+    pub fn with_skills(mut self, catalog: Arc<dyn SkillCatalog>, root: PathBuf) -> Self {
+        self.skills = Some(Arc::new(Skills { catalog, root }));
+        self
+    }
+
+    pub(crate) fn history(&self) -> Option<&Arc<dyn HistoryStore>> {
+        self.deps.history.as_ref()
+    }
+
+    pub(crate) fn session_id(&self) -> &str {
+        &self.deps.session_id
+    }
+
+    pub(crate) fn project_root(&self) -> &str {
+        &self.deps.project_root
     }
 
     /// Attach the project root recorded on each `activity_events` row.
@@ -444,12 +466,16 @@ impl KalariServer {
         self
     }
 
-    async fn evaluate_permission(&self, entry: &CatalogEntry) -> Result<Effect, McpError> {
+    pub(crate) async fn current_config(&self) -> Result<Arc<Config>, McpError> {
         let config = Arc::clone(&self.config);
-        let config = tokio::task::spawn_blocking(move || config.current())
+        tokio::task::spawn_blocking(move || config.current())
             .await
             .map_err(|err| McpError::internal_error(format!("config task failed: {err}"), None))?
-            .map_err(|err| blocked("ERR_CONFIG_INVALID", err))?;
+            .map_err(|err| blocked("ERR_CONFIG_INVALID", err))
+    }
+
+    async fn evaluate_permission(&self, entry: &CatalogEntry) -> Result<Effect, McpError> {
+        let config = self.current_config().await?;
 
         let original_name = entry.original_name();
         Ok(evaluate_rule(&original_name, &config.permissions))
@@ -478,7 +504,7 @@ impl KalariServer {
         }
     }
 
-    async fn request_v2025_approval(
+    pub(crate) async fn request_v2025_approval(
         &self,
         entry: &CatalogEntry,
         arguments: Option<&JsonObject>,
@@ -532,7 +558,7 @@ impl KalariServer {
         })
     }
 
-    fn handle_v2026_approval(
+    pub(crate) fn handle_v2026_approval(
         &self,
         entry: &CatalogEntry,
         request: &CallToolRequestParams,
@@ -690,7 +716,15 @@ impl ServerHandler for KalariServer {
                 .map_err(|err| {
                     McpError::internal_error(format!("catalog refresh task failed: {err}"), None)
                 })??;
-        let tools = self.deps.drift.exposed_tools()?;
+        let mut tools = self.deps.drift.exposed_tools()?;
+        if let Some(skills) = self.skills.clone() {
+            let tool = tokio::task::spawn_blocking(move || skills.tool())
+                .await
+                .map_err(|err| {
+                    McpError::internal_error(format!("skill task failed: {err}"), None)
+                })??;
+            tools.push(tool);
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -700,6 +734,12 @@ impl ServerHandler for KalariServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, McpError> {
         self.deps.drift.set_client_peer(context.peer.clone()).await;
+        // Upstream names always contain `__`, so this cannot shadow one.
+        if request.name.as_ref() == LOAD_SKILL
+            && let Some(skills) = self.skills.clone()
+        {
+            return self.load_skill(skills, &request, &context).await;
+        }
         let entry = match self.deps.drift.resolve(request.name.as_ref())? {
             Some(entry) => entry,
             None => {
@@ -1151,8 +1191,11 @@ pub async fn serve_stdio_with_history(
     secrets: Arc<dyn SecretStore>,
     history: Arc<dyn HistoryStore>,
     project_root: String,
+    skills: Arc<dyn SkillCatalog>,
+    skills_root: PathBuf,
 ) -> Result<(), ServerError> {
     let server = KalariServer::from_store(store, config)?
+        .with_skills(skills, skills_root)
         .with_secret_store(secrets)
         .with_history_store(history)
         .with_project_root(project_root);
@@ -1174,7 +1217,7 @@ pub async fn serve_stdio_with_history(
 mod tests {
     use super::*;
     use kalari_core::{
-        ApprovedServerRecord, ApprovedToolRecord, Config, Result as CoreResult, ServerLaunchSpec,
+        ApprovedServerRecord, ApprovedToolRecord, Result as CoreResult, ServerLaunchSpec,
         ToolDefinition, ToolReviewRecord,
     };
 

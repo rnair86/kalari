@@ -4,6 +4,7 @@ pub mod history;
 pub mod policy;
 pub mod ports;
 pub mod secrets;
+pub mod skill;
 pub mod types;
 
 pub use config::{CONFIG_VERSION, Config, ServerConfig};
@@ -16,11 +17,12 @@ pub use policy::{
     Effect, PermissionsConfig, Rule, ToolAnnotations, evaluate_rule, is_mutating,
     propose_initial_rules,
 };
-pub use ports::{CatalogStore, ConfigStore, HistoryStore};
+pub use ports::{CatalogStore, ConfigStore, HistoryStore, SkillCatalog};
 pub use secrets::{
     InMemorySecretStore, LockedSecretStore, ResolvedLaunch, SecretRef, SecretStore,
     migrate_secrets, resolve_secrets, secret_parts,
 };
+pub use skill::{InstalledSkill, frontmatter, is_valid_skill_name};
 pub use types::{
     ApprovedServerRecord, ApprovedToolRecord, KalariError, Result, ServerLaunchSpec, ServerName,
     ServerStatus, ToolDefinition, ToolReviewRecord, ToolStatus,

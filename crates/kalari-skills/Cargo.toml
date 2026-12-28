@@ -6,3 +6,14 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+flate2.workspace = true
+kalari-core.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+kalari-storage.workspace = true
+tokio.workspace = true
+tempfile.workspace = true

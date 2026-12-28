@@ -79,8 +79,9 @@ fn kalari_serve_cli_answers_initialize_and_tools_list_over_stdio() {
     );
     let list = recv(&mut stdout);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
+    assert_eq!(tools.len(), 2);
     assert_eq!(tools[0]["name"], "demo__ping_tool");
+    assert_eq!(tools[1]["name"], "load_skill");
 
     drop(stdin);
     let status = child.wait().unwrap();

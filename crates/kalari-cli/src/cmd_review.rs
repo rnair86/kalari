@@ -8,7 +8,7 @@ use std::path::Path;
 
 /// Escape terminal control characters (including ESC and CR) from untrusted
 /// upstream metadata so a poisoned tool cannot spoof the review diff.
-fn escape_control_chars(text: &str) -> String {
+pub(crate) fn escape_control_chars(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {

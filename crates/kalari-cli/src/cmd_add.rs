@@ -131,7 +131,7 @@ fn write_failed(err: std::io::Error) -> String {
     format!("failed to write output: {err}")
 }
 
-fn confirm(
+pub(crate) fn confirm(
     question: &str,
     assume_yes: bool,
     input: &mut impl BufRead,
