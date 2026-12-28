@@ -1,0 +1,182 @@
+   Compiling kalari-mcp v0.1.0 (D:\Projects\Kalari\.worktrees\6-timeouts-teardown-history\crates\kalari-mcp)
+   Compiling kalari-cli v0.1.0 (D:\Projects\Kalari\.worktrees\6-timeouts-teardown-history\crates\kalari-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 25.52s
+     Running unittests src\main.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-cli/90f2339c5acd095e\out\kalari-90f2339c5acd095e.exe)
+
+running 1 test
+test cmd_history::tests::run_history_respects_tail_and_server_filters_and_never_prints_secrets ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+     Running tests\history_cli.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-cli/3d78b41f78e1d798\out\history_cli-3d78b41f78e1d798.exe)
+
+running 2 tests
+test kalari_history_handles_missing_db_gracefully ... ok
+test kalari_history_filters_by_tail_and_server ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s
+
+     Running tests\review_cli.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-cli/50eac7a5efe189a6\out\review_cli-50eac7a5efe189a6.exe)
+
+running 3 tests
+test kalari_review_reports_when_no_pending_changes_exist ... ok
+test kalari_review_escapes_control_and_ansi_sequences_in_untrusted_metadata ... ok
+test kalari_review_approves_command_and_tool_changes_and_filters_by_server ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests\serve_cli.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-cli/de8dd8309834a8aa\out\serve_cli-de8dd8309834a8aa.exe)
+
+running 3 tests
+test kalari_serve_refuses_to_start_with_an_invalid_config_beside_the_database ... ok
+test kalari_serve_cli_answers_initialize_and_tools_list_over_stdio ... ok
+test kalari_serve_tears_down_lingering_upstream_on_eof ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.36s
+
+     Running unittests src\lib.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-core/e5aff11e5651a938\out\kalari_core-e5aff11e5651a938.exe)
+
+running 21 tests
+test history::tests::extract_arg_names_handles_none_and_empty_map ... ok
+test hash::tests::sha256_hex_matches_known_digest ... ok
+test history::tests::extract_arg_names_records_sorted_keys_without_values ... ok
+test history::tests::activity_outcome_round_trips_all_variants ... ok
+test policy::tests::deny_beats_ask_beats_allow_regardless_of_rule_order ... ok
+test hash::tests::canonical_json_sorts_keys_recursively_and_preserves_array_order ... ok
+test hash::tests::tool_canonical_hash_normalizes_missing_schema_to_empty_object ... ok
+test policy::tests::tool_is_mutating_unless_explicitly_read_only_and_not_destructive ... ok
+test policy::tests::wildcard_matches_any_run_and_everything_else_is_literal ... ok
+test hash::tests::tool_canonical_hash_is_invariant_to_key_order_and_sensitive_to_fields ... ok
+test hash::tests::launch_command_hash_changes_on_command_or_arg_change ... ok
+test secrets::tests::locked_store_is_never_touched_without_references ... ok
+test secrets::tests::resolves_references_in_env_and_args_and_reports_the_secret_values ... ok
+test secrets::tests::malformed_reference_errors_name_where_it_is_but_not_what_it_holds ... ok
+test secrets::tests::missing_secret_is_an_error_naming_the_account_only ... ok
+test policy::tests::unmatched_tool_uses_default_which_is_ask_unless_configured ... ok
+test secrets::tests::delete_removes_a_stored_secret ... ok
+test secrets::tests::locked_store_fails_closed ... ok
+test types::tests::rejects_invalid_server_names ... ok
+test secrets::tests::malformed_references_are_rejected_instead_of_passed_through ... ok
+test types::tests::accepts_valid_server_names ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src\lib.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-mcp/5477e5956fe88092\out\kalari_mcp-5477e5956fe88092.exe)
+
+running 30 tests
+test elicitation::tests::validate_elicit_result_accepts_only_explicit_approve ... ok
+test launcher::tests::rejects_empty_command ... ok
+test elicitation::tests::validate_input_responses_requires_valid_approval_entry ... ok
+test launcher::tests::passes_direct_binary_and_args_unchanged_without_shell ... ok
+test launcher::tests::rejects_arbitrary_windows_cmd_and_bat_shims ... ok
+test elicitation::tests::canonical_args_hash_is_order_independent_and_treats_none_as_empty_object ... ok
+test launcher::tests::rejects_explicit_shell_executables_on_windows_and_unix ... ok
+test naming::tests::catalog_rejects_exposed_name_collisions ... ok
+test naming::tests::catalog_maps_exposed_names_back_to_original_server_and_tool ... ok
+test naming::tests::over_48_char_name_truncates_with_deterministic_6_hex_hash_suffix ... ok
+test redactor::tests::line_redactor_catches_a_secret_split_across_chunks ... ok
+test redactor::tests::redacts_each_line_of_a_multiline_secret_and_its_json_escaped_form ... ok
+test launcher::tests::build_tokio_command_clears_inherited_env_and_keeps_declared_vars ... ok
+test redactor::tests::redacts_strings_and_keys_throughout_a_json_value ... ok
+test elicitation::tests::build_approval_form_includes_server_tool_arguments_and_required_decision_enum ... ok
+test redactor::tests::overlapping_secrets_leave_no_fragment_behind ... ok
+test naming::tests::exact_48_char_name_is_not_truncated ... ok
+test naming::tests::short_names_pass_through_unchanged ... ok
+test redactor::tests::replaces_every_occurrence_of_secrets_of_four_or_more_chars ... ok
+test server::tests::from_store_rejects_corrupt_tool_schema_or_annotations_json ... ok
+test redactor::tests::line_redactor_holds_back_what_follows_a_match_straddling_the_cut ... ok
+test naming::tests::multibyte_utf8_name_truncates_safely_within_48_bytes ... ok
+test elicitation::tests::request_state_store_verifies_valid_token_and_blocks_replay_tamper_and_expiry ... ok
+test redactor::tests::line_redactor_cuts_at_the_straddling_match_not_an_earlier_one ... ok
+test server::tests::from_store_loads_tools_from_pure_in_memory_store_without_sqlite ... ok
+test launcher::tests::resolves_windows_uvx_directly_to_uvx_exe ... ok
+test redactor::tests::line_redactor_keeps_the_tail_after_a_match_that_starts_the_buffer ... ok
+test launcher::tests::skips_relative_and_empty_path_entries_and_requires_both_node_and_npx_cli ... ok
+test launcher::tests::resolves_windows_npx_directly_to_node_and_npx_cli_js ... ok
+test redactor::tests::line_redactor_bounds_an_endless_line_without_leaking_across_the_cut ... ok
+
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.60s
+
+     Running unittests src\bin\fake_mcp_server.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-mcp/71d9f742a6679c15\out\fake_mcp_server-71d9f742a6679c15.exe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests\change_detection.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-mcp/a45c9aebf412aff8\out\change_detection-a45c9aebf412aff8.exe)
+
+running 10 tests
+test direct_call_to_tool_already_held_at_startup_returns_tool_held_changed ... ok
+test server_absent_from_config_blocks_when_stored_launch_hash_mismatches ... ok
+test reordered_schema_keys_produce_zero_false_positives ... ok
+test initial_tools_list_error_redacts_keychain_secret ... ok
+test altered_config_command_blocks_before_keychain_and_spawn ... ok
+test approved_tool_missing_from_live_list_is_held_and_blocked ... ok
+test connect_time_tool_mutation_blocks_triggering_call_with_tool_held_changed ... ok
+test notification_tools_list_error_redacts_secret_and_stays_held_after_refresh ... ok
+test approving_held_tool_in_store_refreshes_running_session_catalog ... ok
+test mid_session_tool_mutation_holds_tool_excludes_from_list_and_blocks_calls ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+     Running tests\elicitation_flow.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-mcp/9055c5ae5500a9a1\out\elicitation_flow-9055c5ae5500a9a1.exe)
+
+running 11 tests
+test v2026_ask_without_elicitation_capability_fails_closed ... ok
+test v2025_cancelled_notification_aborts_in_flight_elicitation_without_spawning ... ok
+test v2025_ask_without_elicitation_capability_fails_closed ... ok
+test v2026_retry_blocks_expired_request_state ... ok
+test v2025_mid_wait_deny_rule_blocks_execution_after_approval ... ok
+test v2026_mid_wait_deny_rule_blocks_retry_after_approval ... ok
+test v2025_ask_rejects_empty_form_decline_cancel_and_deny_without_spawning ... ok
+test v2026_retry_rejects_empty_form_decline_cancel_deny_and_partial_retry ... ok
+test v2026_ask_input_required_and_valid_retry_dispatches_upstream ... ok
+test v2026_retry_blocks_tampered_arguments_and_replayed_nonce ... ok
+test v2025_ask_approved_dispatches_upstream_and_shows_full_args ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+     Running tests\fake_server_smoke.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-mcp/b5eb6bac734770b6\out\fake_server_smoke-b5eb6bac734770b6.exe)
+
+running 1 test
+test fake_mcp_server_handles_initialize_list_and_call ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+     Running tests\fault_isolation.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-mcp/84515b5c368bc09b\out\fault_isolation-84515b5c368bc09b.exe)
+
+running 7 tests
+test failed_audit_write_blocks_mutating_call_and_allows_read_only_call ... ok
+test normal_call_records_started_to_ok_with_arg_names_only_no_secrets ... ok
+test delayed_elicitation_longer_than_call_timeout_succeeds ... ok
+test oversized_5mib_response_is_rejected_with_payload_too_large ... ok
+test read_only_call_timeout_omits_mutating_warning ... ok
+test hung_initialize_triggers_startup_timeout_and_kills_grandchild ... ok
+test hung_mid_call_times_out_kills_grandchild_and_warns_on_mutating_call ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.56s
+
+     Running tests\passthrough_skeleton.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-mcp/625b9dea4291838d\out\passthrough_skeleton-625b9dea4291838d.exe)
+
+running 5 tests
+test legacy_2025_lists_without_spawning_lazily_spawns_once_and_routes_truncated_names ... FAILED
+test stateless_2026_07_28_supports_discover_list_and_lazy_call ... ok
+test concurrent_first_calls_spawn_once_and_held_server_returns_invalid_params ... ok
+test upstream_child_does_not_inherit_parent_canary_env ... ok
+test evicts_crashed_upstream_and_respawns_on_next_call ... ok
+
+failures:
+
+---- legacy_2025_lists_without_spawning_lazily_spawns_once_and_routes_truncated_names stdout ----
+
+thread 'legacy_2025_lists_without_spawning_lazily_spawns_once_and_routes_truncated_names' (153356) panicked at crates\kalari-mcp\tests\passthrough_skeleton.rs:163:5:
+tools/list took 304ms (budget <= 100ms)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    legacy_2025_lists_without_spawning_lazily_spawns_once_and_routes_truncated_names
+
+test result: FAILED. 4 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.83s
+
+error: test failed, to rerun pass `-p kalari-mcp --test passthrough_skeleton`

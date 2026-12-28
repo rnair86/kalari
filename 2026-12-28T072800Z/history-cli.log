@@ -1,0 +1,9 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.64s
+     Running tests\history_cli.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-cli/3d78b41f78e1d798\out\history_cli-3d78b41f78e1d798.exe)
+
+running 2 tests
+test kalari_history_handles_missing_db_gracefully ... ok
+test kalari_history_filters_by_tail_and_server ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+

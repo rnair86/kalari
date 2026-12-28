@@ -1,0 +1,13 @@
+   Compiling kalari-mcp v0.1.0 (D:\Projects\Kalari\.worktrees\6-timeouts-teardown-history\crates\kalari-mcp)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 15.64s
+     Running tests\fault_isolation.rs (.worktrees\6-timeouts-teardown-history\target\debug\build\kalari-mcp/5c5b2bdc0e593995\out\fault_isolation-5c5b2bdc0e593995.exe)
+
+running 5 tests
+test failed_audit_write_blocks_mutating_call_and_allows_read_only_call ... ok
+test normal_call_records_started_to_ok_with_arg_names_only_no_secrets ... ok
+test oversized_5mib_response_is_rejected_with_payload_too_large ... ok
+test hung_initialize_triggers_startup_timeout_and_kills_grandchild ... ok
+test hung_mid_call_times_out_kills_grandchild_and_warns_on_mutating_call ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.33s
+
