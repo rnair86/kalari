@@ -32,9 +32,17 @@ pub fn server_exists(db: &Database, config_path: &Path, name: &ServerName) -> Re
 
 /// Save the server, its tools, and its rules under `kalari.lock`.
 ///
+/// `before_save` runs under the lock once the name is known to be free. What it
+/// returns is handed back on success and dropped, still locked, on failure.
+///
 /// `config.toml` is written before the database commits, so a crash in between
 /// leaves a server that `serve` refuses to start rather than one without rules.
-pub fn add_server(db: &Database, config_path: &Path, server: &NewServer<'_>) -> Result<()> {
+pub fn add_server<G>(
+    db: &Database,
+    config_path: &Path,
+    server: &NewServer<'_>,
+    before_save: impl FnOnce() -> Result<G>,
+) -> Result<G> {
     let _lock = AdvisoryLock::acquire(config_path.with_file_name("kalari.lock"))?;
     if server_exists(db, config_path, server.name)? {
         return Err(KalariError::Storage(format!(
@@ -46,6 +54,7 @@ pub fn add_server(db: &Database, config_path: &Path, server: &NewServer<'_>) -> 
     let next = edit(config_path, previous.as_deref().unwrap_or_default(), server)?;
     // Never write a file that `serve` would reject.
     parse(config_path, &next)?;
+    let guard = before_save()?;
 
     let tx = db
         .connection()
@@ -92,7 +101,7 @@ pub fn add_server(db: &Database, config_path: &Path, server: &NewServer<'_>) -> 
         }
         return Err(map_sqlite_err(err));
     }
-    Ok(())
+    Ok(guard)
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -237,7 +246,31 @@ mod tests {
                 tools,
                 rules: &rules,
             },
+            || Ok(()),
         )
+    }
+
+    #[test]
+    fn prepares_under_the_lock_and_only_for_a_free_name() {
+        let dir = TempDir::new().unwrap();
+        let db = Database::open(dir.path().join("kalari.db")).unwrap();
+        let path = dir.path().join("config.toml");
+        let (name, spec) = (name(), spec());
+        let server = NewServer {
+            name: &name,
+            spec: &spec,
+            tools: &[],
+            rules: &[],
+        };
+        let locked = || {
+            let file = fs::File::open(dir.path().join("kalari.lock")).unwrap();
+            Ok(file.try_lock().is_err())
+        };
+
+        assert!(add_server(&db, &path, &server, locked).unwrap());
+
+        let again: Result<()> = add_server(&db, &path, &server, || panic!("name is taken"));
+        assert!(again.is_err());
     }
 
     #[test]

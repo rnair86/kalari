@@ -122,17 +122,26 @@ fn is_secret_name(name: &str) -> bool {
     SECRET_WORDS.contains(&last) || SECRET_SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
-/// Switches and mode names that sit under secret-sounding names.
-const NOT_SECRETS: &[&str] = &[
-    "true", "false", "yes", "no", "on", "off", "none", "null", "0", "1", "oauth",
+const BOOLEANS: &[&str] = &["true", "false", "yes", "no", "on", "off", "0", "1"];
+/// Values that pick how to authenticate, not what to authenticate with.
+const AUTH_MODES: &[&str] = &[
+    "none", "null", "oauth", "basic", "bearer", "apikey", "disabled", "enabled", "required",
 ];
+const TOGGLE_PREFIXES: &[&str] = &["DISABLE_", "ENABLE_", "USE_", "REQUIRE_", "SKIP_", "NO_"];
+
+/// Whether `value` configures behaviour under a secret-sounding `name`. Only
+/// toggles and `*_AUTH` qualify: `PASSWORD=none` is still a password.
+fn is_setting(name: &str, value: &str) -> bool {
+    let name = account_name(name);
+    let is_one_of = |words: &[&str]| words.iter().any(|w| w.eq_ignore_ascii_case(value));
+    let is_toggle = TOGGLE_PREFIXES.iter().any(|p| name.starts_with(p));
+    let is_auth = name.rsplit('_').next() == Some("AUTH");
+    (is_toggle || is_auth) && is_one_of(BOOLEANS) || is_auth && is_one_of(AUTH_MODES)
+}
 
 /// Whether `name` marks `value` as a secret.
 fn is_named_secret(name: &str, value: &str) -> bool {
-    is_secret_name(name)
-        && !NOT_SECRETS
-            .iter()
-            .any(|word| word.eq_ignore_ascii_case(value))
+    is_secret_name(name) && !is_setting(name, value)
 }
 
 /// The pieces of a stored secret that a server may log without the rest.
@@ -190,6 +199,8 @@ fn account_name(name: &str) -> String {
 /// now stands in for them.
 struct Migration<'a> {
     server: &'a ServerName,
+    /// Accounts the input already points at; writing one would change its value.
+    referenced: Vec<SecretRef>,
     secrets: Vec<(SecretRef, String)>,
 }
 
@@ -203,8 +214,11 @@ impl Migration<'_> {
                 server: self.server.clone(),
                 var: var.clone(),
             };
-            match self.secrets.iter().find(|(r, _)| *r == reference) {
-                Some((_, held)) if held != value => {
+            let held = self.secrets.iter().find(|(r, _)| *r == reference);
+            match held {
+                held if self.referenced.contains(&reference)
+                    || held.is_some_and(|(_, held)| held != value) =>
+                {
                     suffix += 1;
                     var = format!("{}_{suffix}", name.replace('/', "_"));
                 }
@@ -230,6 +244,12 @@ pub fn migrate_secrets(
 ) -> (ServerLaunchSpec, Vec<(SecretRef, String)>) {
     let mut migration = Migration {
         server,
+        referenced: spec
+            .args
+            .iter()
+            .chain(spec.env.values())
+            .filter_map(|value| SecretRef::parse(value).ok().flatten())
+            .collect(),
         secrets: Vec::new(),
     };
     let mut out = spec.clone();
@@ -273,7 +293,9 @@ pub fn migrate_secrets(
         // A single dash can start a password, but `-v` and `--x` are flags.
         let is_flag = arg.starts_with("--") || (arg.starts_with('-') && arg.len() == 2);
         let value_of_flag = flag_for_this.filter(|flag| !is_flag && is_named_secret(flag, arg));
-        let flag_with_value = arg.starts_with('-') && arg.contains('=');
+        let flag_with_value = arg
+            .split_once('=')
+            .is_some_and(|(flag, _)| flag.starts_with('-') && !flag.contains([' ', ':']));
         if is_plaintext(arg)
             && (value_of_flag.is_some() || (!flag_with_value && is_secret_value(arg)))
         {
@@ -658,6 +680,30 @@ mod tests {
         assert_eq!(secret_parts("Authorization: Basic dXNl"), ["dXNl"]);
         assert_eq!(secret_parts("Password=hunter2"), ["hunter2"]);
         assert!(secret_parts("plain-value").is_empty());
+    }
+
+    #[test]
+    fn never_reuses_an_account_the_input_already_references() {
+        let (out, secrets) = migrate(&["--token=other"], &[("OLD", "keychain:demo/TOKEN")]);
+
+        assert_eq!(out.env["OLD"], "keychain:demo/TOKEN");
+        assert_eq!(secrets, pairs(&[("demo/TOKEN_2", "other")]));
+    }
+
+    #[test]
+    fn a_real_secret_is_migrated_even_if_it_spells_a_mode_name() {
+        let (_, secrets) = migrate(
+            &["-HAuthorization: Bearer abc=="],
+            &[
+                ("PASSWORD", "none"),
+                ("API_KEY", "oauth"),
+                ("REQUIRE_TOKEN", "false"),
+                ("AUTH", "disabled"),
+            ],
+        );
+
+        let stored: Vec<&str> = secrets.iter().map(|(_, v)| v.as_str()).collect();
+        assert_eq!(stored, ["oauth", "none", "-HAuthorization: Bearer abc=="]);
     }
 
     #[test]

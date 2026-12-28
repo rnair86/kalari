@@ -298,16 +298,7 @@ async fn onboard(
         output,
     )?;
 
-    let mut stored = StoredSecrets {
-        store,
-        previous: Vec::new(),
-    };
-    for (reference, value) in found {
-        stored
-            .set(reference, &value)
-            .map_err(|err| err.to_string())?;
-    }
-    add_server(
+    let stored = add_server(
         db,
         config_path,
         &NewServer {
@@ -315,6 +306,17 @@ async fn onboard(
             spec: &spec,
             tools: &tools,
             rules: &rules,
+        },
+        // Under the lock, so a concurrent add cannot interleave keychain writes.
+        || {
+            let mut stored = StoredSecrets {
+                store,
+                previous: Vec::new(),
+            };
+            for (reference, value) in found {
+                stored.set(reference, &value)?;
+            }
+            Ok(stored)
         },
     )
     .map_err(|err| err.to_string())?;
