@@ -1,11 +1,12 @@
 //! Replaces known secret values in upstream `stderr` and error responses.
 
+use kalari_core::secret_parts;
 use serde_json::Value;
 use std::ops::Range;
 
 const PLACEHOLDER: &str = "[REDACTED]";
 /// Shorter values would blank out ordinary text.
-const MIN_SECRET_CHARS: usize = 4;
+pub(crate) const MIN_SECRET_CHARS: usize = 4;
 /// Longest unterminated `stderr` line buffered before it is emitted in parts.
 pub const MAX_LINE_BYTES: usize = 8 * 1024;
 
@@ -18,15 +19,17 @@ impl Redactor {
     pub fn new(secrets: &[String]) -> Self {
         let mut patterns = Vec::new();
         for secret in secrets {
-            let escaped = Value::from(secret.as_str()).to_string();
-            let escaped = &escaped[1..escaped.len() - 1];
             // `stderr` is read line by line, so a multi-line secret is matched per line.
-            for candidate in [secret.as_str(), escaped]
-                .into_iter()
-                .chain(secret.lines().map(str::trim))
+            let lines = secret.lines().map(str::trim);
+            for part in std::iter::once(secret.as_str())
+                .chain(secret_parts(secret))
+                .chain(lines)
             {
-                if candidate.chars().count() >= MIN_SECRET_CHARS {
-                    patterns.push(candidate.as_bytes().to_vec());
+                let escaped = Value::from(part).to_string();
+                for candidate in [part, &escaped[1..escaped.len() - 1]] {
+                    if candidate.chars().count() >= MIN_SECRET_CHARS {
+                        patterns.push(candidate.as_bytes().to_vec());
+                    }
                 }
             }
         }
@@ -160,6 +163,15 @@ impl LineRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_the_secret_part_of_a_scheme_or_assignment_on_its_own() {
+        let redactor = Redactor::new(&[
+            "Bearer tok-12345".to_string(),
+            "GITHUB_TOKEN=abc123".to_string(),
+        ]);
+        assert!(!redactor.redact("got tok-12345 and abc123").contains("123"));
+    }
     use serde_json::json;
 
     fn redactor(secrets: &[&str]) -> Redactor {

@@ -152,6 +152,49 @@ pub struct ServerLaunchSpec {
     pub env: BTreeMap<String, String>,
 }
 
+impl ServerLaunchSpec {
+    /// The package an `npx` command would fetch without an exact version, if any.
+    pub fn unpinned_npx_package(&self) -> Option<&str> {
+        let program = self
+            .command
+            .rsplit(['/', '\\'])
+            .next()?
+            .to_ascii_lowercase();
+        if !matches!(program.as_str(), "npx" | "npx.cmd" | "npx.exe") {
+            return None;
+        }
+        let mut args = self.args.iter().map(String::as_str);
+        let package = loop {
+            match args.next()? {
+                "-p" | "--package" => break args.next()?,
+                // These take a value that is not the package.
+                "--registry" | "--cache" | "--prefix" | "--userconfig" => {
+                    args.next()?;
+                }
+                arg => match arg.strip_prefix("--package=") {
+                    Some(package) => break package,
+                    None if !arg.starts_with('-') => break arg,
+                    None => {}
+                },
+            }
+        };
+        // The first character may be a scope's `@`, so the version starts later.
+        let pinned = package
+            .get(1..)
+            .and_then(|rest| rest.split_once('@'))
+            .is_some_and(|(_, version)| is_exact_version(version));
+        (!pinned).then_some(package)
+    }
+}
+
+fn is_exact_version(version: &str) -> bool {
+    let core = version.split(['-', '+']).next().unwrap_or_default();
+    core.split('.').count() == 3
+        && core
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Validated MCP server identifier.
 ///
 /// Restricted to `[a-z0-9-]+` (forbidding `__`) so exposed `<server>__<tool>`
@@ -209,6 +252,32 @@ mod tests {
             ServerName::parse("my-server-2").unwrap().as_str(),
             "my-server-2"
         );
+    }
+
+    #[test]
+    fn flags_npx_packages_without_an_exact_version() {
+        for (command, args, expected) in [
+            ("npx", &["-y", "example-mcp"][..], Some("example-mcp")),
+            ("npx", &["-y", "@scope/pkg"], Some("@scope/pkg")),
+            ("npx", &["-y", "pkg@latest"], Some("pkg@latest")),
+            ("npx", &["-y", "pkg@^1.2.0"], Some("pkg@^1.2.0")),
+            ("npx", &["pkg@1"], Some("pkg@1")),
+            ("C:\\node\\NPX.cmd", &["--yes", "pkg"], Some("pkg")),
+            ("npx", &["--package=tool", "run-it"], Some("tool")),
+            ("npx", &["-y", "pkg@1.2.3", "extra"], None),
+            ("npx", &["-y", "@scope/pkg@0.4.0-rc.1"], None),
+            ("npx", &["-p", "tool@2.0.0", "run-it"], None),
+            ("npx", &["-y"], None),
+            ("npx", &["--registry", "https://r.test", "pkg@1.0.0"], None),
+            ("node", &["server.js"], None),
+        ] {
+            let spec = ServerLaunchSpec {
+                command: command.to_string(),
+                args: args.iter().map(|a| (*a).to_string()).collect(),
+                env: BTreeMap::new(),
+            };
+            assert_eq!(spec.unpinned_npx_package(), expected, "{command} {args:?}");
+        }
     }
 
     #[test]

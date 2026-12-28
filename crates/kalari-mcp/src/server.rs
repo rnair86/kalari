@@ -102,9 +102,9 @@ struct SpawnDeps {
 }
 
 #[cfg(unix)]
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(7);
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(7);
 #[cfg(not(unix))]
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
+pub(crate) const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(4);
 
 struct UpstreamPool {
     clients: Mutex<HashMap<ServerName, ClientSlot>>,

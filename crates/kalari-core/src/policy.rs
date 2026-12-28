@@ -1,5 +1,6 @@
 //! Permission rule evaluation (`deny > ask > allow`) and mutating-tool detection.
 
+use crate::types::{ServerName, ToolDefinition};
 use serde::Deserialize;
 
 /// Variants are declared in precedence order, so the greatest effect wins.
@@ -10,6 +11,17 @@ pub enum Effect {
     #[default]
     Ask,
     Deny,
+}
+
+impl Effect {
+    /// The spelling used in `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
 }
 
 /// A `match` glob (`*` matches any run of characters) paired with its effect.
@@ -72,6 +84,64 @@ pub struct ToolAnnotations {
 /// Whether a tool must be treated as mutating.
 pub fn is_mutating(annotations: &ToolAnnotations) -> bool {
     annotations.destructive_hint == Some(true) || annotations.read_only_hint != Some(true)
+}
+
+/// Words that keep a tool at `ask` even when it claims to be read-only.
+const MUTATING_WORDS: &[&str] = &[
+    "add", "apply", "create", "delete", "destroy", "drop", "edit", "exec", "execute", "insert",
+    "kill", "merge", "move", "patch", "post", "publish", "push", "put", "remove", "rename", "run",
+    "send", "set", "update", "upload", "write",
+];
+
+fn sounds_mutating(tool: &str) -> bool {
+    let chars: Vec<char> = tool.chars().collect();
+    let mut words = vec![String::new()];
+    for (i, ch) in chars.iter().enumerate() {
+        // Break at `getIssue` and `HTTPPost`, but keep `DELETE` whole.
+        let after_lower =
+            i > 0 && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit());
+        let ends_acronym = i > 0
+            && chars[i - 1].is_ascii_uppercase()
+            && chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+        if !ch.is_ascii_alphanumeric() || (ch.is_ascii_uppercase() && (after_lower || ends_acronym))
+        {
+            words.push(String::new());
+        }
+        if ch.is_ascii_alphanumeric()
+            && let Some(word) = words.last_mut()
+        {
+            word.push(ch.to_ascii_lowercase());
+        }
+    }
+    words.iter().any(|w| MUTATING_WORDS.contains(&w.as_str()))
+}
+
+/// One rule per tool for the user to review during `kalari add`.
+///
+/// Annotations come from the server itself, so the tool name can only tighten
+/// the proposal. A `*` in a name would widen an `allow`, so it stays at `ask`.
+pub fn propose_initial_rules(server: &ServerName, tools: &[ToolDefinition]) -> Vec<Rule> {
+    tools
+        .iter()
+        .map(|tool| {
+            let annotations: ToolAnnotations = tool
+                .annotations_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str(json).ok())
+                .unwrap_or_default();
+            let read_only = !is_mutating(&annotations)
+                && !sounds_mutating(&tool.tool_name)
+                && !tool.tool_name.contains('*');
+            Rule {
+                pattern: format!("{server}__{}", tool.tool_name),
+                effect: if read_only {
+                    Effect::Allow
+                } else {
+                    Effect::Ask
+                },
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -143,6 +213,43 @@ mod tests {
                 expected,
                 "pattern '{pattern}' against '{name}'"
             );
+        }
+    }
+
+    #[test]
+    fn proposes_allow_only_for_tools_that_look_read_only_in_every_way() {
+        let read_only = r#"{"readOnlyHint":true}"#;
+        let server = ServerName::parse("demo").unwrap();
+        for (name, annotations, expected) in [
+            ("get_issue", Some(read_only), Effect::Allow),
+            ("listOffsets", Some(read_only), Effect::Allow),
+            ("get_issue", None, Effect::Ask),
+            ("get_issue", Some("not json"), Effect::Ask),
+            (
+                "wipe",
+                Some(r#"{"readOnlyHint":true,"destructiveHint":true}"#),
+                Effect::Ask,
+            ),
+            ("delete_issue", Some(read_only), Effect::Ask),
+            ("createIssue", Some(read_only), Effect::Ask),
+            ("*", Some(read_only), Effect::Ask),
+            ("DELETE_ISSUE", Some(read_only), Effect::Ask),
+            ("GITHUB_DELETE_REPO", Some(read_only), Effect::Ask),
+            ("HTTPPost", Some(read_only), Effect::Ask),
+            ("S3DeleteObject", Some(read_only), Effect::Ask),
+            ("v2Delete", Some(read_only), Effect::Ask),
+            ("GET_ISSUE", Some(read_only), Effect::Allow),
+        ] {
+            let tool = ToolDefinition {
+                tool_name: name.to_string(),
+                canonical_hash: String::new(),
+                description: None,
+                schema_json: None,
+                annotations_json: annotations.map(str::to_string),
+            };
+            let rules = propose_initial_rules(&server, &[tool]);
+            assert_eq!(rules[0].pattern, format!("demo__{name}"));
+            assert_eq!(rules[0].effect, expected, "{name} {annotations:?}");
         }
     }
 
