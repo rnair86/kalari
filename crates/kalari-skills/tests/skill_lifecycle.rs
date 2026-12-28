@@ -353,4 +353,12 @@ fn update_diffs_never_hide_changes() {
 
     let endings = describe_changes(&files("a\n".to_string()), &files("a\r\n".to_string()));
     assert!(endings.contains("line endings"), "{endings}");
+
+    for (old, new, status) in [
+        (BTreeMap::new(), files(String::new()), "added"),
+        (files(String::new()), BTreeMap::new(), "removed"),
+    ] {
+        let empty = describe_changes(&old, &new);
+        assert_eq!(empty, format!("{status}: SKILL.md\n  (empty file)\n"));
+    }
 }
