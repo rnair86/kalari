@@ -116,8 +116,9 @@ async fn a_cli_argument_secret_is_saved_as_a_reference() {
     let run = add(&dir, &source.to_string(), Some("demo"), "y\ny\n", &store).await;
 
     run.result.unwrap();
-    assert_eq!(stored(&store, "demo/TOKEN").as_deref(), Some(CANARY));
-    assert!(config_text(&dir).contains(r#"["--token", "keychain:demo/TOKEN"]"#));
+    let kept = format!("--token={CANARY}");
+    assert_eq!(stored(&store, "demo/TOKEN"), Some(kept));
+    assert!(config_text(&dir).contains(r#"["keychain:demo/TOKEN"]"#));
 }
 
 #[tokio::test]

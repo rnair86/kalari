@@ -152,7 +152,7 @@ pub fn secret_parts(secret: &str) -> Vec<&str> {
         .map(|(_, token)| token);
     let assigned = secret
         .split_once('=')
-        .filter(|(name, _)| is_env_name(name))
+        .filter(|(name, _)| is_env_name(&name.trim_start_matches('-').replace('-', "_")))
         .map(|(_, value)| value);
     token.chain(assigned).collect()
 }
@@ -237,7 +237,8 @@ impl Migration<'_> {
 /// Replace likely plaintext secrets in `env` and `args` with `keychain:`
 /// references, returning the rewritten spec and the values to store.
 ///
-/// `--flag=value` becomes two arguments because only whole values are resolved.
+/// Only whole values are resolved, so `--flag=value` and `NAME=value` are stored
+/// whole. The server then receives its arguments exactly as they were written.
 pub fn migrate_secrets(
     server: &ServerName,
     spec: &ServerLaunchSpec,
@@ -272,8 +273,7 @@ pub fn migrate_secrets(
                     if is_plaintext(value)
                         && (is_named_secret(flag, value) || is_secret_value(value)) =>
                 {
-                    out.args.push(flag.to_string());
-                    out.args.push(migration.take(&account_name(flag), value));
+                    out.args.push(migration.take(&account_name(flag), arg));
                     continue;
                 }
                 None if is_secret_name(arg) && !is_switch(arg) => secret_flag = Some(arg),
@@ -542,7 +542,6 @@ mod tests {
         assert_eq!(
             out.args,
             [
-                "--token",
                 "keychain:demo/TOKEN",
                 "--api-key",
                 "keychain:demo/API_KEY",
@@ -556,7 +555,7 @@ mod tests {
         assert_eq!(
             secrets,
             pairs(&[
-                ("demo/TOKEN", "secret123"),
+                ("demo/TOKEN", "--token=secret123"),
                 ("demo/API_KEY", "k-456"),
                 ("demo/ARG_4", "sk-live-789"),
                 ("demo/ARG_5", "Authorization: Bearer abc.def"),
@@ -588,21 +587,19 @@ mod tests {
     }
 
     #[test]
-    fn splits_secret_shaped_flag_values_and_keeps_dash_prefixed_passwords() {
+    fn stores_flag_equals_value_whole_and_keeps_dash_prefixed_passwords() {
         let (out, secrets) = migrate(&["--auth=ghp_abc123", "--password", "-s3cret"], &[]);
 
         assert_eq!(
             out.args,
-            [
-                "--auth",
-                "keychain:demo/AUTH",
-                "--password",
-                "keychain:demo/PASSWORD"
-            ]
+            ["keychain:demo/AUTH", "--password", "keychain:demo/PASSWORD"]
         );
         assert_eq!(
             secrets,
-            pairs(&[("demo/AUTH", "ghp_abc123"), ("demo/PASSWORD", "-s3cret")])
+            pairs(&[
+                ("demo/AUTH", "--auth=ghp_abc123"),
+                ("demo/PASSWORD", "-s3cret")
+            ])
         );
     }
 
@@ -679,6 +676,7 @@ mod tests {
         assert_eq!(secret_parts("Bearer abc123"), ["abc123"]);
         assert_eq!(secret_parts("Authorization: Basic dXNl"), ["dXNl"]);
         assert_eq!(secret_parts("Password=hunter2"), ["hunter2"]);
+        assert_eq!(secret_parts("--api-key=k-456"), ["k-456"]);
         assert!(secret_parts("plain-value").is_empty());
     }
 
@@ -687,7 +685,7 @@ mod tests {
         let (out, secrets) = migrate(&["--token=other"], &[("OLD", "keychain:demo/TOKEN")]);
 
         assert_eq!(out.env["OLD"], "keychain:demo/TOKEN");
-        assert_eq!(secrets, pairs(&[("demo/TOKEN_2", "other")]));
+        assert_eq!(secrets, pairs(&[("demo/TOKEN_2", "--token=other")]));
     }
 
     #[test]
@@ -711,7 +709,7 @@ mod tests {
         let (out, secrets) = migrate(&["--api-key=from-args"], &[("API_KEY", "from-env")]);
 
         assert_eq!(out.env["API_KEY"], "keychain:demo/API_KEY");
-        assert_eq!(out.args[1], "keychain:demo/API_KEY_2");
+        assert_eq!(out.args, ["keychain:demo/API_KEY_2"]);
         assert_eq!(secrets.len(), 2);
     }
 

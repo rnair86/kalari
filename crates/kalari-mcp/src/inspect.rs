@@ -3,10 +3,10 @@
 use crate::MAX_PAYLOAD_BYTES;
 use crate::drift::tool_to_definition;
 use crate::launcher::{build_tokio_command, resolve_launch_command};
-use crate::redactor::Redactor;
+use crate::redactor::{MIN_SECRET_CHARS, Redactor};
 use crate::server::SHUTDOWN_TIMEOUT;
 use crate::stderr::{StderrCapture, process_stderr_sink};
-use kalari_core::{ServerLaunchSpec, ServerName, ToolDefinition};
+use kalari_core::{ServerLaunchSpec, ServerName, ToolDefinition, secret_parts};
 use rmcp::{ServiceExt, transport::TokioChildProcess};
 use std::process::Stdio;
 use std::time::Duration;
@@ -80,9 +80,15 @@ pub async fn inspect_server(
     Err(format!("{error}{suffix}"))
 }
 
-/// Matches the way the redactor does, including JSON-escaped forms.
+/// Matches the way the redactor does, including JSON-escaped forms. Secrets too
+/// short to redact are matched as whole words, so that they are never stored.
 fn mentions(tool: &ToolDefinition, secrets: &[String]) -> bool {
     let redactor = Redactor::new(secrets);
+    let short: Vec<&str> = secrets
+        .iter()
+        .flat_map(|s| std::iter::once(s.as_str()).chain(secret_parts(s)))
+        .filter(|s| !s.is_empty() && s.chars().count() < MIN_SECRET_CHARS)
+        .collect();
     [
         Some(&tool.tool_name),
         tool.description.as_ref(),
@@ -91,7 +97,12 @@ fn mentions(tool: &ToolDefinition, secrets: &[String]) -> bool {
     ]
     .into_iter()
     .flatten()
-    .any(|field| redactor.redact(field) != *field)
+    .any(|field| {
+        redactor.redact(field) != *field
+            || field
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|word| short.contains(&word))
+    })
 }
 
 #[cfg(test)]
@@ -114,5 +125,11 @@ mod tests {
         };
         assert!(mentions(&quoted, &["pa\\ss\"word".to_string()]));
         assert!(!mentions(&tool, &["absent".to_string(), "def".to_string()]));
+        let short = ToolDefinition {
+            description: Some("Log in with pin x7q.".to_string()),
+            ..tool.clone()
+        };
+        assert!(mentions(&short, &["x7q".to_string()]));
+        assert!(mentions(&short, &["--pin=x7q".to_string()]));
     }
 }

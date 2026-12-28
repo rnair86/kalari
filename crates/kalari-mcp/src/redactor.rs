@@ -6,7 +6,7 @@ use std::ops::Range;
 
 const PLACEHOLDER: &str = "[REDACTED]";
 /// Shorter values would blank out ordinary text.
-const MIN_SECRET_CHARS: usize = 4;
+pub(crate) const MIN_SECRET_CHARS: usize = 4;
 /// Longest unterminated `stderr` line buffered before it is emitted in parts.
 pub const MAX_LINE_BYTES: usize = 8 * 1024;
 
