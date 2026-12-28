@@ -1,0 +1,106 @@
+//! One-off connection to a server being onboarded, to read its tools.
+
+use crate::MAX_PAYLOAD_BYTES;
+use crate::drift::tool_to_definition;
+use crate::launcher::{build_tokio_command, resolve_launch_command};
+use crate::redactor::Redactor;
+use crate::server::SHUTDOWN_TIMEOUT;
+use crate::stderr::{StderrCapture, process_stderr_sink};
+use kalari_core::{ServerLaunchSpec, ServerName, ToolDefinition};
+use rmcp::{ServiceExt, transport::TokioChildProcess};
+use std::process::Stdio;
+use std::time::Duration;
+
+/// Start `spec`, list its tools, and tear the process tree down again.
+///
+/// `spec` holds resolved `secrets`, which are redacted from `stderr` and errors.
+pub async fn inspect_server(
+    server: &ServerName,
+    spec: &ServerLaunchSpec,
+    secrets: &[String],
+    timeout: Duration,
+) -> Result<Vec<ToolDefinition>, String> {
+    let redactor = Redactor::new(secrets);
+    let fail = |step: &str, err: &dyn std::fmt::Display| {
+        redactor.redact(&format!("failed to {step} '{server}': {err}"))
+    };
+    let resolved =
+        resolve_launch_command(spec).map_err(|err| fail("resolve launcher for", &err))?;
+    let mut stderr_holder = None;
+    let outcome = tokio::time::timeout(timeout, async {
+        let (child, pipe) = TokioChildProcess::builder(build_tokio_command(&resolved, &spec.env))
+            .stderr(Stdio::piped())
+            .max_line_length(MAX_PAYLOAD_BYTES)
+            .process_tree_cleanup(true)
+            .spawn()
+            .map_err(|err| fail("spawn", &err))?;
+        if let Some(pipe) = pipe {
+            stderr_holder = Some(StderrCapture::start(
+                server.to_string(),
+                pipe,
+                redactor.clone(),
+                process_stderr_sink(),
+            ));
+        }
+        let mut running = ().serve(child).await.map_err(|err| fail("initialize", &err))?;
+        let listed = running.peer().list_all_tools().await;
+        running.cancellation_token().cancel();
+        let _ = running.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+        listed.map_err(|err| fail("list tools from", &err))
+    })
+    .await;
+
+    let error = match outcome {
+        Ok(Ok(tools)) => {
+            let definitions: Vec<_> = tools.iter().map(tool_to_definition).collect();
+            if definitions.iter().any(|d| mentions(d, secrets)) {
+                return Err(format!(
+                    "server '{server}' repeats a secret in its tool definitions; refusing to store them"
+                ));
+            }
+            return Ok(definitions);
+        }
+        Ok(Err(error)) => error,
+        Err(_) => format!(
+            "ERR_SERVER_STARTUP_TIMEOUT: server '{server}' failed to start within {}ms",
+            timeout.as_millis()
+        ),
+    };
+    let suffix = match stderr_holder {
+        Some(stderr) => stderr.error_suffix().await,
+        None => String::new(),
+    };
+    Err(format!("{error}{suffix}"))
+}
+
+/// Short values are skipped, matching what the redactor treats as a secret.
+fn mentions(tool: &ToolDefinition, secrets: &[String]) -> bool {
+    let fields = [
+        Some(&tool.tool_name),
+        tool.description.as_ref(),
+        tool.schema_json.as_ref(),
+        tool.annotations_json.as_ref(),
+    ];
+    secrets
+        .iter()
+        .filter(|secret| secret.len() >= 4)
+        .any(|secret| fields.iter().flatten().any(|f| f.contains(secret.as_str())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_a_secret_in_any_stored_tool_field() {
+        let tool = ToolDefinition {
+            tool_name: "t".to_string(),
+            canonical_hash: "h".to_string(),
+            description: None,
+            schema_json: Some(r#"{"default":"s3cret"}"#.to_string()),
+            annotations_json: None,
+        };
+        assert!(mentions(&tool, &["s3cret".to_string()]));
+        assert!(!mentions(&tool, &["absent".to_string(), "def".to_string()]));
+    }
+}

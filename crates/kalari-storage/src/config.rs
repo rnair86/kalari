@@ -62,7 +62,7 @@ impl ConfigStore for ConfigSource {
     }
 }
 
-fn parse(path: &Path, contents: &str) -> Result<Config> {
+pub(crate) fn parse(path: &Path, contents: &str) -> Result<Config> {
     let config: Config =
         toml::from_str(contents).map_err(|err| invalid(path, describe(&err, contents)))?;
     if config.version != CONFIG_VERSION {

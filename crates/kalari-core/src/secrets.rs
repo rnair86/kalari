@@ -89,6 +89,112 @@ pub fn resolve_secrets(spec: &ServerLaunchSpec, store: &dyn SecretStore) -> Resu
     Ok(ResolvedLaunch { spec, secrets })
 }
 
+const SECRET_WORDS: &[&str] = &["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PAT"];
+const SECRET_SUFFIXES: &[&str] = &["TOKEN", "SECRET", "PASSWORD", "APIKEY"];
+const SECRET_PREFIXES: &[&str] = &["ghp_", "github_pat_", "sk-", "Bearer "];
+
+/// Whether an env var or flag name (`API_KEY`, `--api-key`) says it holds a secret.
+/// Only the last word counts, so `TOKEN_FILE` and `MAX_TOKENS` are left alone.
+fn is_secret_name(name: &str) -> bool {
+    let name = account_name(name);
+    let last = name.rsplit('_').next().unwrap_or_default();
+    SECRET_WORDS.contains(&last) || SECRET_SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+fn is_secret_value(value: &str) -> bool {
+    SECRET_PREFIXES.iter().any(|p| value.starts_with(p)) || value.contains("Bearer ")
+}
+
+/// `--api-key` -> `API_KEY`.
+fn account_name(name: &str) -> String {
+    name.trim_start_matches('-')
+        .replace(['-', '/'], "_")
+        .to_ascii_uppercase()
+}
+
+/// Secrets pulled out of one server's launch spec, keyed by the account that
+/// now stands in for them.
+struct Migration<'a> {
+    server: &'a ServerName,
+    secrets: Vec<(SecretRef, String)>,
+}
+
+impl Migration<'_> {
+    /// Record `value` and return the reference to write in its place.
+    fn take(&mut self, name: &str, value: &str) -> String {
+        let mut var = name.replace('/', "_");
+        let mut suffix = 1;
+        loop {
+            let reference = SecretRef {
+                server: self.server.clone(),
+                var: var.clone(),
+            };
+            match self.secrets.iter().find(|(r, _)| *r == reference) {
+                Some((_, held)) if held != value => {
+                    suffix += 1;
+                    var = format!("{}_{suffix}", name.replace('/', "_"));
+                }
+                held => {
+                    let replacement = format!("{REFERENCE_PREFIX}{reference}");
+                    if held.is_none() {
+                        self.secrets.push((reference, value.to_string()));
+                    }
+                    return replacement;
+                }
+            }
+        }
+    }
+}
+
+/// Replace likely plaintext secrets in `env` and `args` with `keychain:`
+/// references, returning the rewritten spec and the values to store.
+///
+/// `--flag=value` becomes two arguments because only whole values are resolved.
+pub fn migrate_secrets(
+    server: &ServerName,
+    spec: &ServerLaunchSpec,
+) -> (ServerLaunchSpec, Vec<(SecretRef, String)>) {
+    let mut migration = Migration {
+        server,
+        secrets: Vec::new(),
+    };
+    let mut out = spec.clone();
+
+    let is_plaintext = |value: &str| !value.is_empty() && !value.starts_with(REFERENCE_PREFIX);
+
+    for (key, value) in &mut out.env {
+        if is_plaintext(value) && (is_secret_name(key) || is_secret_value(value)) {
+            *value = migration.take(key, value);
+        }
+    }
+
+    out.args = Vec::with_capacity(spec.args.len());
+    let mut secret_flag: Option<&str> = None;
+    for (index, arg) in spec.args.iter().enumerate() {
+        let flag_for_this = secret_flag.take();
+        if arg.starts_with('-') {
+            match arg.split_once('=') {
+                Some((flag, value)) if is_secret_name(flag) && is_plaintext(value) => {
+                    out.args.push(flag.to_string());
+                    out.args.push(migration.take(&account_name(flag), value));
+                    continue;
+                }
+                None if is_secret_name(arg) => secret_flag = Some(arg),
+                _ => {}
+            }
+        }
+        let value_of_flag = flag_for_this.filter(|_| !arg.starts_with('-'));
+        if is_plaintext(arg) && (value_of_flag.is_some() || is_secret_value(arg)) {
+            let name = value_of_flag.map_or_else(|| format!("ARG_{}", index + 1), account_name);
+            out.args.push(migration.take(&name, arg));
+        } else {
+            out.args.push(arg.clone());
+        }
+    }
+
+    (out, migration.secrets)
+}
+
 /// Process-local store for tests.
 #[derive(Default)]
 pub struct InMemorySecretStore {
@@ -250,6 +356,107 @@ mod tests {
             assert!(message.contains(location), "{message}");
             assert!(!message.contains("canary"), "{message}");
         }
+    }
+
+    fn migrate(args: &[&str], env: &[(&str, &str)]) -> (ServerLaunchSpec, Vec<(String, String)>) {
+        let server = ServerName::parse("demo").unwrap();
+        let (spec, secrets) = migrate_secrets(&server, &spec(args, env));
+        let secrets = secrets
+            .into_iter()
+            .map(|(reference, value)| (reference.account(), value))
+            .collect();
+        (spec, secrets)
+    }
+
+    fn pairs(expected: &[(&str, &str)]) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(a, v)| ((*a).to_string(), (*v).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn migrates_env_vars_named_or_shaped_like_secrets() {
+        let (out, secrets) = migrate(
+            &[],
+            &[
+                ("API_KEY", "abc123"),
+                ("DB_PASSWORD", "hunter2"),
+                ("GH", "ghp_0123456789"),
+                ("MODE", "fast"),
+                ("MAX_TOKENS", "4000"),
+                ("TOKEN_FILE", "/tmp/t"),
+                ("EMPTY_TOKEN", ""),
+                ("OLD_KEY", "keychain:demo/OLD_KEY"),
+            ],
+        );
+
+        assert_eq!(out.env["API_KEY"], "keychain:demo/API_KEY");
+        assert_eq!(out.env["DB_PASSWORD"], "keychain:demo/DB_PASSWORD");
+        assert_eq!(out.env["GH"], "keychain:demo/GH");
+        assert_eq!(out.env["MODE"], "fast");
+        assert_eq!(out.env["MAX_TOKENS"], "4000");
+        assert_eq!(out.env["TOKEN_FILE"], "/tmp/t");
+        assert_eq!(out.env["EMPTY_TOKEN"], "");
+        assert_eq!(out.env["OLD_KEY"], "keychain:demo/OLD_KEY");
+        assert_eq!(
+            secrets,
+            pairs(&[
+                ("demo/API_KEY", "abc123"),
+                ("demo/DB_PASSWORD", "hunter2"),
+                ("demo/GH", "ghp_0123456789"),
+            ])
+        );
+    }
+
+    #[test]
+    fn migrates_cli_argument_secrets_as_whole_values() {
+        let (out, secrets) = migrate(
+            &[
+                "--token=secret123",
+                "--api-key",
+                "k-456",
+                "sk-live-789",
+                "Authorization: Bearer abc.def",
+                "--port=8080",
+                "--token",
+                "--verbose",
+            ],
+            &[],
+        );
+
+        assert_eq!(
+            out.args,
+            [
+                "--token",
+                "keychain:demo/TOKEN",
+                "--api-key",
+                "keychain:demo/API_KEY",
+                "keychain:demo/ARG_4",
+                "keychain:demo/ARG_5",
+                "--port=8080",
+                "--token",
+                "--verbose",
+            ]
+        );
+        assert_eq!(
+            secrets,
+            pairs(&[
+                ("demo/TOKEN", "secret123"),
+                ("demo/API_KEY", "k-456"),
+                ("demo/ARG_4", "sk-live-789"),
+                ("demo/ARG_5", "Authorization: Bearer abc.def"),
+            ])
+        );
+    }
+
+    #[test]
+    fn different_values_under_one_name_get_separate_accounts() {
+        let (out, secrets) = migrate(&["--api-key=from-args"], &[("API_KEY", "from-env")]);
+
+        assert_eq!(out.env["API_KEY"], "keychain:demo/API_KEY");
+        assert_eq!(out.args[1], "keychain:demo/API_KEY_2");
+        assert_eq!(secrets.len(), 2);
     }
 
     #[test]

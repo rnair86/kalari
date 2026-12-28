@@ -12,10 +12,14 @@ pub use history::{
     ActivityEvent, ActivityOutcome, DEFAULT_RETENTION_DAYS, FinishActivityEvent, HistoryQuery,
     NewActivityEvent, extract_arg_names_json,
 };
-pub use policy::{Effect, PermissionsConfig, Rule, ToolAnnotations, evaluate_rule, is_mutating};
+pub use policy::{
+    Effect, PermissionsConfig, Rule, ToolAnnotations, evaluate_rule, is_mutating,
+    propose_initial_rules,
+};
 pub use ports::{CatalogStore, ConfigStore, HistoryStore};
 pub use secrets::{
-    InMemorySecretStore, LockedSecretStore, ResolvedLaunch, SecretRef, SecretStore, resolve_secrets,
+    InMemorySecretStore, LockedSecretStore, ResolvedLaunch, SecretRef, SecretStore,
+    migrate_secrets, resolve_secrets,
 };
 pub use types::{
     ApprovedServerRecord, ApprovedToolRecord, KalariError, Result, ServerLaunchSpec, ServerName,

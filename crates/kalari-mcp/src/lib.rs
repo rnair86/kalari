@@ -1,6 +1,7 @@
 mod audit;
 mod drift;
 pub mod elicitation;
+pub mod inspect;
 pub mod launcher;
 pub mod naming;
 pub mod redactor;

@@ -55,7 +55,7 @@ Kalari v1 is being built in small vertical slices (a GPUI desktop app will follo
 | OS keychain secret injection and stderr/error redaction | Done |
 | Pre-spawn command hash and canonical tool-change detection (`kalari review`) | Planned (Slice S6) |
 | Startup/call timeouts, 4 MiB payload cap, and audit history (`kalari history`) | Planned (Slice S7) |
-| Interactive server onboarding (`kalari add`) | Planned (Slice S8) |
+| Interactive server onboarding (`kalari add`) | Done |
 | Version-pinned skills and `load_skill` tool | Planned (Slice S9) |
 | Agent adapters (`connect`, `disconnect --restore`, `doctor`) and 3-OS CI | Planned (Slice S10) |
 

@@ -1,7 +1,6 @@
-mod cmd_history;
-mod cmd_review;
-
 use clap::{Parser, Subcommand};
+use kalari_cli::cmd_add::{AddRequest, run_add};
+use kalari_cli::{cmd_history, cmd_review};
 use kalari_core::{DEFAULT_RETENTION_DAYS, HistoryStore};
 use kalari_storage::{ConfigSource, OsKeychainStore, SqliteCatalogStore, SqliteHistoryStore};
 use std::path::PathBuf;
@@ -21,6 +20,24 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Review and add an MCP server from `mcpServers` JSON.
+    Add {
+        /// Pasted JSON, or the path to a JSON file.
+        source: String,
+
+        /// Name to add the server under.
+        #[arg(long = "as", value_name = "ALIAS")]
+        alias: Option<String>,
+
+        /// Accept the command and proposed rules without asking.
+        #[arg(long)]
+        yes: bool,
+
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
     /// Run per-session Passthrough stdio MCP server.
     Serve {
         /// Project root path recorded in local audit history (defaults to enclosing git root or cwd).
@@ -113,6 +130,20 @@ fn resolve_db_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     )
 }
 
+fn create_parent_dir(db_path: PathBuf) -> Result<PathBuf, String> {
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "failed to create database directory '{}': {err}",
+                parent.display()
+            )
+        })?;
+    }
+    Ok(db_path)
+}
+
 fn resolve_project_root(explicit: Option<PathBuf>) -> String {
     if let Some(path) = explicit {
         return path.to_string_lossy().into_owned();
@@ -132,24 +163,41 @@ fn resolve_project_root(explicit: Option<PathBuf>) -> String {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
+        Some(Commands::Add {
+            source,
+            alias,
+            yes,
+            db,
+        }) => {
+            let db_path = match resolve_db_path(db).and_then(create_parent_dir) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("kalari add: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let request = AddRequest {
+                source: &source,
+                alias: alias.as_deref(),
+                assume_yes: yes,
+                db_path: &db_path,
+            };
+            let mut input = std::io::stdin().lock();
+            let mut output = std::io::stdout();
+            if let Err(err) = run_add(&request, &OsKeychainStore, &mut input, &mut output).await {
+                eprintln!("kalari add: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
         Some(Commands::Serve { project, db }) => {
-            let db_path = match resolve_db_path(db) {
+            let db_path = match resolve_db_path(db).and_then(create_parent_dir) {
                 Ok(path) => path,
                 Err(msg) => {
                     eprintln!("kalari serve: {msg}");
                     return ExitCode::FAILURE;
                 }
             };
-            if let Some(parent) = db_path.parent()
-                && !parent.as_os_str().is_empty()
-                && let Err(err) = std::fs::create_dir_all(parent)
-            {
-                eprintln!(
-                    "kalari serve: failed to create database directory '{}': {err}",
-                    parent.display()
-                );
-                return ExitCode::FAILURE;
-            }
             let config = match ConfigSource::open(db_path.with_file_name("config.toml")) {
                 Ok(config) => config,
                 Err(err) => {

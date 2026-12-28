@@ -350,7 +350,7 @@ pub(crate) fn verify_launch_command(
     Ok(approved_spec)
 }
 
-fn tool_to_definition(tool: &Tool) -> ToolDefinition {
+pub(crate) fn tool_to_definition(tool: &Tool) -> ToolDefinition {
     let schema_val = Value::Object((*tool.input_schema).clone());
     let ann_val = tool
         .annotations
