@@ -70,7 +70,7 @@ CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity_events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_activity_server_ts ON activity_events(server_name, ts DESC);
 "#;
 
-fn now_unix_secs() -> i64 {
+pub(crate) fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -110,7 +110,7 @@ fn read_tool_review_record(row: &Row<'_>) -> Result<ToolReviewRecord> {
     })
 }
 
-fn map_sqlite_err(err: rusqlite::Error) -> KalariError {
+pub(crate) fn map_sqlite_err(err: rusqlite::Error) -> KalariError {
     KalariError::Storage(err.to_string())
 }
 

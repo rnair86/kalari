@@ -1,7 +1,12 @@
 //! Dual-version Passthrough MCP server (`rmcp 3.17+`) with SQLite-backed
 //! `tools/list` and lazy upstream stdio spawning on first `tools/call`.
 
+use crate::MAX_PAYLOAD_BYTES;
 use crate::SUPPORTED_PROTOCOL_VERSIONS;
+use crate::audit::{
+    entry_is_mutating, finish_audit_event, generate_session_id, record_started_event,
+    record_terminal_event,
+};
 use crate::drift::{
     DriftState, UpstreamHandler, find_held_tool_by_exposed_name, refresh_catalog_from_store,
     verify_launch_command, verify_upstream_tools,
@@ -16,8 +21,9 @@ use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
 use crate::redactor::Redactor;
 use crate::stderr::{StderrCapture, StderrSink, process_stderr_sink};
 use kalari_core::{
-    CatalogStore, ConfigStore, Effect, KalariError, LockedSecretStore, ResolvedLaunch, SecretStore,
-    ServerName, evaluate_rule, resolve_secrets,
+    ActivityOutcome, CatalogStore, ConfigStore, Effect, HistoryStore, KalariError,
+    LockedSecretStore, ResolvedLaunch, SecretStore, ServerName, evaluate_rule,
+    extract_arg_names_json, resolve_secrets,
 };
 use rmcp::{
     ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
@@ -33,7 +39,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinSet;
@@ -71,12 +77,26 @@ struct Upstream {
 
 type ClientSlot = Arc<Mutex<Option<Arc<Upstream>>>>;
 
+/// Default timeout covering upstream spawn, `initialize`, and initial `tools/list`.
+pub const DEFAULT_SERVER_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default timeout for a single upstream `tools/call` (starts strictly after elicitation).
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+const MUTATING_WARNING: &str =
+    " — warning: this mutating tool may already have run; do not retry blindly";
+
 /// What starting an upstream depends on.
 #[derive(Clone)]
 struct SpawnDeps {
     store: Arc<dyn CatalogStore>,
     config: Arc<dyn ConfigStore>,
     secrets: Arc<dyn SecretStore>,
+    history: Option<Arc<dyn HistoryStore>>,
+    project_root: String,
+    session_id: String,
+    startup_timeout: Duration,
+    call_timeout: Duration,
     stderr_sink: StderrSink,
     drift: DriftState,
 }
@@ -148,15 +168,27 @@ impl UpstreamPool {
         let server_name = server.clone();
         // Step 6: Verify launch_hash BEFORE reading the OS keychain or spawning any process.
         // The store, config, and OS keychain all block.
-        let ResolvedLaunch { spec, secrets } = tokio::task::spawn_blocking(move || {
-            let current_cfg = config
-                .current()
-                .map_err(|err| blocked("ERR_CONFIG_INVALID", err))?;
-            let approved_spec = verify_launch_command(&server_name, store.as_ref(), &current_cfg)?;
-            resolve_secrets(&approved_spec, secrets.as_ref()).map_err(secret_error)
-        })
-        .await
-        .map_err(|err| McpError::internal_error(format!("launch task failed: {err}"), None))??;
+        let (ResolvedLaunch { spec, secrets }, cfg_startup_timeout) =
+            tokio::task::spawn_blocking(move || {
+                let current_cfg = config
+                    .current()
+                    .map_err(|err| blocked("ERR_CONFIG_INVALID", err))?;
+                let timeout_override = current_cfg
+                    .servers
+                    .get(&server_name)
+                    .and_then(|s| s.startup_timeout_secs)
+                    .filter(|&secs| secs > 0)
+                    .map(Duration::from_secs);
+                let approved_spec =
+                    verify_launch_command(&server_name, store.as_ref(), &current_cfg)?;
+                let resolved =
+                    resolve_secrets(&approved_spec, secrets.as_ref()).map_err(secret_error)?;
+                Ok::<_, McpError>((resolved, timeout_override))
+            })
+            .await
+            .map_err(|err| {
+                McpError::internal_error(format!("launch task failed: {err}"), None)
+            })??;
         let redactor = Redactor::new(&secrets);
 
         let resolved = resolve_launch_command(&spec).map_err(|err| {
@@ -166,58 +198,105 @@ impl UpstreamPool {
             )
         })?;
         let cmd = build_tokio_command(&resolved, &spec.env);
-        let (child, pipe) = TokioChildProcess::builder(cmd)
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|err| {
-                McpError::internal_error(
-                    redactor.redact(&format!("failed to spawn upstream '{server}': {err}")),
-                    None,
-                )
+        let startup_timeout = cfg_startup_timeout.unwrap_or(deps.startup_timeout);
+        let mut stderr_holder: Option<StderrCapture> = None;
+        let startup_result = tokio::time::timeout(startup_timeout, async {
+            let (child, pipe) = TokioChildProcess::builder(cmd)
+                .stderr(Stdio::piped())
+                .max_line_length(MAX_PAYLOAD_BYTES)
+                .process_tree_cleanup(true)
+                .spawn()
+                .map_err(|err| {
+                    McpError::internal_error(
+                        redactor.redact(&format!("failed to spawn upstream '{server}': {err}")),
+                        None,
+                    )
+                })?;
+            let pipe = pipe.ok_or_else(|| {
+                McpError::internal_error(format!("upstream '{server}' has no stderr pipe"), None)
             })?;
-        let pipe = pipe.ok_or_else(|| {
-            McpError::internal_error(format!("upstream '{server}' has no stderr pipe"), None)
-        })?;
-        let stderr = StderrCapture::start(
-            server.to_string(),
-            pipe,
-            redactor.clone(),
-            Arc::clone(&deps.stderr_sink),
-        );
-        let upstream_handler = UpstreamHandler {
-            server_name: server.clone(),
-            store: Arc::clone(&deps.store),
-            drift: deps.drift.clone(),
-            redactor: redactor.clone(),
-            stderr_sink: Arc::clone(&deps.stderr_sink),
-        };
-        let initialized = tokio::select! {
-            res = upstream_handler.serve(child) => res,
-            _ = shutdown_rx.changed() => {
-                return Err(McpError::internal_error("kalari serve is shutting down", None));
+            let stderr = StderrCapture::start(
+                server.to_string(),
+                pipe,
+                redactor.clone(),
+                Arc::clone(&deps.stderr_sink),
+            );
+            stderr_holder = Some(stderr);
+            let upstream_handler = UpstreamHandler {
+                server_name: server.clone(),
+                store: Arc::clone(&deps.store),
+                drift: deps.drift.clone(),
+                redactor: redactor.clone(),
+                stderr_sink: Arc::clone(&deps.stderr_sink),
+            };
+            let initialized = tokio::select! {
+                res = upstream_handler.serve(child) => res,
+                _ = shutdown_rx.changed() => {
+                    return Err(McpError::internal_error("kalari serve is shutting down", None));
+                }
+            };
+            let mut running = match initialized {
+                Ok(running) => running,
+                Err(rmcp::service::ClientInitializeError::ResponseTooLarge { max_line_length }) => {
+                    return Err(blocked(
+                        "ERR_PAYLOAD_TOO_LARGE",
+                        format!(
+                            "upstream '{server}' initialize response exceeded {max_line_length} byte limit"
+                        ),
+                    ));
+                }
+                Err(err) => {
+                    let message =
+                        redactor.redact(&format!("failed to initialize upstream '{server}': {err}"));
+                    let suffix = match stderr_holder.as_ref() {
+                        Some(s) => s.error_suffix().await,
+                        None => String::new(),
+                    };
+                    return Err(McpError::internal_error(format!("{message}{suffix}"), None));
+                }
+            };
+            // Immediately verify live tools/list against approved_tools before returning.
+            match verify_upstream_tools(server, running.peer(), &deps.store, &deps.drift, &redactor)
+                .await
+            {
+                Ok(true) => {
+                    deps.drift.notify_client_list_changed().await;
+                    Ok(running)
+                }
+                Ok(false) => Ok(running),
+                Err(err) => {
+                    running.cancellation_token().cancel();
+                    let _ = running.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+                    Err(err)
+                }
+            }
+        })
+        .await;
+        let (running, stderr) = match startup_result {
+            Ok(Ok(running)) => {
+                let stderr = stderr_holder.ok_or_else(|| {
+                    McpError::internal_error(
+                        format!("upstream '{server}' stderr capture missing"),
+                        None,
+                    )
+                })?;
+                (running, stderr)
+            }
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                let suffix = match stderr_holder {
+                    Some(stderr) => stderr.error_suffix().await,
+                    None => String::new(),
+                };
+                return Err(blocked(
+                    "ERR_SERVER_STARTUP_TIMEOUT",
+                    format!(
+                        "upstream '{server}' failed to start within {}ms{suffix}",
+                        startup_timeout.as_millis()
+                    ),
+                ));
             }
         };
-        let mut running = match initialized {
-            Ok(running) => running,
-            Err(err) => {
-                let message =
-                    redactor.redact(&format!("failed to initialize upstream '{server}': {err}"));
-                let suffix = stderr.error_suffix().await;
-                return Err(McpError::internal_error(format!("{message}{suffix}"), None));
-            }
-        };
-        // Immediately verify live tools/list against approved_tools before returning.
-        match verify_upstream_tools(server, running.peer(), &deps.store, &deps.drift, &redactor)
-            .await
-        {
-            Ok(true) => deps.drift.notify_client_list_changed().await,
-            Ok(false) => {}
-            Err(err) => {
-                running.cancellation_token().cancel();
-                let _ = running.close_with_timeout(SHUTDOWN_TIMEOUT).await;
-                return Err(err);
-            }
-        }
         let client = Arc::new(Upstream {
             client: running,
             redactor,
@@ -304,11 +383,17 @@ impl KalariServer {
             .collect::<Result<Vec<_>, _>>()?;
         let request_states = RequestStateStore::new(state_ttl).map_err(ServerError::Elicitation)?;
         let drift = DriftState::new(catalog, exposed_tools);
+        let session_id = generate_session_id().map_err(ServerError::Elicitation)?;
         Ok(Self {
             deps: SpawnDeps {
                 store,
                 config: Arc::clone(&config),
                 secrets: Arc::new(LockedSecretStore),
+                history: None,
+                project_root: String::new(),
+                session_id,
+                startup_timeout: DEFAULT_SERVER_STARTUP_TIMEOUT,
+                call_timeout: DEFAULT_CALL_TIMEOUT,
                 stderr_sink: process_stderr_sink(),
                 drift,
             },
@@ -326,6 +411,30 @@ impl KalariServer {
     /// that needs a secret fails closed.
     pub fn with_secret_store(mut self, secrets: Arc<dyn SecretStore>) -> Self {
         self.deps.secrets = secrets;
+        self
+    }
+
+    /// Record tool call lifecycle events (`started` -> final outcome) in `history`.
+    pub fn with_history_store(mut self, history: Arc<dyn HistoryStore>) -> Self {
+        self.deps.history = Some(history);
+        self
+    }
+
+    /// Attach the project root recorded on each `activity_events` row.
+    pub fn with_project_root(mut self, project_root: String) -> Self {
+        self.deps.project_root = project_root;
+        self
+    }
+
+    /// Override the startup timeout covering upstream spawn, `initialize`, and `tools/list`.
+    pub fn with_startup_timeout(mut self, timeout: Duration) -> Self {
+        self.deps.startup_timeout = timeout;
+        self
+    }
+
+    /// Override the post-elicitation timeout for a single upstream `tools/call`.
+    pub fn with_call_timeout(mut self, timeout: Duration) -> Self {
+        self.deps.call_timeout = timeout;
         self
     }
 
@@ -657,9 +766,20 @@ impl ServerHandler for KalariServer {
             ));
         }
 
-        let approved = match self.evaluate_permission(entry).await? {
-            Effect::Allow => false,
+        let raw_arg_names = extract_arg_names_json(request.arguments.as_ref());
+        let (approved, decision) = match self.evaluate_permission(entry).await? {
+            Effect::Allow => (false, "allow"),
             Effect::Deny => {
+                record_terminal_event(
+                    self.deps.history.as_ref(),
+                    &self.deps.session_id,
+                    &self.deps.project_root,
+                    entry,
+                    "deny",
+                    ActivityOutcome::Blocked,
+                    "ERR_TOOL_DENIED",
+                )
+                .await;
                 return Err(blocked(
                     "ERR_TOOL_DENIED",
                     format!("'{original_name}' is denied by a permission rule"),
@@ -670,18 +790,58 @@ impl ServerHandler for KalariServer {
                     .protocol_version()
                     .is_some_and(|v| v >= ProtocolVersion::V_2026_07_28);
                 if is_stateless {
-                    if let Some(input_required) =
-                        self.handle_v2026_approval(entry, &request, &context)?
-                    {
-                        return Ok(CallToolResponse::InputRequired(input_required));
+                    match self.handle_v2026_approval(entry, &request, &context) {
+                        Ok(Some(input_required)) => {
+                            return Ok(CallToolResponse::InputRequired(input_required));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            record_terminal_event(
+                                self.deps.history.as_ref(),
+                                &self.deps.session_id,
+                                &self.deps.project_root,
+                                entry,
+                                "ask",
+                                ActivityOutcome::Blocked,
+                                "ERR_APPROVAL_REQUIRED",
+                            )
+                            .await;
+                            return Err(err);
+                        }
                     }
                 } else {
-                    self.request_v2025_approval(entry, request.arguments.as_ref(), &context)
-                        .await?;
+                    if let Err(err) = self
+                        .request_v2025_approval(entry, request.arguments.as_ref(), &context)
+                        .await
+                    {
+                        record_terminal_event(
+                            self.deps.history.as_ref(),
+                            &self.deps.session_id,
+                            &self.deps.project_root,
+                            entry,
+                            "ask",
+                            ActivityOutcome::Blocked,
+                            "ERR_APPROVAL_REQUIRED",
+                        )
+                        .await;
+                        return Err(err);
+                    }
                     // Recheck rules immediately after elicitation resolves, before spawning upstream.
-                    self.recheck_before_dispatch(entry, true).await?;
+                    if let Err(err) = self.recheck_before_dispatch(entry, true).await {
+                        record_terminal_event(
+                            self.deps.history.as_ref(),
+                            &self.deps.session_id,
+                            &self.deps.project_root,
+                            entry,
+                            "ask",
+                            ActivityOutcome::Blocked,
+                            "ERR_TOOL_DENIED",
+                        )
+                        .await;
+                        return Err(err);
+                    }
                 }
-                true
+                (true, "ask")
             }
         };
 
@@ -690,11 +850,96 @@ impl ServerHandler for KalariServer {
             _ = context.ct.cancelled() => {
                 return Err(McpError::invalid_request("request cancelled", None));
             }
-            res = self.pool.get_or_spawn(&entry.server_name, &self.deps) => res?,
+            res = self.pool.get_or_spawn(&entry.server_name, &self.deps) => match res {
+                Ok(upstream) => upstream,
+                Err(err) => {
+                    if err.data.as_ref().and_then(|d| d.get("code")).and_then(|v| v.as_str())
+                        == Some("ERR_SERVER_STARTUP_TIMEOUT")
+                    {
+                        record_terminal_event(
+                            self.deps.history.as_ref(),
+                            &self.deps.session_id,
+                            &self.deps.project_root,
+                            entry,
+                            decision,
+                            ActivityOutcome::Timeout,
+                            "ERR_SERVER_STARTUP_TIMEOUT",
+                        )
+                        .await;
+                    }
+                    return Err(err);
+                }
+            },
         };
         // Starting the upstream can be slow, and the rules or tool hashes may have changed meanwhile.
-        self.recheck_before_dispatch(entry, approved).await?;
+        if let Err(err) = self.recheck_before_dispatch(entry, approved).await {
+            record_terminal_event(
+                self.deps.history.as_ref(),
+                &self.deps.session_id,
+                &self.deps.project_root,
+                entry,
+                decision,
+                ActivityOutcome::Blocked,
+                "ERR_TOOL_DENIED",
+            )
+            .await;
+            return Err(err);
+        }
         if self.is_tool_held(&entry.server_name, &entry.original_tool_name) {
+            record_terminal_event(
+                self.deps.history.as_ref(),
+                &self.deps.session_id,
+                &self.deps.project_root,
+                entry,
+                decision,
+                ActivityOutcome::Blocked,
+                "TOOL_HELD_CHANGED",
+            )
+            .await;
+            return Err(blocked(
+                "TOOL_HELD_CHANGED",
+                format!(
+                    "'{original_name}' is held pending review due to a definition change; run 'kalari review {}'",
+                    entry.server_name
+                ),
+            ));
+        }
+
+        let mutating = entry_is_mutating(entry);
+        // Record the pre-dispatch 'started' row before calling upstream; fail closed for mutating tools.
+        let event_id = record_started_event(
+            self.deps.history.as_ref(),
+            &self.deps.session_id,
+            &self.deps.project_root,
+            entry,
+            decision,
+            raw_arg_names,
+            Some(&upstream.redactor),
+            mutating,
+        )
+        .await?;
+
+        // Recheck rules and held status after the async audit write, immediately before dispatch.
+        if let Err(err) = self.recheck_before_dispatch(entry, approved).await {
+            finish_audit_event(
+                self.deps.history.as_ref(),
+                event_id,
+                ActivityOutcome::Blocked,
+                0,
+                Some("ERR_TOOL_DENIED"),
+            )
+            .await;
+            return Err(err);
+        }
+        if self.is_tool_held(&entry.server_name, &entry.original_tool_name) {
+            finish_audit_event(
+                self.deps.history.as_ref(),
+                event_id,
+                ActivityOutcome::Blocked,
+                0,
+                Some("TOOL_HELD_CHANGED"),
+            )
+            .await;
             return Err(blocked(
                 "TOOL_HELD_CHANGED",
                 format!(
@@ -711,48 +956,161 @@ impl ServerHandler for KalariServer {
 
         let mut shutdown_rx = self.pool.subscribe_shutdown();
         if *shutdown_rx.borrow() {
+            finish_audit_event(
+                self.deps.history.as_ref(),
+                event_id,
+                ActivityOutcome::Cancelled,
+                0,
+                Some("ERR_SHUTDOWN"),
+            )
+            .await;
             return Err(McpError::internal_error(
                 "kalari serve is shutting down",
                 None,
             ));
         }
+        // Start the upstream call timer strictly after elicitation has resolved.
+        let call_started = Instant::now();
+        let call_timeout = self.deps.call_timeout;
         let call_result = tokio::select! {
             biased;
             _ = context.ct.cancelled() => {
+                let latency_ms = call_started.elapsed().as_millis() as i64;
+                finish_audit_event(self.deps.history.as_ref(), event_id, ActivityOutcome::Cancelled, latency_ms, Some("ERR_CANCELLED")).await;
                 return Err(McpError::invalid_request("request cancelled", None));
             }
             _ = shutdown_rx.changed() => {
+                let latency_ms = call_started.elapsed().as_millis() as i64;
+                finish_audit_event(self.deps.history.as_ref(), event_id, ActivityOutcome::Cancelled, latency_ms, Some("ERR_SHUTDOWN")).await;
                 return Err(McpError::internal_error("kalari serve is shutting down", None));
             }
-            res = upstream.client.call_tool_once(upstream_params) => res,
+            res = tokio::time::timeout(call_timeout, upstream.client.call_tool_once(upstream_params)) => res,
         };
+        let latency_ms = call_started.elapsed().as_millis() as i64;
 
         let tool = format!(
             "upstream tool '{}__{}' failed",
             entry.server_name, entry.original_tool_name
         );
+        let warn_suffix = if mutating { MUTATING_WARNING } else { "" };
         match call_result {
-            Ok(resp) => redact_tool_error(&upstream.redactor, resp),
-            Err(ServiceError::McpError(mut mcp_err)) => {
-                mcp_err.message = upstream.redactor.redact(&mcp_err.message).into();
+            Err(_elapsed) => {
+                self.pool.evict_if_same(&entry.server_name, &upstream).await;
+                upstream.client.cancellation_token().cancel();
+                finish_audit_event(
+                    self.deps.history.as_ref(),
+                    event_id,
+                    ActivityOutcome::Timeout,
+                    latency_ms,
+                    Some("ERR_CALL_TIMEOUT"),
+                )
+                .await;
+                let suffix = match Arc::try_unwrap(upstream) {
+                    Ok(mut u) => {
+                        let _ = u.client.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+                        u.stderr.error_suffix().await
+                    }
+                    Err(shared) => shared.stderr.error_suffix().await,
+                };
+                Err(blocked(
+                    "ERR_CALL_TIMEOUT",
+                    format!(
+                        "{tool}: timed out after {}ms{warn_suffix}{suffix}",
+                        call_timeout.as_millis()
+                    ),
+                ))
+            }
+            Ok(Ok(resp)) => {
+                let is_err =
+                    matches!(&resp, CallToolResponse::Complete(r) if r.is_error == Some(true));
+                let outcome = if is_err {
+                    ActivityOutcome::Error
+                } else {
+                    ActivityOutcome::Ok
+                };
+                finish_audit_event(
+                    self.deps.history.as_ref(),
+                    event_id,
+                    outcome,
+                    latency_ms,
+                    None,
+                )
+                .await;
+                redact_tool_error(&upstream.redactor, resp)
+            }
+            Ok(Err(ServiceError::ResponseTooLarge { max_line_length })) => {
+                self.pool.evict_if_same(&entry.server_name, &upstream).await;
+                upstream.client.cancellation_token().cancel();
+                if let Ok(mut u) = Arc::try_unwrap(upstream) {
+                    let _ = u.client.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+                    u.stderr.drain().await;
+                }
+                finish_audit_event(
+                    self.deps.history.as_ref(),
+                    event_id,
+                    ActivityOutcome::Error,
+                    latency_ms,
+                    Some("ERR_PAYLOAD_TOO_LARGE"),
+                )
+                .await;
+                Err(blocked(
+                    "ERR_PAYLOAD_TOO_LARGE",
+                    format!("{tool}: response exceeded {max_line_length} byte limit{warn_suffix}"),
+                ))
+            }
+            Ok(Err(ServiceError::McpError(mut mcp_err))) => {
+                finish_audit_event(
+                    self.deps.history.as_ref(),
+                    event_id,
+                    ActivityOutcome::Error,
+                    latency_ms,
+                    Some("ERR_UPSTREAM"),
+                )
+                .await;
+                mcp_err.message = upstream
+                    .redactor
+                    .redact(&format!("{}{warn_suffix}", mcp_err.message))
+                    .into();
                 if let Some(data) = mcp_err.data.as_mut() {
                     upstream.redactor.redact_value(data);
                 }
                 Err(mcp_err)
             }
-            Err(err @ (ServiceError::TransportClosed | ServiceError::TransportSend(_))) => {
+            Ok(Err(err @ (ServiceError::TransportClosed | ServiceError::TransportSend(_)))) => {
                 // Only evict and cancel when the transport itself broke; per-request
                 // decode/shape errors must not abort unrelated in-flight calls.
                 self.pool.evict_if_same(&entry.server_name, &upstream).await;
                 upstream.client.cancellation_token().cancel();
-                let message = upstream.redactor.redact(&format!("{tool}: {err}"));
+                finish_audit_event(
+                    self.deps.history.as_ref(),
+                    event_id,
+                    ActivityOutcome::Error,
+                    latency_ms,
+                    Some("ERR_TRANSPORT"),
+                )
+                .await;
+                let message = upstream
+                    .redactor
+                    .redact(&format!("{tool}: {err}{warn_suffix}"));
                 let suffix = upstream.stderr.error_suffix().await;
                 Err(McpError::internal_error(format!("{message}{suffix}"), None))
             }
-            Err(err) => Err(McpError::internal_error(
-                upstream.redactor.redact(&format!("{tool}: {err}")),
-                None,
-            )),
+            Ok(Err(err)) => {
+                finish_audit_event(
+                    self.deps.history.as_ref(),
+                    event_id,
+                    ActivityOutcome::Error,
+                    latency_ms,
+                    Some("ERR_UPSTREAM"),
+                )
+                .await;
+                Err(McpError::internal_error(
+                    upstream
+                        .redactor
+                        .redact(&format!("{tool}: {err}{warn_suffix}")),
+                    None,
+                ))
+            }
         }
     }
 }
@@ -785,14 +1143,19 @@ fn secret_error(err: KalariError) -> McpError {
     }
 }
 
-/// Run `KalariServer` on process stdin/stdout until the client closes EOF,
-/// then tear down all pooled upstream child processes.
-pub async fn serve_stdio(
+/// Run `KalariServer` on process stdin/stdout with SQLite audit history
+/// and project root metadata, tearing down all pooled upstream child processes on EOF.
+pub async fn serve_stdio_with_history(
     store: Arc<dyn CatalogStore>,
     config: Arc<dyn ConfigStore>,
     secrets: Arc<dyn SecretStore>,
+    history: Arc<dyn HistoryStore>,
+    project_root: String,
 ) -> Result<(), ServerError> {
-    let server = KalariServer::from_store(store, config)?.with_secret_store(secrets);
+    let server = KalariServer::from_store(store, config)?
+        .with_secret_store(secrets)
+        .with_history_store(history)
+        .with_project_root(project_root);
     let pool = Arc::clone(&server.pool);
     let running = server
         .serve(stdio())

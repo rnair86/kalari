@@ -4,7 +4,7 @@ use kalari_core::{
 use kalari_mcp::MAX_EXPOSED_TOOL_NAME_LEN;
 use kalari_mcp::naming::format_exposed_tool_name;
 use kalari_mcp::server::KalariServer;
-use kalari_storage::{ConfigSource, Database, SqliteCatalogStore};
+use kalari_storage::{ConfigSource, Database, SqliteCatalogStore, SqliteHistoryStore};
 use rmcp::ServiceExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -120,7 +120,8 @@ async fn legacy_2025_lists_without_spawning_lazily_spawns_once_and_routes_trunca
         Arc::new(SqliteCatalogStore::new(db_path.clone())),
         allow_all(&dir),
     )
-    .unwrap();
+    .unwrap()
+    .with_history_store(Arc::new(SqliteHistoryStore::new(db_path.clone())));
     let server_task = tokio::spawn(async move {
         let running = server.serve((server_rx, server_tx)).await.unwrap();
         let _ = running.waiting().await;
@@ -241,7 +242,8 @@ async fn stateless_2026_07_28_supports_discover_list_and_lazy_call() {
         Arc::new(SqliteCatalogStore::new(db_path.clone())),
         allow_all(&dir),
     )
-    .unwrap();
+    .unwrap()
+    .with_history_store(Arc::new(SqliteHistoryStore::new(db_path.clone())));
     let server_task = tokio::spawn(async move {
         let running = server.serve((server_rx, server_tx)).await.unwrap();
         let _ = running.waiting().await;
@@ -342,7 +344,8 @@ async fn evicts_crashed_upstream_and_respawns_on_next_call() {
         Arc::new(SqliteCatalogStore::new(db_path.clone())),
         allow_all(&dir),
     )
-    .unwrap();
+    .unwrap()
+    .with_history_store(Arc::new(SqliteHistoryStore::new(db_path.clone())));
     let server_for_shutdown = server.clone();
     let server_task = tokio::spawn(async move {
         let running = server.serve((server_rx, server_tx)).await.unwrap();
@@ -437,7 +440,8 @@ async fn concurrent_first_calls_spawn_once_and_held_server_returns_invalid_param
         Arc::new(SqliteCatalogStore::new(db_path.clone())),
         allow_all(&dir),
     )
-    .unwrap();
+    .unwrap()
+    .with_history_store(Arc::new(SqliteHistoryStore::new(db_path.clone())));
     let server_for_shutdown = server.clone();
     let server_task = tokio::spawn(async move {
         let running = server.serve((server_rx, server_tx)).await.unwrap();
@@ -597,9 +601,12 @@ async fn upstream_child_does_not_inherit_parent_canary_env() {
     let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
     let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
 
-    let server =
-        KalariServer::from_store(Arc::new(SqliteCatalogStore::new(db_path)), allow_all(&dir))
-            .unwrap();
+    let server = KalariServer::from_store(
+        Arc::new(SqliteCatalogStore::new(db_path.clone())),
+        allow_all(&dir),
+    )
+    .unwrap()
+    .with_history_store(Arc::new(SqliteHistoryStore::new(db_path)));
     let server_for_shutdown = server.clone();
     let server_task = tokio::spawn(async move {
         let running = server.serve((server_rx, server_tx)).await.unwrap();

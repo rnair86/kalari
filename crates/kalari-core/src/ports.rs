@@ -2,6 +2,7 @@
 //! `kalari-storage` (local SQLite and TOML config) or future remote/Enterprise backends.
 
 use crate::config::Config;
+use crate::history::{ActivityEvent, FinishActivityEvent, HistoryQuery, NewActivityEvent};
 use crate::types::{
     ApprovedServerRecord, ApprovedToolRecord, Result, ServerLaunchSpec, ServerName, ToolDefinition,
     ToolReviewRecord,
@@ -41,4 +42,19 @@ pub trait CatalogStore: Send + Sync {
 pub trait ConfigStore: Send + Sync {
     /// Return the current configuration, or an error if the backing store is unreadable or invalid.
     fn current(&self) -> Result<Arc<Config>>;
+}
+
+/// Audit history port for recording tool call lifecycle events and querying history.
+pub trait HistoryStore: Send + Sync {
+    /// Insert a pre-dispatch `started` event and return its `event_id`.
+    fn insert_started(&self, event: &NewActivityEvent) -> Result<i64>;
+
+    /// Update an existing `started` event with its final outcome, latency, and optional error code.
+    fn finish_event(&self, event_id: i64, finish: &FinishActivityEvent) -> Result<()>;
+
+    /// Delete events older than `retention_days` and return the number of removed rows.
+    fn prune_older_than(&self, retention_days: u32) -> Result<usize>;
+
+    /// Return matching activity events ordered oldest-to-newest within the requested tail window.
+    fn query_history(&self, query: &HistoryQuery) -> Result<Vec<ActivityEvent>>;
 }
