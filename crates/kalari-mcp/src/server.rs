@@ -3,6 +3,9 @@
 
 use crate::MAX_PAYLOAD_BYTES;
 use crate::SUPPORTED_PROTOCOL_VERSIONS;
+use crate::audit::{
+    entry_is_mutating, finish_audit_event, generate_session_id, record_started_event,
+};
 use crate::drift::{
     DriftState, UpstreamHandler, find_held_tool_by_exposed_name, refresh_catalog_from_store,
     verify_launch_command, verify_upstream_tools,
@@ -17,10 +20,9 @@ use crate::naming::{CatalogEntry, NamingError, ToolCatalog};
 use crate::redactor::Redactor;
 use crate::stderr::{StderrCapture, StderrSink, process_stderr_sink};
 use kalari_core::{
-    ActivityOutcome, CatalogStore, ConfigStore, Effect, FinishActivityEvent, HistoryStore,
-    KalariError, LockedSecretStore, NewActivityEvent, ResolvedLaunch, SecretStore, ServerName,
-    ToolAnnotations as CoreToolAnnotations, evaluate_rule, extract_arg_names_json, is_mutating,
-    resolve_secrets,
+    ActivityOutcome, CatalogStore, ConfigStore, Effect, HistoryStore, KalariError,
+    LockedSecretStore, ResolvedLaunch, SecretStore, ServerName, evaluate_rule,
+    extract_arg_names_json, resolve_secrets,
 };
 use rmcp::{
     ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
@@ -183,35 +185,37 @@ impl UpstreamPool {
             )
         })?;
         let cmd = build_tokio_command(&resolved, &spec.env);
-        let (child, pipe) = TokioChildProcess::builder(cmd)
-            .stderr(Stdio::piped())
-            .max_line_length(MAX_PAYLOAD_BYTES)
-            .process_tree_cleanup(true)
-            .spawn()
-            .map_err(|err| {
-                McpError::internal_error(
-                    redactor.redact(&format!("failed to spawn upstream '{server}': {err}")),
-                    None,
-                )
-            })?;
-        let pipe = pipe.ok_or_else(|| {
-            McpError::internal_error(format!("upstream '{server}' has no stderr pipe"), None)
-        })?;
-        let stderr = StderrCapture::start(
-            server.to_string(),
-            pipe,
-            redactor.clone(),
-            Arc::clone(&deps.stderr_sink),
-        );
-        let upstream_handler = UpstreamHandler {
-            server_name: server.clone(),
-            store: Arc::clone(&deps.store),
-            drift: deps.drift.clone(),
-            redactor: redactor.clone(),
-            stderr_sink: Arc::clone(&deps.stderr_sink),
-        };
         let startup_timeout = deps.startup_timeout;
+        let mut stderr_holder: Option<StderrCapture> = None;
         let startup_result = tokio::time::timeout(startup_timeout, async {
+            let (child, pipe) = TokioChildProcess::builder(cmd)
+                .stderr(Stdio::piped())
+                .max_line_length(MAX_PAYLOAD_BYTES)
+                .process_tree_cleanup(true)
+                .spawn()
+                .map_err(|err| {
+                    McpError::internal_error(
+                        redactor.redact(&format!("failed to spawn upstream '{server}': {err}")),
+                        None,
+                    )
+                })?;
+            let pipe = pipe.ok_or_else(|| {
+                McpError::internal_error(format!("upstream '{server}' has no stderr pipe"), None)
+            })?;
+            let stderr = StderrCapture::start(
+                server.to_string(),
+                pipe,
+                redactor.clone(),
+                Arc::clone(&deps.stderr_sink),
+            );
+            stderr_holder = Some(stderr);
+            let upstream_handler = UpstreamHandler {
+                server_name: server.clone(),
+                store: Arc::clone(&deps.store),
+                drift: deps.drift.clone(),
+                redactor: redactor.clone(),
+                stderr_sink: Arc::clone(&deps.stderr_sink),
+            };
             let initialized = tokio::select! {
                 res = upstream_handler.serve(child) => res,
                 _ = shutdown_rx.changed() => {
@@ -231,7 +235,10 @@ impl UpstreamPool {
                 Err(err) => {
                     let message =
                         redactor.redact(&format!("failed to initialize upstream '{server}': {err}"));
-                    let suffix = stderr.error_suffix().await;
+                    let suffix = match stderr_holder.as_ref() {
+                        Some(s) => s.error_suffix().await,
+                        None => String::new(),
+                    };
                     return Err(McpError::internal_error(format!("{message}{suffix}"), None));
                 }
             };
@@ -252,14 +259,26 @@ impl UpstreamPool {
             }
         })
         .await;
-        let running = match startup_result {
-            Ok(Ok(running)) => running,
+        let (running, stderr) = match startup_result {
+            Ok(Ok(running)) => {
+                let stderr = stderr_holder.ok_or_else(|| {
+                    McpError::internal_error(
+                        format!("upstream '{server}' stderr capture missing"),
+                        None,
+                    )
+                })?;
+                (running, stderr)
+            }
             Ok(Err(err)) => return Err(err),
             Err(_) => {
+                let suffix = match stderr_holder {
+                    Some(stderr) => stderr.error_suffix().await,
+                    None => String::new(),
+                };
                 return Err(blocked(
                     "ERR_SERVER_STARTUP_TIMEOUT",
                     format!(
-                        "upstream '{server}' failed to start within {}ms",
+                        "upstream '{server}' failed to start within {}ms{suffix}",
                         startup_timeout.as_millis()
                     ),
                 ));
@@ -410,61 +429,6 @@ impl KalariServer {
     pub fn with_stderr_sink(mut self, sink: StderrSink) -> Self {
         self.deps.stderr_sink = sink;
         self
-    }
-
-    async fn record_started_event(
-        &self,
-        entry: &CatalogEntry,
-        decision: &'static str,
-        arg_names_json: String,
-        mutating: bool,
-    ) -> Result<Option<i64>, McpError> {
-        let Some(history) = self.deps.history.clone() else {
-            return Ok(None);
-        };
-        let event = NewActivityEvent {
-            session_id: self.deps.session_id.clone(),
-            project_root: self.deps.project_root.clone(),
-            event_kind: "tool_call".to_string(),
-            server_name: Some(entry.server_name.clone()),
-            capability_name: Some(entry.original_tool_name.clone()),
-            decision: Some(decision.to_string()),
-            arg_names_json: Some(arg_names_json),
-            redacted_args: None,
-        };
-        let result = tokio::task::spawn_blocking(move || history.insert_started(&event))
-            .await
-            .map_err(|err| KalariError::Storage(format!("audit task failed: {err}")))
-            .and_then(|res| res);
-        match result {
-            Ok(id) => Ok(Some(id)),
-            Err(err) if mutating => Err(blocked(
-                "ERR_AUDIT_WRITE_FAILED",
-                format!(
-                    "audit write failed for mutating tool '{}': {err}",
-                    entry.original_name()
-                ),
-            )),
-            Err(_) => Ok(None),
-        }
-    }
-
-    async fn finish_audit_event(
-        &self,
-        event_id: Option<i64>,
-        outcome: ActivityOutcome,
-        latency_ms: i64,
-        error_code: Option<&'static str>,
-    ) {
-        let (Some(id), Some(history)) = (event_id, self.deps.history.clone()) else {
-            return;
-        };
-        let finish = FinishActivityEvent {
-            outcome,
-            latency_ms,
-            error_code: error_code.map(str::to_string),
-        };
-        let _ = tokio::task::spawn_blocking(move || history.finish_event(id, &finish)).await;
     }
 
     async fn evaluate_permission(&self, entry: &CatalogEntry) -> Result<Effect, McpError> {
@@ -839,9 +803,16 @@ impl ServerHandler for KalariServer {
         let mutating = entry_is_mutating(entry);
         let arg_names_json = extract_arg_names_json(request.arguments.as_ref());
         // Record the pre-dispatch 'started' row before calling upstream; fail closed for mutating tools.
-        let event_id = self
-            .record_started_event(entry, decision, arg_names_json, mutating)
-            .await?;
+        let event_id = record_started_event(
+            self.deps.history.as_ref(),
+            &self.deps.session_id,
+            &self.deps.project_root,
+            entry,
+            decision,
+            arg_names_json,
+            mutating,
+        )
+        .await?;
 
         let mut upstream_params = CallToolRequestParams::new(entry.original_tool_name.clone());
         if let Some(args) = request.arguments {
@@ -850,7 +821,8 @@ impl ServerHandler for KalariServer {
 
         let mut shutdown_rx = self.pool.subscribe_shutdown();
         if *shutdown_rx.borrow() {
-            self.finish_audit_event(
+            finish_audit_event(
+                self.deps.history.as_ref(),
                 event_id,
                 ActivityOutcome::Cancelled,
                 0,
@@ -869,12 +841,12 @@ impl ServerHandler for KalariServer {
             biased;
             _ = context.ct.cancelled() => {
                 let latency_ms = call_started.elapsed().as_millis() as i64;
-                self.finish_audit_event(event_id, ActivityOutcome::Cancelled, latency_ms, Some("ERR_CANCELLED")).await;
+                finish_audit_event(self.deps.history.as_ref(), event_id, ActivityOutcome::Cancelled, latency_ms, Some("ERR_CANCELLED")).await;
                 return Err(McpError::invalid_request("request cancelled", None));
             }
             _ = shutdown_rx.changed() => {
                 let latency_ms = call_started.elapsed().as_millis() as i64;
-                self.finish_audit_event(event_id, ActivityOutcome::Cancelled, latency_ms, Some("ERR_SHUTDOWN")).await;
+                finish_audit_event(self.deps.history.as_ref(), event_id, ActivityOutcome::Cancelled, latency_ms, Some("ERR_SHUTDOWN")).await;
                 return Err(McpError::internal_error("kalari serve is shutting down", None));
             }
             res = tokio::time::timeout(call_timeout, upstream.client.call_tool_once(upstream_params)) => res,
@@ -890,17 +862,25 @@ impl ServerHandler for KalariServer {
             Err(_elapsed) => {
                 self.pool.evict_if_same(&entry.server_name, &upstream).await;
                 upstream.client.cancellation_token().cancel();
-                self.finish_audit_event(
+                finish_audit_event(
+                    self.deps.history.as_ref(),
                     event_id,
                     ActivityOutcome::Timeout,
                     latency_ms,
                     Some("ERR_CALL_TIMEOUT"),
                 )
                 .await;
+                let suffix = match Arc::try_unwrap(upstream) {
+                    Ok(mut u) => {
+                        let _ = u.client.close_with_timeout(SHUTDOWN_TIMEOUT).await;
+                        u.stderr.error_suffix().await
+                    }
+                    Err(shared) => shared.stderr.error_suffix().await,
+                };
                 Err(blocked(
                     "ERR_CALL_TIMEOUT",
                     format!(
-                        "{tool}: timed out after {}ms{warn_suffix}",
+                        "{tool}: timed out after {}ms{warn_suffix}{suffix}",
                         call_timeout.as_millis()
                     ),
                 ))
@@ -913,12 +893,19 @@ impl ServerHandler for KalariServer {
                 } else {
                     ActivityOutcome::Ok
                 };
-                self.finish_audit_event(event_id, outcome, latency_ms, None)
-                    .await;
+                finish_audit_event(
+                    self.deps.history.as_ref(),
+                    event_id,
+                    outcome,
+                    latency_ms,
+                    None,
+                )
+                .await;
                 redact_tool_error(&upstream.redactor, resp)
             }
             Ok(Err(ServiceError::ResponseTooLarge { max_line_length })) => {
-                self.finish_audit_event(
+                finish_audit_event(
+                    self.deps.history.as_ref(),
                     event_id,
                     ActivityOutcome::Error,
                     latency_ms,
@@ -931,7 +918,8 @@ impl ServerHandler for KalariServer {
                 ))
             }
             Ok(Err(ServiceError::McpError(mut mcp_err))) => {
-                self.finish_audit_event(
+                finish_audit_event(
+                    self.deps.history.as_ref(),
                     event_id,
                     ActivityOutcome::Error,
                     latency_ms,
@@ -949,7 +937,8 @@ impl ServerHandler for KalariServer {
                 // decode/shape errors must not abort unrelated in-flight calls.
                 self.pool.evict_if_same(&entry.server_name, &upstream).await;
                 upstream.client.cancellation_token().cancel();
-                self.finish_audit_event(
+                finish_audit_event(
+                    self.deps.history.as_ref(),
                     event_id,
                     ActivityOutcome::Error,
                     latency_ms,
@@ -963,7 +952,8 @@ impl ServerHandler for KalariServer {
                 Err(McpError::internal_error(format!("{message}{suffix}"), None))
             }
             Ok(Err(err)) => {
-                self.finish_audit_event(
+                finish_audit_event(
+                    self.deps.history.as_ref(),
                     event_id,
                     ActivityOutcome::Error,
                     latency_ms,
@@ -1007,27 +997,6 @@ fn secret_error(err: KalariError) -> McpError {
         KalariError::KeychainUnavailable(_) => blocked("ERR_KEYCHAIN_UNAVAILABLE", err),
         _ => blocked("ERR_SECRET_UNRESOLVED", err),
     }
-}
-
-fn entry_is_mutating(entry: &CatalogEntry) -> bool {
-    let Some(raw) = entry.annotations_json.as_deref() else {
-        return true;
-    };
-    let Ok(annotations) = serde_json::from_str::<CoreToolAnnotations>(raw) else {
-        return true;
-    };
-    is_mutating(&annotations)
-}
-
-fn generate_session_id() -> Result<String, &'static str> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).map_err(|_| "failed to generate session ID")?;
-    let mut hex = String::with_capacity(32);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok(hex)
 }
 
 /// Run `KalariServer` on process stdin/stdout until the client closes EOF,

@@ -23,7 +23,7 @@ struct Cli {
 enum Commands {
     /// Run per-session Passthrough stdio MCP server.
     Serve {
-        /// Project root path (reserved for audit logging in upcoming slices).
+        /// Project root path recorded in local audit history (defaults to enclosing git root or cwd).
         #[arg(long)]
         project: Option<PathBuf>,
 
@@ -113,6 +113,21 @@ fn resolve_db_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     )
 }
 
+fn resolve_project_root(explicit: Option<PathBuf>) -> String {
+    if let Some(path) = explicit {
+        return path.to_string_lossy().into_owned();
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        return String::new();
+    };
+    for ancestor in cwd.ancestors() {
+        if ancestor.join(".git").exists() {
+            return ancestor.to_string_lossy().into_owned();
+        }
+    }
+    cwd.to_string_lossy().into_owned()
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -144,11 +159,13 @@ async fn main() -> ExitCode {
             };
             let store = Arc::new(SqliteCatalogStore::new(db_path.clone()));
             let history = Arc::new(SqliteHistoryStore::new(db_path));
+            let retention_days = config
+                .current()
+                .map(|c| c.retention_days)
+                .unwrap_or(DEFAULT_RETENTION_DAYS);
             // Startup retention pruning is best-effort so old history never blocks serving.
-            let _ = history.prune_older_than(DEFAULT_RETENTION_DAYS);
-            let project_root = project
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let _ = history.prune_older_than(retention_days);
+            let project_root = resolve_project_root(project);
             if let Err(err) = kalari_mcp::server::serve_stdio_with_history(
                 store,
                 Arc::new(config),

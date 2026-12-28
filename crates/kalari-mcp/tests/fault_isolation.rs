@@ -440,3 +440,152 @@ async fn failed_audit_write_blocks_mutating_call_and_allows_read_only_call() {
     drop(client);
     let _ = server_task.await;
 }
+
+#[tokio::test]
+async fn read_only_call_timeout_omits_mutating_warning() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let mut env = BTreeMap::new();
+    env.insert("FAKE_MCP_HANG_CALL".to_string(), "1".to_string());
+    seed_db(&db_path, "hang-ro", env);
+
+    let store = Arc::new(SqliteCatalogStore::new(db_path));
+    let server = KalariServer::from_store(store, allow_all_config())
+        .unwrap()
+        .with_call_timeout(Duration::from_millis(300));
+    let pool_server = server.clone();
+
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ClientConfig::default().serve(client_io).await.unwrap();
+
+    let err = client
+        .call_tool(
+            CallToolRequestParams::new("hang-ro__echo")
+                .with_arguments(json_args(json!({ "text": "wait" }))),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("ERR_CALL_TIMEOUT"), "got: {msg}");
+    assert!(!msg.contains("may already have run"), "got: {msg}");
+
+    pool_server.shutdown().await;
+    drop(client);
+    let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn delayed_elicitation_longer_than_call_timeout_succeeds() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    seed_db(&db_path, "ask-srv", BTreeMap::new());
+
+    let cfg = Config {
+        permissions: PermissionsConfig {
+            default: Effect::Ask,
+            rules: Vec::new(),
+        },
+        ..Config::default()
+    };
+    let store = Arc::new(SqliteCatalogStore::new(db_path));
+    let server = KalariServer::from_store(store, Arc::new(StaticConfig(Arc::new(cfg))))
+        .unwrap()
+        .with_call_timeout(Duration::from_millis(250));
+    let pool_server = server.clone();
+
+    let (mut writer, server_rx) = tokio::io::duplex(64 * 1024);
+    let (server_tx, reader) = tokio::io::duplex(64 * 1024);
+    let mut reader = BufReader::new(reader);
+    let server_task = tokio::spawn(async move {
+        let running = server.serve((server_rx, server_tx)).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    async fn send_json(w: &mut tokio::io::DuplexStream, msg: &Value) {
+        let line = format!("{msg}\n");
+        w.write_all(line.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+    }
+    async fn recv_json(r: &mut BufReader<tokio::io::DuplexStream>) -> Value {
+        let mut line = String::new();
+        r.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": { "elicitation": { "form": {} } },
+                "clientInfo": { "name": "test", "version": "0.1.0" }
+            }
+        }),
+    )
+    .await;
+    let init_resp = recv_json(&mut reader).await;
+    assert!(init_resp.get("result").is_some(), "init: {init_resp}");
+
+    send_json(
+        &mut writer,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "ask-srv__echo",
+                "arguments": { "text": "approved-late" }
+            }
+        }),
+    )
+    .await;
+
+    let elicit_req = recv_json(&mut reader).await;
+    assert_eq!(
+        elicit_req.get("method").and_then(Value::as_str),
+        Some("elicitation/create"),
+        "expected elicitation/create, got: {elicit_req}"
+    );
+    let elicit_id = elicit_req.get("id").cloned().unwrap();
+
+    // Wait longer than call_timeout (250ms) before approving.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    send_json(
+        &mut writer,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": elicit_id,
+            "result": {
+                "action": "accept",
+                "content": { "decision": "approve" }
+            }
+        }),
+    )
+    .await;
+
+    let call_resp = recv_json(&mut reader).await;
+    assert_eq!(
+        call_resp["result"]["content"][0]["text"].as_str(),
+        Some("approved-late"),
+        "unexpected response: {call_resp}"
+    );
+
+    pool_server.shutdown().await;
+    drop(writer);
+    let _ = server_task.await;
+}
