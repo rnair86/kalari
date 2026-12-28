@@ -140,6 +140,10 @@ fn has_url_password(value: &str) -> bool {
     })
 }
 
+fn is_env_name(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 /// `--api-key` -> `API_KEY`.
 fn account_name(name: &str) -> String {
     name.trim_start_matches('-')
@@ -221,6 +225,16 @@ pub fn migrate_secrets(
             }
         }
         // A single dash can start a password; `--` starts the next flag.
+        // `-e NAME=value`: the whole argument is stored, so the server sees it unchanged.
+        if let Some((name, value)) = arg.split_once('=')
+            && !name.starts_with('-')
+            && is_plaintext(value)
+            && is_env_name(name)
+            && (is_secret_name(name) || is_secret_value(value))
+        {
+            out.args.push(migration.take(name, arg));
+            continue;
+        }
         let value_of_flag = flag_for_this.filter(|_| !arg.starts_with("--"));
         if is_plaintext(arg) && (value_of_flag.is_some() || is_secret_value(arg)) {
             let name = value_of_flag.map_or_else(|| format!("ARG_{}", index + 1), account_name);
@@ -527,6 +541,40 @@ mod tests {
         assert_eq!(
             secrets,
             pairs(&[("demo/AUTH", "ghp_abc123"), ("demo/PASSWORD", "-s3cret")])
+        );
+    }
+
+    #[test]
+    fn migrates_name_value_arguments_as_one_value() {
+        let (out, secrets) = migrate(
+            &[
+                "-e",
+                "GITHUB_TOKEN=abc123",
+                "-e",
+                "TARGET=ghp_abc",
+                "-e",
+                "MODE=fast",
+            ],
+            &[],
+        );
+
+        assert_eq!(
+            out.args,
+            [
+                "-e",
+                "keychain:demo/GITHUB_TOKEN",
+                "-e",
+                "keychain:demo/TARGET",
+                "-e",
+                "MODE=fast"
+            ]
+        );
+        assert_eq!(
+            secrets,
+            pairs(&[
+                ("demo/GITHUB_TOKEN", "GITHUB_TOKEN=abc123"),
+                ("demo/TARGET", "TARGET=ghp_abc"),
+            ])
         );
     }
 

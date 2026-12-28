@@ -139,6 +139,25 @@ async fn a_batch_that_stops_partway_says_what_was_already_added() {
 }
 
 #[tokio::test]
+async fn warns_about_referenced_argument_secrets_and_ignored_settings_only_when_present() {
+    let dir = TempDir::new().unwrap();
+    let store = InMemorySecretStore::default();
+    let noisy =
+        json!({ "command": "x", "args": ["--token", "keychain:demo/TOKEN"], "cwd": "/tmp" });
+    let quiet = json!({ "command": "x", "args": ["--fast"] });
+
+    let noisy = add(&dir, &noisy.to_string(), Some("demo"), "n\n", &store).await;
+    let quiet = add(&dir, &quiet.to_string(), Some("demo"), "n\n", &store).await;
+
+    for expected in ["process list", "are ignored", "cwd"] {
+        assert!(noisy.output.contains(expected), "{}", noisy.output);
+    }
+    for absent in ["process list", "are ignored"] {
+        assert!(!quiet.output.contains(absent), "{}", quiet.output);
+    }
+}
+
+#[tokio::test]
 async fn an_existing_name_needs_an_alias() {
     let dir = TempDir::new().unwrap();
     let store = InMemorySecretStore::default();

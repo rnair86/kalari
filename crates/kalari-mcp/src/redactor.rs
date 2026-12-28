@@ -18,11 +18,15 @@ impl Redactor {
     pub fn new(secrets: &[String]) -> Self {
         let mut patterns = Vec::new();
         for secret in secrets {
-            // A server may log the token without its scheme.
-            if let Some((_, token)) = secret.split_once("Bearer ")
-                && token.chars().count() >= MIN_SECRET_CHARS
-            {
-                patterns.push(token.as_bytes().to_vec());
+            // A server may log the token without its scheme or `NAME=` prefix.
+            let assigned = secret.split_once('=').filter(|(name, _)| {
+                name.bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            });
+            for (_, part) in secret.split_once("Bearer ").into_iter().chain(assigned) {
+                if part.chars().count() >= MIN_SECRET_CHARS {
+                    patterns.push(part.as_bytes().to_vec());
+                }
             }
             let escaped = Value::from(secret.as_str()).to_string();
             let escaped = &escaped[1..escaped.len() - 1];
@@ -166,6 +170,15 @@ impl LineRedactor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacts_the_secret_part_of_a_scheme_or_assignment_on_its_own() {
+        let redactor = Redactor::new(&[
+            "Bearer tok-12345".to_string(),
+            "GITHUB_TOKEN=abc123".to_string(),
+        ]);
+        assert!(!redactor.redact("got tok-12345 and abc123").contains("123"));
+    }
     use serde_json::json;
 
     fn redactor(secrets: &[&str]) -> Redactor {
