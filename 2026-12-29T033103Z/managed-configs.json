@@ -38,8 +38,8 @@
         "proof-claude/API_KEY",
         "proof-claude/TOKEN"
       ],
-      "backup_path": "<proof-temp>\\state\\backups\\claude-code-2ceb97905b7e.json",
-      "synced_sha256": "f6477973d5e81f992b8d81fd3d4e854f2db8e61384a7690ea993b1ca1b4ff9c7"
+      "backup_path": "<proof-temp>\\state\\backups\\claude-code-d4a045b71b02.json",
+      "synced_sha256": "47616df82e29008748ca46a22827a0d185563c7b6ddcfcc5ad68d152b5f14369"
     },
     {
       "project_root": "<proof-temp>\\project",
@@ -79,8 +79,8 @@
         "proof-opencode/API_KEY",
         "proof-opencode/API_KEY_2"
       ],
-      "backup_path": "<proof-temp>\\state\\backups\\opencode-869c13926514.json",
-      "synced_sha256": "6bb8a259890db1e5bb1a6d5cce890c98d4a59bee6b3b874cf34bc425e1b2bf09"
+      "backup_path": "<proof-temp>\\state\\backups\\opencode-bb253d7504ad.json",
+      "synced_sha256": "d09fb5384251d9e0d1b7e572953888f29fa6d722a2523006188b9e834e6da64a"
     }
   ]
 }

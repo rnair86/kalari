@@ -1,5 +1,5 @@
 Connect claude-code: <proof-temp>\project\.mcp.json
-Scrubbed backup: <proof-temp>\state\backups\claude-code-2ceb97905b7e.json
+Scrubbed backup: <proof-temp>\state\backups\claude-code-d4a045b71b02.json
 --- existing servers (secrets scrubbed)
 - proof-claude: {
   "args": [

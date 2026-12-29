@@ -1,5 +1,5 @@
 Connect opencode: <proof-temp>\project\opencode.json
-Scrubbed backup: <proof-temp>\state\backups\opencode-869c13926514.json
+Scrubbed backup: <proof-temp>\state\backups\opencode-bb253d7504ad.json
 --- existing servers (secrets scrubbed)
 - proof-opencode: {
   "command": [
