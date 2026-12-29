@@ -1,0 +1,27 @@
+name: Rerun Unstarted macOS Jobs
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  actions: write
+
+jobs:
+  rerun:
+    if: github.event.workflow_run.conclusion == 'cancelled' && github.event.workflow_run.run_attempt < 3
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs?per_page=100")
+          unstarted_macos=$(echo "$jobs" | jq '[.jobs[] | select((.name | startswith("macos")) and .conclusion == "cancelled" and (.steps | length) == 0)] | length')
+          real_failures=$(echo "$jobs" | jq '[.jobs[] | select(.conclusion == "failure")] | length')
+          echo "unstarted_macos=$unstarted_macos real_failures=$real_failures"
+          if [ "$unstarted_macos" -gt 0 ] && [ "$real_failures" -eq 0 ]; then
+            gh run rerun "$RUN_ID" --failed
+          fi
