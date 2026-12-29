@@ -1181,7 +1181,7 @@ fn secret_error(err: KalariError) -> McpError {
     }
 }
 
-/// Startup context for `serve_stdio_with_history_with_options`.
+/// Startup context for `serve_stdio_with_history`.
 pub struct ServeOptions {
     pub project_root: String,
     /// Warnings emitted to stderr before serving (for example, direct server

@@ -3,11 +3,12 @@ use kalari_cli::adapters::{
 };
 use kalari_cli::cmd_connect::{run_connect, run_disconnect};
 use kalari_cli::cmd_doctor::{DoctorRequest, run_doctor};
-use kalari_core::{InMemorySecretStore, LockedSecretStore, SecretRef, SecretStore};
+use kalari_core::{InMemorySecretStore, KalariError, LockedSecretStore, SecretRef, SecretStore};
 use serde_json::{Value, json};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use tempfile::TempDir;
 
 const CANARY_ENV: &str = "canary-env-secret-9f2c1d";
@@ -766,6 +767,13 @@ fn connect_stores_plaintext_secrets_in_keychain_and_restores_with_opt_in_refill(
     let store = InMemorySecretStore::default();
 
     let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", false, "n\n", &store);
+    assert!(result.is_err());
+    assert!(output.contains("Keychain entries"), "{output}");
+    assert!(output.contains("keychain:demo/API_KEY"), "{output}");
+    assert_eq!(stored(&store, "demo/API_KEY"), None);
+
+    let (result, output) =
         run_connect_with_store(&project, &state, "claude-code", true, "", &store);
     result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
     assert_eq!(stored(&store, "demo/API_KEY").as_deref(), Some(CANARY_ENV));
@@ -784,6 +792,29 @@ fn connect_stores_plaintext_secrets_in_keychain_and_restores_with_opt_in_refill(
         restored["mcpServers"]["demo"]["args"],
         json!([format!("--token={CANARY_ARG}")])
     );
+}
+
+#[test]
+fn connect_refuses_to_overwrite_existing_keychain_secret_before_writing_config() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_claude_config(&project);
+    let config_path = project.path().join(".mcp.json");
+    let original = std::fs::read_to_string(&config_path).unwrap();
+    let store = store_with(&[("demo/API_KEY", "different-existing-secret")]);
+
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    let error = result.unwrap_err();
+    assert!(error.contains("refusing to overwrite"), "{error}\n{output}");
+    assert_eq!(
+        stored(&store, "demo/API_KEY").as_deref(),
+        Some("different-existing-secret")
+    );
+    assert_eq!(stored(&store, "demo/TOKEN"), None);
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+    assert!(!sidecar_path(&state).exists());
 }
 
 #[test]
@@ -829,6 +860,9 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
                 "command": "demo-server",
                 "args": [
                     "--header=Bearer ${TOKEN}",
+                    "--header",
+                    "Authorization: Bearer ${TOKEN}",
+                    "--token=prefix-${VAR}",
                     "--config={file:./config.json}",
                     "--data=${DATA:-fallback}",
                     "--token=${API_TOKEN}"
@@ -837,6 +871,9 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
                     "API_KEY": "${API_KEY}",
                     "CONFIG": "{env:CONFIG}",
                     "SECRET_FILE": "{file:./secret.txt}",
+                    "AUTHORIZATION": "Authorization: Bearer ${TOKEN}",
+                    "AUTH_HEADER": "Bearer ${TOKEN}",
+                    "DATABASE_URL": "postgres://${USER}:${PASS}@host/db",
                     "LEGACY": "keychain:demo/EXISTING",
                     "MODE": "fast"
                 }
@@ -866,6 +903,8 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
                         "API_KEY": "${API_KEY}",
                         "URL": "{env:API_URL}",
                         "TOKEN_FILE": "{file:./token.txt}",
+                        "AUTH_HEADER": "Bearer ${TOKEN}",
+                        "DATABASE_URL": "postgres://${USER}:${PASS}@host/db",
                         "LEGACY": "keychain:demo/EXISTING",
                         "MODE": "fast"
                     }
@@ -897,7 +936,11 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
         "${API_KEY}",
         "{env:CONFIG}",
         "{file:./secret.txt}",
+        "Authorization: Bearer ${TOKEN}",
+        "Bearer ${TOKEN}",
+        "postgres://${USER}:${PASS}@host/db",
         "--header=Bearer ${TOKEN}",
+        "--token=prefix-${VAR}",
         "--config={file:./config.json}",
         "${DATA:-fallback}",
         "${API_TOKEN}",
@@ -907,6 +950,8 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
         "{env:MCP_API_KEY}",
         "{env:API_URL}",
         "{file:./token.txt}",
+        "Bearer ${TOKEN}",
+        "postgres://${USER}:${PASS}@host/db",
         "--config={file:./config.json}",
         "${DATA:-fallback}",
         "${API_KEY}",
@@ -934,6 +979,7 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
         assert!(!backup.contains("keychain:demo/API_KEY"), "{backup}");
     }
 
+    // Connect stored secret-srv/API_KEY; restore refills it from the same test store.
     let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "y\n");
     result.unwrap_or_else(|err| panic!("disconnect claude failed: {err}\n{output}"));
     let restored_claude: Value =
@@ -1081,4 +1127,110 @@ fn doctor_does_not_report_bypass_ok_when_a_config_cannot_be_parsed() {
     assert!(!text.contains("Bypass check: ok"), "{text}");
     assert!(text.contains("could not check configs"), "{text}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+}
+
+#[test]
+fn hand_edited_restore_preserves_a_user_replaced_original_named_server_without_duplicates() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let original = json!({
+        "mcpServers": {
+            "demo": { "type": "stdio", "command": "demo-server", "env": { "API_KEY": CANARY_ENV } },
+            "other": { "type": "stdio", "command": "other-server" }
+        }
+    });
+    std::fs::write(
+        project.path().join(".mcp.json"),
+        serde_json::to_string_pretty(&original).unwrap(),
+    )
+    .unwrap();
+    let store = InMemorySecretStore::default();
+    let (result, _) = run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap();
+
+    let path = project.path().join(".mcp.json");
+    let mut edited: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    edited["mcpServers"]["demo"] = json!({
+        "type": "stdio",
+        "command": "user-demo",
+        "env": { "CUSTOM": "kept" }
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&edited).unwrap()).unwrap();
+
+    let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "n\n");
+    result.unwrap_or_else(|err| panic!("disconnect failed: {err}\n{output}"));
+    let restored_text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        restored_text.matches("\"demo\"").count(),
+        1,
+        "{restored_text}"
+    );
+    let restored: Value = serde_json::from_str(&restored_text).unwrap();
+    assert_eq!(restored["mcpServers"]["demo"]["command"], "user-demo");
+    assert_eq!(restored["mcpServers"]["demo"]["env"]["CUSTOM"], "kept");
+    assert_eq!(restored["mcpServers"]["other"]["command"], "other-server");
+}
+
+struct FailOnSecondSet {
+    inner: InMemorySecretStore,
+    sets: Mutex<usize>,
+}
+
+impl SecretStore for FailOnSecondSet {
+    fn get(&self, reference: &SecretRef) -> kalari_core::Result<Option<String>> {
+        self.inner.get(reference)
+    }
+
+    fn set(&self, reference: &SecretRef, value: &str) -> kalari_core::Result<()> {
+        let mut count = self.sets.lock().unwrap();
+        *count += 1;
+        if *count == 2 {
+            return Err(KalariError::KeychainUnavailable(
+                "simulated second keychain write failure".to_string(),
+            ));
+        }
+        drop(count);
+        self.inner.set(reference, value)
+    }
+
+    fn delete(&self, reference: &SecretRef) -> kalari_core::Result<()> {
+        self.inner.delete(reference)
+    }
+}
+
+#[test]
+fn connect_rolls_back_partial_keychain_writes_when_a_later_write_fails() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_claude_config(&project);
+    let config_path = project.path().join(".mcp.json");
+    let original = std::fs::read_to_string(&config_path).unwrap();
+    let store = FailOnSecondSet {
+        inner: InMemorySecretStore::default(),
+        sets: Mutex::new(0),
+    };
+
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    let error = result.unwrap_err();
+    assert!(error.contains("simulated"), "{error}\n{output}");
+    for account in ["demo/API_KEY", "demo/TOKEN"] {
+        let reference = SecretRef::parse(&format!("keychain:{account}"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.get(&reference).unwrap(),
+            None,
+            "{account} not rolled back"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+    assert!(!sidecar_path(&state).exists());
+    let backups = state.join("backups");
+    assert!(
+        !backups.exists() || std::fs::read_dir(&backups).unwrap().next().is_none(),
+        "no backup should remain after rollback"
+    );
 }

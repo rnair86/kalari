@@ -1,0 +1,184 @@
+//! Secret detection and scrubbing helpers for agent server definitions.
+
+use kalari_core::{SecretRef, ServerLaunchSpec, ServerName, migrate_secrets};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// The server name used for scrub keychain accounts; falls back to a
+/// deterministic safe name for keys that are not valid Kalari server names.
+pub(super) fn scrub_server_name(key: &str) -> ServerName {
+    if let Ok(name) = ServerName::parse(key) {
+        return name;
+    }
+    let mut sanitized: String = key
+        .chars()
+        .map(|ch| {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '-' {
+                lower
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        sanitized = "server".to_string();
+    }
+    ServerName::parse(sanitized).unwrap_or_else(|_| ServerName::parse("server").unwrap())
+}
+
+fn is_brace_placeholder(value: &str) -> bool {
+    let Some(inner) = value
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    if inner.contains("${") || inner.contains('}') {
+        return false;
+    }
+    let name = inner.split_once(":-").map_or(inner, |(name, _)| name);
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn is_template_placeholder(value: &str) -> bool {
+    match value
+        .strip_prefix("{env:")
+        .or_else(|| value.strip_prefix("{file:"))
+    {
+        Some(rest) => {
+            rest.len() > 1 && rest.ends_with('}') && !rest[..rest.len() - 1].contains('}')
+        }
+        None => false,
+    }
+}
+
+fn is_expansion_template(value: &str) -> bool {
+    let mut rest = value;
+    let mut found = false;
+    while let Some(start) = rest.find("${") {
+        let after = &rest[start..];
+        let Some(end) = after.find('}') else {
+            return false;
+        };
+        if !is_brace_placeholder(&after[..=end]) {
+            return false;
+        }
+        found = true;
+        rest = &after[end + 1..];
+    }
+    found
+}
+
+fn is_placeholder(value: &str) -> bool {
+    if value.starts_with("keychain:")
+        || is_template_placeholder(value)
+        || is_expansion_template(value)
+    {
+        return true;
+    }
+    if let Some((flag, rest)) = value.split_once('=')
+        && flag.starts_with('-')
+    {
+        return is_template_placeholder(rest);
+    }
+    false
+}
+
+/// Replace detected secrets in a launch spec with `keychain:` markers while
+/// leaving variable placeholders and existing references untouched.
+pub(super) fn scrub_launch_spec(
+    server: &ServerName,
+    spec: &ServerLaunchSpec,
+) -> (ServerLaunchSpec, Vec<(SecretRef, String)>) {
+    let (mut scrubbed, secrets) = migrate_secrets(server, spec);
+    for (key, original) in &spec.env {
+        if is_placeholder(original) {
+            scrubbed.env.insert(key.clone(), original.clone());
+        }
+    }
+    for (index, original) in spec.args.iter().enumerate() {
+        if is_placeholder(original) && index < scrubbed.args.len() {
+            scrubbed.args[index] = original.clone();
+        }
+    }
+    let secrets = secrets
+        .into_iter()
+        .filter(|(_, value)| !is_placeholder(value))
+        .collect();
+    (scrubbed, secrets)
+}
+
+pub(super) fn scrub_env_map(
+    server: &ServerName,
+    env: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Vec<(SecretRef, String)>) {
+    let spec = ServerLaunchSpec {
+        command: String::new(),
+        args: Vec::new(),
+        env: env.clone(),
+    };
+    let (scrubbed, secrets) = scrub_launch_spec(server, &spec);
+    (scrubbed.env, secrets)
+}
+
+pub(super) fn map_strings_to_btree(
+    value: Option<&Value>,
+    field: &str,
+    key: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    let Some(value) = value else {
+        return Ok(out);
+    };
+    let Some(map) = value.as_object() else {
+        return Err(format!(
+            "server '{key}': '{field}' must be an object of strings"
+        ));
+    };
+    for (name, item) in map {
+        let Some(text) = item.as_str() else {
+            return Err(format!(
+                "server '{key}': '{field}' must be an object of strings"
+            ));
+        };
+        out.insert(name.clone(), text.to_string());
+    }
+    Ok(out)
+}
+
+pub(super) fn btreemap_to_json(map: &BTreeMap<String, String>) -> Value {
+    Value::Object(
+        map.iter()
+            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+            .collect(),
+    )
+}
+
+pub(super) fn vector_strings(
+    value: Option<&Value>,
+    field: &str,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(format!(
+            "server '{key}': '{field}' must be a list of strings"
+        ));
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("server '{key}': '{field}' must be a list of strings"))
+        })
+        .collect()
+}
