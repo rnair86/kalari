@@ -452,3 +452,104 @@ fn connect_rejects_when_another_opencode_project_config_defines_servers() {
     assert_eq!(std::fs::read_to_string(&root_file).unwrap(), root_text);
     assert!(!sidecar_path(&state).exists());
 }
+
+struct SlowConfirm {
+    inner: Cursor<Vec<u8>>,
+    delay: std::time::Duration,
+    slept: bool,
+}
+
+impl SlowConfirm {
+    fn new(delay_ms: u64) -> Self {
+        Self {
+            inner: Cursor::new(b"y\n".to_vec()),
+            delay: std::time::Duration::from_millis(delay_ms),
+            slept: false,
+        }
+    }
+}
+
+impl Read for SlowConfirm {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buf)
+    }
+}
+
+impl BufRead for SlowConfirm {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        self.inner.consume(amt);
+    }
+
+    fn read_line(&mut self, buf: &mut String) -> std::io::Result<usize> {
+        if !self.slept {
+            std::thread::sleep(self.delay);
+            self.slept = true;
+        }
+        self.inner.read_line(buf)
+    }
+}
+
+#[test]
+fn concurrent_connects_preserve_all_four_sidecar_entries() {
+    use std::sync::{Arc, Barrier};
+
+    let state_temp = TempDir::new().unwrap();
+    let state = state_temp.path().to_path_buf();
+    let barrier = Arc::new(Barrier::new(4));
+
+    let projects: Vec<TempDir> = (0..4)
+        .map(|_| {
+            let project = TempDir::new().unwrap();
+            write_claude_config(&project);
+            project
+        })
+        .collect();
+    let expected_roots: Vec<String> = projects
+        .iter()
+        .map(|p| p.path().to_string_lossy().into_owned())
+        .collect();
+
+    let handles: Vec<_> = projects
+        .iter()
+        .map(|project| {
+            let project_root = project.path().to_path_buf();
+            let state = state.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || -> Result<(), String> {
+                let db = state.join("kalari.db");
+                let exe = exe();
+                let store = InMemorySecretStore::default();
+                let request = ConnectRequest {
+                    project_root: &project_root,
+                    state_dir: &state,
+                    db_path: &db,
+                    exe: &exe,
+                    store: &store,
+                    assume_yes: false,
+                };
+                let mut input = SlowConfirm::new(200);
+                let mut output = Vec::new();
+                barrier.wait();
+                run_connect("claude-code", &request, &mut input, &mut output)
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("thread panicked").unwrap();
+    }
+
+    let sidecar = read_sidecar(&state);
+    let entries = sidecar["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 4, "{sidecar}");
+    for root in &expected_roots {
+        assert!(
+            entries.iter().any(|entry| entry["project_root"] == *root),
+            "missing sidecar entry for {root}: {sidecar}"
+        );
+    }
+}

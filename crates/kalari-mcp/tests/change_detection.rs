@@ -990,3 +990,113 @@ async fn notification_tools_list_error_redacts_secret_and_stays_held_after_refre
     drop(w);
     let _ = handle.await;
 }
+
+async fn call_echo_with_approved_hash(approved_hash: &str) -> Value {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let config_path = dir.path().join("config.toml");
+    let marker_path = dir.path().join("spawns.log");
+    seed_server(&db_path, &marker_path, &[], false);
+    std::fs::write(
+        &config_path,
+        "version = 1\n[permissions]\ndefault = \"allow\"",
+    )
+    .unwrap();
+
+    Database::open(&db_path)
+        .unwrap()
+        .connection()
+        .execute(
+            "UPDATE approved_tools SET canonical_hash = ?1 WHERE server_name = 'demo' AND tool_name = 'echo'",
+            [approved_hash],
+        )
+        .unwrap();
+
+    let secrets = Arc::new(CountingSecretStore {
+        reads: Arc::new(AtomicUsize::new(0)),
+        value: String::new(),
+    });
+    let (mut w, mut r, handle) = start_session(&db_path, &config_path, secrets).await;
+
+    send_json(
+        &mut w,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "demo__echo", "arguments": { "text": "ok" } }
+        }),
+    )
+    .await;
+    let (resp, _) = recv_response(&mut r, 2).await;
+
+    drop(w);
+    let _ = handle.await;
+    resp
+}
+
+#[tokio::test]
+async fn schema_only_drift_blocks_call_with_tool_held_changed() {
+    let altered_schema = json!({
+        "type": "object",
+        "properties": {
+            "text": { "type": "string" },
+            "extra": { "type": "string" }
+        },
+        "required": ["text"]
+    });
+    let ann = echo_annotations();
+    let hash = tool_canonical_hash(
+        "echo",
+        Some("Echoes input text back to the caller."),
+        Some(&altered_schema),
+        Some(&ann),
+    );
+
+    let resp = call_echo_with_approved_hash(&hash).await;
+    assert_eq!(resp["error"]["code"], -32600, "{resp}");
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("TOOL_HELD_CHANGED"),
+        "expected TOOL_HELD_CHANGED, got {resp}"
+    );
+}
+
+#[tokio::test]
+async fn annotations_only_drift_blocks_call_with_tool_held_changed() {
+    let schema = echo_schema();
+    let altered_ann = json!({ "readOnlyHint": false, "destructiveHint": false });
+    let hash = tool_canonical_hash(
+        "echo",
+        Some("Echoes input text back to the caller."),
+        Some(&schema),
+        Some(&altered_ann),
+    );
+
+    let resp = call_echo_with_approved_hash(&hash).await;
+    assert_eq!(resp["error"]["code"], -32600, "{resp}");
+    assert!(
+        resp["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("TOOL_HELD_CHANGED"),
+        "expected TOOL_HELD_CHANGED, got {resp}"
+    );
+}
+
+#[tokio::test]
+async fn unchanged_approved_hash_allows_call_control() {
+    let schema = echo_schema();
+    let ann = echo_annotations();
+    let hash = tool_canonical_hash(
+        "echo",
+        Some("Echoes input text back to the caller."),
+        Some(&schema),
+        Some(&ann),
+    );
+
+    let resp = call_echo_with_approved_hash(&hash).await;
+    assert_eq!(resp["result"]["content"][0]["text"], "ok", "{resp}");
+}

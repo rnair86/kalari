@@ -1,8 +1,8 @@
 //! Keychain injection, fail-closed lookup, and canary leak sweep through the MCP surface.
 
 use kalari_core::{
-    InMemorySecretStore, LockedSecretStore, SecretRef, SecretStore, ServerLaunchSpec,
-    launch_command_hash, tool_canonical_hash,
+    ActivityOutcome, HistoryQuery, HistoryStore, InMemorySecretStore, LockedSecretStore, SecretRef,
+    SecretStore, ServerLaunchSpec, launch_command_hash, tool_canonical_hash,
 };
 use kalari_mcp::server::KalariServer;
 use kalari_storage::{ConfigSource, Database, SqliteCatalogStore, SqliteHistoryStore};
@@ -276,4 +276,58 @@ async fn upstream_error_responses_are_redacted() {
     assert_redacted(&crash);
     let stderr = h.stderr_containing("crashing with key").await;
     assert!(!stderr.contains(CANARY), "canary leaked: {stderr}");
+}
+
+#[tokio::test]
+async fn history_and_database_bytes_never_contain_leaked_canary() {
+    let mut h = Harness::start(store(), &[], &[]).await;
+
+    let protocol_error = h.call("leak", json!({ "mode": "error" })).await;
+    assert!(protocol_error["error"].is_object(), "{protocol_error}");
+    assert_redacted(&protocol_error);
+
+    let tool_error = h.call("leak", json!({ "mode": "result" })).await;
+    assert_eq!(tool_error["result"]["isError"], true);
+    assert_redacted(&tool_error);
+
+    let crash = h.call("leak", json!({ "mode": "crash" })).await;
+    assert!(crash["error"].is_object(), "{crash}");
+    assert_redacted(&crash);
+    let stderr = h.stderr_containing("crashing with key").await;
+    assert!(!stderr.contains(CANARY), "canary leaked: {stderr}");
+
+    let db_path = h.dir.path().join("kalari.db");
+    let history = SqliteHistoryStore::new(db_path.clone());
+    let records = history
+        .query_history(&HistoryQuery {
+            tail: None,
+            server: None,
+        })
+        .unwrap();
+    assert_eq!(records.len(), 3, "expected 3 history records: {records:?}");
+    for record in &records {
+        assert_ne!(
+            record.outcome,
+            ActivityOutcome::Started,
+            "history record left in started state: {record:?}"
+        );
+    }
+    let rendered = format!("{records:?}");
+    assert!(
+        !rendered.contains(CANARY),
+        "canary leaked in history records: {rendered}"
+    );
+
+    let needle = CANARY.as_bytes();
+    for path in [db_path.clone(), h.dir.path().join("kalari.db-wal")] {
+        if !path.exists() {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !bytes.windows(needle.len()).any(|window| window == needle),
+            "canary bytes found in {}",
+            path.display()
+        );
+    }
 }
