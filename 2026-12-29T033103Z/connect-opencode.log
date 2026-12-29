@@ -1,0 +1,32 @@
+Connect opencode: <proof-temp>\project\opencode.json
+Scrubbed backup: <proof-temp>\state\backups\opencode-869c13926514.json
+--- existing servers (secrets scrubbed)
+- proof-opencode: {
+  "command": [
+    "demo-server",
+    "--api-key",
+    "keychain:proof-opencode/API_KEY_2"
+  ],
+  "environment": {
+    "API_KEY": "keychain:proof-opencode/API_KEY",
+    "MODE": "fast"
+  },
+  "type": "local"
+}
+Keychain entries (written only if missing; existing entries are never overwritten):
+  + keychain:proof-opencode/API_KEY
+  + keychain:proof-opencode/API_KEY_2
++++ proposed
++ kalari: {
+  "command": [
+    "<worktree>\\target\\debug\\kalari.exe",
+    "serve",
+    "--project",
+    "<proof-temp>\\project",
+    "--db",
+    "<proof-temp>\\state\\kalari.db"
+  ],
+  "type": "local"
+}
+Connected opencode: <proof-temp>\project\opencode.json now starts 'kalari serve --project <proof-temp>\project'.
+

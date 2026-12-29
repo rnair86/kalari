@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "apm-added": {
+      "type": "stdio",
+      "command": "apm-server",
+      "args": [
+        "serve"
+      ]
+    },
+    "manual": {
+      "type": "stdio",
+      "command": "manual-server"
+    },
+    "proof-claude": {
+      "args": [""],
+      "command": "demo-server",
+      "env": {
+        "API_KEY": "",
+        "MODE": "fast"
+      },
+      "type": "stdio"
+    }
+  },
+  "otherSetting": true,
+  "userEdit": {
+    "keep": true
+  }
+}

@@ -1,0 +1,3 @@
+kalari serve: warning: bypassing direct MCP server 'apm-added' in claude-code project config '<proof-temp>\project\.mcp.json'; direct entries bypass Kalari's rules and history
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"kalari","version":"0.1.0"}}}
+

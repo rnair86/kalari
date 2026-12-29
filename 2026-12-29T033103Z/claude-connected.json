@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "kalari": {
+      "args": ["serve", "--project", "<proof-temp>\\project", "--db", "<proof-temp>\\state\\kalari.db"],
+      "command": "<worktree>\\target\\debug\\kalari.exe",
+      "type": "stdio"
+    }
+  },
+  "otherSetting": true
+}

@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "proof-claude": {
+      "args": ["keychain:proof-claude/TOKEN"],
+      "command": "demo-server",
+      "env": {
+        "API_KEY": "keychain:proof-claude/API_KEY",
+        "MODE": "fast"
+      },
+      "type": "stdio"
+    }
+  },
+  "otherSetting": true
+}

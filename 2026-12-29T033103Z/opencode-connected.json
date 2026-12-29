@@ -1,0 +1,12 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "kalari": {
+        "command": ["<worktree>\\target\\debug\\kalari.exe", "serve", "--project", "<proof-temp>\\project", "--db", "<proof-temp>\\state\\kalari.db"],
+        "type": "local"
+      }
+    }
+  },
+  "theme": "dark"
+}

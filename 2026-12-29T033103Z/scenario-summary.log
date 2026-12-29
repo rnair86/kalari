@@ -1,0 +1,8 @@
+AC1 connect claude-code: PASS
+AC1 connect opencode: PASS
+AC1 secret-scrubbed backups + sidecar canary scan: PASS
+AC2 doctor bypass flag without edit: PASS
+AC2 serve bypass warning without edit (exit 0): PASS
+AC3 hand-edited claude restore preserves edits and restores originals: PASS
+AC3 opencode restore: PASS
+temp state retained at: <proof-temp>

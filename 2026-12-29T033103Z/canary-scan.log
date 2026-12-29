@@ -1,0 +1,4 @@
+canary 'PROOF_CANARY_ENV_9f2c1d7a' present=False
+canary 'PROOF_CANARY_ARG_7a4b3e11' present=False
+canary 'PROOF_CANARY_OPENCODE_55c0e9' present=False
+canaries scanned in: <proof-temp>\project\.mcp.json, <proof-temp>\project\opencode.json, <proof-temp>\state\managed-configs.json, <proof-temp>\state\backups\claude-code-2ceb97905b7e.json, <proof-temp>\state\backups\opencode-869c13926514.json

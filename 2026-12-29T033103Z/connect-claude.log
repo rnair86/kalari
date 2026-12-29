@@ -1,0 +1,31 @@
+Connect claude-code: <proof-temp>\project\.mcp.json
+Scrubbed backup: <proof-temp>\state\backups\claude-code-2ceb97905b7e.json
+--- existing servers (secrets scrubbed)
+- proof-claude: {
+  "args": [
+    "keychain:proof-claude/TOKEN"
+  ],
+  "command": "demo-server",
+  "env": {
+    "API_KEY": "keychain:proof-claude/API_KEY",
+    "MODE": "fast"
+  },
+  "type": "stdio"
+}
+Keychain entries (written only if missing; existing entries are never overwritten):
+  + keychain:proof-claude/API_KEY
+  + keychain:proof-claude/TOKEN
++++ proposed
++ kalari: {
+  "args": [
+    "serve",
+    "--project",
+    "<proof-temp>\\project",
+    "--db",
+    "<proof-temp>\\state\\kalari.db"
+  ],
+  "command": "<worktree>\\target\\debug\\kalari.exe",
+  "type": "stdio"
+}
+Connected claude-code: <proof-temp>\project\.mcp.json now starts 'kalari serve --project <proof-temp>\project'.
+

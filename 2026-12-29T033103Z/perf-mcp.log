@@ -1,0 +1,12 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.50s
+     Running tests\perf_budget.rs (target\debug\build\kalari-mcp/92b63987924efa5d\out\perf_budget-92b63987924efa5d.exe)
+
+running 2 tests
+real kalari serve boot initialize+tools/list runs: 60.72, 53.64, 54.01 ms; median: 54.01 ms; slowest: 60.72 ms
+test boot_initialize_and_tools_list_stays_within_100ms_without_spawning_upstreams ... ok
+proxy per-call overhead p95: 6.10 ms; proxy wall p95: 8.46 ms (samples: 100)
+proxy per-call overhead p50 4.12 p90 5.67 p95 6.10 p99 6.96 max 7.26 ms
+test proxy_p95_overhead_stays_within_15ms ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+

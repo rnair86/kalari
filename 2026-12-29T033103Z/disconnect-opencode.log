@@ -1,0 +1,7 @@
+The restored configuration contains 2 scrubbed secret reference(s):
+  keychain:proof-opencode/API_KEY
+  keychain:proof-opencode/API_KEY_2
+PLAINTEXT WARNING: refilling writes secret values into '<proof-temp>\project\opencode.json' in plaintext.
+Refill secrets from the OS keychain? [y/N]: Secrets will not be refilled; scrubbed values will be left empty.
+Restored opencode config at '<proof-temp>\project\opencode.json' (restored untouched backup).
+

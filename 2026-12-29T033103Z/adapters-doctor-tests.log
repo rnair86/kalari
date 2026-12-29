@@ -1,0 +1,50 @@
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.91s
+     Running tests\adapters_and_doctor.rs (target\debug\build\kalari-cli/c89297437c1f4e21\out\adapters_and_doctor-c89297437c1f4e21.exe)
+
+running 39 tests
+test connect::connect_rejects_when_another_opencode_project_config_defines_servers ... ok
+test bypass::bypass_audit_rejects_bare_and_relative_kalari_invocations ... ok
+test connect::connect_rejects_conflicting_normalized_server_keychain_accounts ... ok
+test bypass::doctor_does_not_report_bypass_ok_when_a_config_cannot_be_parsed ... ok
+test connect::connect_fails_closed_when_keychain_is_unavailable_and_leaves_config_unchanged ... ok
+test connect::connect_rolls_back_partial_keychain_writes_when_a_later_write_fails ... ok
+test connect::connect_aborts_if_target_changes_during_confirmation ... ok
+test connect::connect_refuses_to_overwrite_existing_keychain_secret_before_writing_config ... ok
+test connect::connect_refuses_remote_servers_and_declined_preview_without_touching_files ... ok
+test bypass::bypass_audit_accepts_omitted_db_when_default_matches ... ok
+test connect::connect_preview_requires_confirmation_and_is_idempotent_only_after_disconnect ... ok
+VERIFIED: linked .opencode directory refused by restore before target or sidecar changed
+test bypass::bypass_detection_flags_modified_managed_entry_and_cmd_shim ... ok
+VERIFIED: linked .opencode directory refused by connect before target changed
+test connect::connect_reuses_identical_existing_keychain_secret_without_rewriting_it ... ok
+test bypass::bypass_detection_flags_direct_project_entries_without_modifying_the_file ... ok
+VERIFIED: linked backups directory refused before hand-edited target or sidecar changed
+test bypass::bypass_audit_keeps_scanning_after_a_malformed_config ... ok
+test restore::restore_and_connect_refuse_linked_opencode_directories ... ok
+test connect::connect_stores_plaintext_secrets_in_keychain_and_restores_with_opt_in_refill ... ok
+test restore::hand_edited_restore_recreates_removed_server_section_with_originals ... ok
+test restore::hand_edited_restore_declined_refill_keeps_user_edits_without_plaintext_secrets ... ok
+test restore::disconnect_restore_opt_in_refill_puts_keychain_secrets_back_as_plaintext ... ok
+test restore::hand_edited_restore_preserves_a_user_replaced_original_named_server_without_duplicates ... ok
+test restore::disconnect_restore_after_hand_edit_preserves_user_changes_and_restores_originals ... ok
+test scrub::mixed_literal_secret_with_placeholder_is_scrubbed_not_treated_as_placeholder ... ok
+test scrub::auth_header_with_embedded_literal_prefix_is_scrubbed ... ok
+test restore::restore_preserves_a_user_replaced_managed_kalari_entry_and_reports_conflict ... ok
+test restore::disconnect_restore_untouched_restores_scrubbed_backup_and_clears_sidecar ... ok
+test scrub::opaque_placeholder_fallback_in_secret_field_is_scrubbed ... ok
+test restore::restore_uses_recorded_opencode_target_when_higher_priority_config_appears ... ok
+test connect::connect_writes_scrubbed_backup_and_sidecar_and_routes_both_agents_to_kalari ... ok
+test bypass::doctor_reports_keychain_config_and_project_and_global_bypasses_without_editing_files ... ok
+test scrub::url_query_and_fragment_literal_values_are_scrubbed ... ok
+test restore::opencode_jsonc_comments_survive_connect_and_hand_edited_restore ... ok
+test bypass::serve_warns_about_bypassing_direct_entry_and_leaves_config_untouched ... ok
+test restore::cli_connect_and_disconnect_restore_round_trip ... ok
+VERIFIED: linked backup file refused before hand-edited target or sidecar changed
+test bypass::bypass_audit_requires_trusted_kalari_executable_and_matching_paths ... ok
+test restore::restore_refuses_linked_backup_parents_and_files ... ok
+test restore::restore_rejects_tampered_sidecar_paths_before_touching_files ... ok
+test scrub::placeholders_are_preserved_in_backups_and_restores_for_both_agents ... ok
+test bypass::opencode_project_bypasses_are_flagged_for_root_and_dot_opencode_configs ... ok
+
+test result: ok. 39 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+

@@ -1,0 +1,7 @@
+The restored configuration contains 2 scrubbed secret reference(s):
+  keychain:proof-claude/API_KEY
+  keychain:proof-claude/TOKEN
+PLAINTEXT WARNING: refilling writes secret values into '<proof-temp>\project\.mcp.json' in plaintext.
+Refill secrets from the OS keychain? [y/N]: Secrets will not be refilled; scrubbed values will be left empty.
+Restored claude-code config at '<proof-temp>\project\.mcp.json' (removed Kalari entries and preserved hand edits).
+

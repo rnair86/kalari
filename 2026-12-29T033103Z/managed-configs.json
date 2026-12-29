@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "project_root": "<proof-temp>\\project",
+      "agent": "claude-code",
+      "target_path": "<proof-temp>\\project\\.mcp.json",
+      "managed_keys": [
+        "kalari"
+      ],
+      "managed_entries": {
+        "kalari": {
+          "args": [
+            "serve",
+            "--project",
+            "<proof-temp>\\project",
+            "--db",
+            "<proof-temp>\\state\\kalari.db"
+          ],
+          "command": "<worktree>\\target\\debug\\kalari.exe",
+          "type": "stdio"
+        }
+      },
+      "scrubbed_originals": {
+        "proof-claude": {
+          "args": [
+            "keychain:proof-claude/TOKEN"
+          ],
+          "command": "demo-server",
+          "env": {
+            "API_KEY": "keychain:proof-claude/API_KEY",
+            "MODE": "fast"
+          },
+          "type": "stdio"
+        }
+      },
+      "secret_refs": [
+        "proof-claude/API_KEY",
+        "proof-claude/TOKEN"
+      ],
+      "backup_path": "<proof-temp>\\state\\backups\\claude-code-2ceb97905b7e.json",
+      "synced_sha256": "f6477973d5e81f992b8d81fd3d4e854f2db8e61384a7690ea993b1ca1b4ff9c7"
+    },
+    {
+      "project_root": "<proof-temp>\\project",
+      "agent": "opencode",
+      "target_path": "<proof-temp>\\project\\opencode.json",
+      "managed_keys": [
+        "kalari"
+      ],
+      "managed_entries": {
+        "kalari": {
+          "command": [
+            "<worktree>\\target\\debug\\kalari.exe",
+            "serve",
+            "--project",
+            "<proof-temp>\\project",
+            "--db",
+            "<proof-temp>\\state\\kalari.db"
+          ],
+          "type": "local"
+        }
+      },
+      "scrubbed_originals": {
+        "proof-opencode": {
+          "command": [
+            "demo-server",
+            "--api-key",
+            "keychain:proof-opencode/API_KEY_2"
+          ],
+          "environment": {
+            "API_KEY": "keychain:proof-opencode/API_KEY",
+            "MODE": "fast"
+          },
+          "type": "local"
+        }
+      },
+      "secret_refs": [
+        "proof-opencode/API_KEY",
+        "proof-opencode/API_KEY_2"
+      ],
+      "backup_path": "<proof-temp>\\state\\backups\\opencode-869c13926514.json",
+      "synced_sha256": "6bb8a259890db1e5bb1a6d5cce890c98d4a59bee6b3b874cf34bc425e1b2bf09"
+    }
+  ]
+}
