@@ -370,4 +370,70 @@ mod tests {
             "version = 1\nT = canary"
         );
     }
+
+    #[test]
+    fn concurrent_add_server_writes_preserve_all_four_servers() {
+        use std::sync::{Arc, Barrier};
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let db_path = dir.path().join("kalari.db");
+        let barrier = Arc::new(Barrier::new(4));
+
+        // Open each Database handle before spawning so the test exercises
+        // cross-handle contention serialized by `kalari.lock`.
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                let db = Database::open(&db_path).unwrap();
+                let config_path = config_path.clone();
+                let barrier = Arc::clone(&barrier);
+                let server_name = ServerName::parse(format!("server-{i}")).unwrap();
+                std::thread::spawn(move || -> Result<ServerName> {
+                    let server_spec = spec();
+                    let tools = [tool("get")];
+                    let rules = [Rule {
+                        pattern: format!("{server_name}__get"),
+                        effect: Effect::Allow,
+                    }];
+                    barrier.wait();
+                    add_server(
+                        &db,
+                        &config_path,
+                        &NewServer {
+                            name: &server_name,
+                            spec: &server_spec,
+                            tools: &tools,
+                            rules: &rules,
+                        },
+                        || {
+                            std::thread::sleep(Duration::from_millis(200));
+                            Ok(())
+                        },
+                    )?;
+                    Ok(server_name)
+                })
+            })
+            .collect();
+
+        let added: Vec<ServerName> = handles
+            .into_iter()
+            .map(|h| h.join().expect("thread panicked").unwrap())
+            .collect();
+        assert_eq!(added.len(), 4);
+
+        let config = ConfigSource::open(&config_path).unwrap().current().unwrap();
+        assert_eq!(config.servers.len(), 4, "{:?}", config.servers.keys());
+        let db = Database::open(&db_path).unwrap();
+        for name in &added {
+            assert!(
+                config.servers.contains_key(name),
+                "missing {name} in config"
+            );
+            assert!(
+                db.get_approved_server(name).unwrap().is_some(),
+                "missing {name} in database"
+            );
+        }
+    }
 }
