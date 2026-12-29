@@ -1,5 +1,8 @@
 use clap::{Parser, Subcommand};
+use kalari_cli::adapters::{self, BypassContext, ConnectRequest, RestoreRequest};
 use kalari_cli::cmd_add::{AddRequest, run_add};
+use kalari_cli::cmd_connect::{run_connect, run_disconnect};
+use kalari_cli::cmd_doctor::{DoctorRequest, run_doctor};
 use kalari_cli::cmd_skill::{
     AddSkillRequest, SkillAction, is_skill_source, run_add_skill, run_skill,
 };
@@ -10,7 +13,7 @@ use kalari_skills::store::SkillStore;
 use kalari_storage::{
     ConfigSource, OsKeychainStore, SqliteCatalogStore, SqliteHistoryStore, SqliteSkillCatalog,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -92,6 +95,46 @@ enum Commands {
         #[arg(long)]
         server: Option<String>,
 
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// Wire a project-local agent config to `kalari serve`.
+    Connect {
+        /// Agent to connect: `claude-code` or `opencode`.
+        agent: String,
+        /// Project root directory (defaults to enclosing git root or cwd).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Apply the previewed change without asking.
+        #[arg(long)]
+        yes: bool,
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// Restore a project-local agent config created by `kalari connect`.
+    Disconnect {
+        /// Agent to restore: `claude-code` or `opencode`.
+        agent: String,
+        /// Restore the saved configuration.
+        #[arg(long)]
+        restore: bool,
+        /// Project root directory (defaults to enclosing git root or cwd).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+
+    /// Audit keychain health, config.toml, and bypassing agent server entries.
+    Doctor {
+        /// Project root directory (defaults to enclosing git root or cwd).
+        #[arg(long)]
+        project: Option<PathBuf>,
         /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
         #[arg(long)]
         db: Option<PathBuf>,
@@ -213,6 +256,13 @@ fn resolve_project_root(explicit: Option<PathBuf>) -> String {
     cwd.to_string_lossy().into_owned()
 }
 
+fn state_dir_for(db_path: &Path) -> &Path {
+    match db_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -275,6 +325,7 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let state_dir = state_dir_for(&db_path).to_path_buf();
             let config = match ConfigSource::open(db_path.with_file_name("config.toml")) {
                 Ok(config) => config,
                 Err(err) => {
@@ -293,12 +344,28 @@ async fn main() -> ExitCode {
             // Startup retention pruning is best-effort so old history never blocks serving.
             let _ = history.prune_older_than(retention_days);
             let project_root = resolve_project_root(project);
-            if let Err(err) = kalari_mcp::server::serve_stdio_with_history(
+            let project_path = PathBuf::from(&project_root);
+            let home = adapters::home_dir_from_env();
+            let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
+            let bypass_warnings = {
+                let context = BypassContext {
+                    project_root: &project_path,
+                    state_dir: &state_dir,
+                    home: home.as_deref(),
+                    opencode_config_dir: opencode_dir.as_deref(),
+                };
+                adapters::bypass_warnings(&context)
+            };
+            let serve_options = kalari_mcp::server::ServeOptions {
+                project_root,
+                startup_warnings: bypass_warnings,
+            };
+            if let Err(err) = kalari_mcp::server::serve_stdio_with_history_with_options(
                 store,
                 Arc::new(config),
                 Arc::new(OsKeychainStore),
                 history,
-                project_root,
+                serve_options,
                 skills,
                 skills_root,
             )
@@ -368,6 +435,108 @@ async fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             ExitCode::SUCCESS
+        }
+        Some(Commands::Connect {
+            agent,
+            project,
+            yes,
+            db,
+        }) => {
+            let db_path = match resolve_db_path(db).and_then(create_parent_dir) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("kalari connect: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let project_root = PathBuf::from(resolve_project_root(project));
+            let state_dir = state_dir_for(&db_path);
+            let exe = match std::env::current_exe() {
+                Ok(path) => path,
+                Err(err) => {
+                    eprintln!("kalari connect: cannot locate kalari executable: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let request = ConnectRequest {
+                project_root: &project_root,
+                state_dir,
+                db_path: &db_path,
+                exe: &exe,
+                assume_yes: yes,
+            };
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut input = stdin.lock();
+            let mut output = stdout.lock();
+            if let Err(err) = run_connect(&agent, &request, &mut input, &mut output) {
+                eprintln!("kalari connect: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Some(Commands::Disconnect {
+            agent,
+            restore,
+            project,
+            db,
+        }) => {
+            if !restore {
+                eprintln!("kalari disconnect: pass --restore to restore the saved configuration");
+                return ExitCode::FAILURE;
+            }
+            let db_path = match resolve_db_path(db) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("kalari disconnect: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let project_root = PathBuf::from(resolve_project_root(project));
+            let state_dir = state_dir_for(&db_path);
+            let store = OsKeychainStore;
+            let request = RestoreRequest {
+                project_root: &project_root,
+                state_dir,
+                store: &store,
+            };
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            let mut input = stdin.lock();
+            let mut output = stdout.lock();
+            if let Err(err) = run_disconnect(&agent, restore, &request, &mut input, &mut output) {
+                eprintln!("kalari disconnect: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Some(Commands::Doctor { project, db }) => {
+            let db_path = match resolve_db_path(db) {
+                Ok(path) => path,
+                Err(msg) => {
+                    eprintln!("kalari doctor: {msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let project_root = PathBuf::from(resolve_project_root(project));
+            let home = adapters::home_dir_from_env();
+            let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
+            let request = DoctorRequest {
+                project_root: &project_root,
+                db_path: &db_path,
+                home: home.as_deref(),
+                opencode_config_dir: opencode_dir.as_deref(),
+            };
+            let stdout = std::io::stdout();
+            let mut output = stdout.lock();
+            match run_doctor(&request, &OsKeychainStore, &mut output) {
+                Ok(report) if report.healthy => ExitCode::SUCCESS,
+                Ok(_) => ExitCode::FAILURE,
+                Err(err) => {
+                    eprintln!("kalari doctor: {err}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         None => ExitCode::SUCCESS,
     }

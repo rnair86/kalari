@@ -6,7 +6,9 @@ use kalari_core::{
     NewActivityEvent, Result, ServerName,
 };
 use rusqlite::{Row, params};
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 fn read_activity_event(row: &Row<'_>) -> Result<ActivityEvent> {
     let raw_server: Option<String> = row.get(5).map_err(map_sqlite_err)?;
@@ -129,40 +131,65 @@ impl Database {
 }
 
 /// Thread-safe `HistoryStore` adapter backed by a local SQLite WAL file.
-#[derive(Debug, Clone)]
+///
+/// Keeps one lazily opened connection so per-call pre-dispatch and finish
+/// audit writes stay within the proxy latency budget.
+#[derive(Clone)]
 pub struct SqliteHistoryStore {
     db_path: PathBuf,
+    connection: Arc<Mutex<Option<Database>>>,
+}
+
+impl fmt::Debug for SqliteHistoryStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SqliteHistoryStore")
+            .field("db_path", &self.db_path)
+            .finish()
+    }
 }
 
 impl SqliteHistoryStore {
     pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
+        Self {
+            db_path,
+            connection: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
+
+    fn with_db<T>(&self, operation: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
+        let mut guard = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(Database::open(&self.db_path)?);
+        }
+        let db = guard
+            .as_ref()
+            .expect("database connection just initialized");
+        operation(db)
+    }
 }
 
 impl HistoryStore for SqliteHistoryStore {
     fn insert_started(&self, event: &NewActivityEvent) -> Result<i64> {
-        let db = Database::open(&self.db_path)?;
-        db.insert_started_event(event)
+        self.with_db(|db| db.insert_started_event(event))
     }
 
     fn finish_event(&self, event_id: i64, finish: &FinishActivityEvent) -> Result<()> {
-        let db = Database::open(&self.db_path)?;
-        db.finish_activity_event(event_id, finish)
+        self.with_db(|db| db.finish_activity_event(event_id, finish))
     }
 
     fn prune_older_than(&self, retention_days: u32) -> Result<usize> {
-        let db = Database::open(&self.db_path)?;
-        db.prune_activity_events(retention_days)
+        self.with_db(|db| db.prune_activity_events(retention_days))
     }
 
     fn query_history(&self, query: &HistoryQuery) -> Result<Vec<ActivityEvent>> {
-        let db = Database::open(&self.db_path)?;
-        db.query_activity_events(query)
+        self.with_db(|db| db.query_activity_events(query))
     }
 }
 
@@ -293,5 +320,40 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn sqlite_store_reuses_its_connection_and_sees_external_commits() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let db_path = dir.path().join("kalari.db");
+        let store = SqliteHistoryStore::new(db_path.clone());
+        let started = NewActivityEvent {
+            session_id: "sess-reuse".to_string(),
+            project_root: "/proj/reuse".to_string(),
+            event_kind: "tool_call".to_string(),
+            server_name: Some(ServerName::parse("demo").unwrap()),
+            capability_name: Some("echo".to_string()),
+            decision: Some("allow".to_string()),
+            arg_names_json: Some("[]".to_string()),
+            redacted_args: None,
+        };
+        let id = store.insert_started(&started).unwrap();
+        // A separate connection commits while the store keeps its cached connection.
+        let other = Database::open(&db_path).unwrap();
+        other
+            .finish_activity_event(
+                id,
+                &FinishActivityEvent {
+                    outcome: ActivityOutcome::Ok,
+                    latency_ms: 3,
+                    error_code: None,
+                },
+            )
+            .unwrap();
+        let events = store.query_history(&HistoryQuery::default()).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].event_id, id);
+        assert_eq!(events[0].outcome, ActivityOutcome::Ok);
+        assert_eq!(events[0].latency_ms, Some(3));
     }
 }
