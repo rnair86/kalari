@@ -61,14 +61,18 @@ impl Skills {
         let spare = limit.saturating_sub(text.chars().count() + names);
         let per_summary = (spare / skills.len().max(1)).min(SUMMARY_CHARS);
         for (index, skill) in skills.iter().enumerate() {
-            let body = fs::read_to_string(skill_dir(&self.root, skill).join("SKILL.md"))
-                .unwrap_or_default();
-            let summary: String = frontmatter(&body)
-                .1
-                .unwrap_or_default()
-                .chars()
-                .take(per_summary)
-                .collect();
+            let summary: String = if per_summary == 0 {
+                String::new()
+            } else {
+                let body = fs::read_to_string(skill_dir(&self.root, skill).join("SKILL.md"))
+                    .unwrap_or_default();
+                frontmatter(&body)
+                    .1
+                    .unwrap_or_default()
+                    .chars()
+                    .take(per_summary)
+                    .collect()
+            };
             let line = format!("\n- {}: {summary}", skill.skill_name);
             if text.chars().count() + line.chars().count() > limit {
                 text.push_str(&format!("\n- and {} more", skills.len() - index));

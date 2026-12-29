@@ -29,9 +29,10 @@ use kalari_core::{
 use rmcp::{
     ErrorData as McpError, RoleClient, RoleServer, ServerHandler, ServiceError, ServiceExt,
     model::{
-        CallToolRequestParams, CallToolResponse, CallToolResult, Implementation,
-        InputRequiredResult, JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion,
-        ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
+        CallToolRequestParams, CallToolResponse, CallToolResult, DiscoverResult, Implementation,
+        InitializeRequestParams, InitializeResult, InputRequiredResult, JsonObject,
+        ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+        Tool, ToolAnnotations,
     },
     service::{ElicitationMode, RequestContext, RunningService},
     transport::{TokioChildProcess, io::stdio},
@@ -711,19 +712,51 @@ pub(crate) fn catalog_entry_to_tool(entry: &CatalogEntry) -> Result<Tool, Server
     Ok(tool)
 }
 
+impl KalariServer {
+    async fn skill_instructions(&self) -> Option<String> {
+        let skills = self.skills.clone()?;
+        match tokio::task::spawn_blocking(move || skills.instructions()).await {
+            Ok(instructions) => instructions,
+            Err(err) => {
+                eprintln!("kalari serve: skill task failed: {err}");
+                None
+            }
+        }
+    }
+}
+
 impl ServerHandler for KalariServer {
     fn get_info(&self) -> ServerConfig {
-        let mut config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
-            .with_server_info(Implementation::new("kalari", env!("CARGO_PKG_VERSION")));
-        if let Some(instructions) = self
-            .skills
-            .as_ref()
-            .and_then(|skills| skills.instructions())
-        {
-            config = config.with_instructions(instructions);
+            .with_server_info(Implementation::new("kalari", env!("CARGO_PKG_VERSION")))
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, McpError> {
+        context.peer.set_peer_info(request.clone());
+        let mut info = self.negotiate_initialize(&request)?;
+        if let Some(instructions) = self.skill_instructions().await {
+            info = info.with_instructions(instructions);
         }
-        config
+        Ok(info)
+    }
+
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<DiscoverResult, McpError> {
+        let mut info = self.get_info();
+        if let Some(instructions) = self.skill_instructions().await {
+            info = info.with_instructions(instructions);
+        }
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            info,
+        ))
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
