@@ -50,12 +50,11 @@ fn skill_dir(root: &Path, skill: &InstalledSkill) -> PathBuf {
 }
 
 impl Skills {
-    /// The tool as listed, with one line per installed skill within the budget.
-    pub(crate) fn tool(&self) -> Result<Tool, McpError> {
-        let skills = self.list()?;
-        let mut description = "Load an installed skill's instructions (SKILL.md), or one of its files. Installed skills:".to_string();
+    fn format_skill_index(&self, header: &str, skills: &[InstalledSkill]) -> String {
+        let mut text = header.to_string();
         if skills.is_empty() {
-            description.push_str(" none.");
+            text.push_str(" none.");
+            return text;
         }
         // Room for the closing "and N more" line.
         let limit = DESCRIPTION_BUDGET - 60;
@@ -63,24 +62,47 @@ impl Skills {
             .iter()
             .map(|skill| skill.skill_name.chars().count() + "\n- : ".len())
             .sum();
-        let spare = limit.saturating_sub(description.chars().count() + names);
+        let spare = limit.saturating_sub(text.chars().count() + names);
         let per_summary = (spare / skills.len().max(1)).min(SUMMARY_CHARS);
         for (index, skill) in skills.iter().enumerate() {
-            let text = fs::read_to_string(skill_dir(&self.root, skill).join("SKILL.md"))
+            let body = fs::read_to_string(skill_dir(&self.root, skill).join("SKILL.md"))
                 .unwrap_or_default();
-            let summary: String = frontmatter(&text)
+            let summary: String = frontmatter(&body)
                 .1
                 .unwrap_or_default()
                 .chars()
                 .take(per_summary)
                 .collect();
             let line = format!("\n- {}: {summary}", skill.skill_name);
-            if description.chars().count() + line.chars().count() > limit {
-                description.push_str(&format!("\n- and {} more", skills.len() - index));
+            if text.chars().count() + line.chars().count() > limit {
+                text.push_str(&format!("\n- and {} more", skills.len() - index));
                 break;
             }
-            description.push_str(&line);
+            text.push_str(&line);
         }
+        text
+    }
+
+    /// MCP `InitializeResult.instructions` listing installed skills for cold discovery.
+    /// Returns `None` when no skills are installed.
+    pub(crate) fn instructions(&self) -> Result<Option<String>, McpError> {
+        let skills = self.list()?;
+        if skills.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(self.format_skill_index(
+            "Before responding to a task that matches one of the skills below, call the `load_skill` tool with its name to load its instructions. Installed skills:",
+            &skills,
+        )))
+    }
+
+    /// The tool as listed, with one line per installed skill within the budget.
+    pub(crate) fn tool(&self) -> Result<Tool, McpError> {
+        let skills = self.list()?;
+        let description = self.format_skill_index(
+            "Load an installed skill's instructions (SKILL.md), or one of its files. Installed skills:",
+            &skills,
+        );
 
         let mut schema = JsonObject::new();
         schema.insert("type".to_string(), "object".into());

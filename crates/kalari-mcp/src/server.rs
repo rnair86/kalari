@@ -713,9 +713,24 @@ pub(crate) fn catalog_entry_to_tool(entry: &CatalogEntry) -> Result<Tool, Server
 
 impl ServerHandler for KalariServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        let mut config = ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_protocol_version(ProtocolVersion::V_2025_11_25)
-            .with_server_info(Implementation::new("kalari", env!("CARGO_PKG_VERSION")))
+            .with_server_info(Implementation::new("kalari", env!("CARGO_PKG_VERSION")));
+        if let Some(skills) = &self.skills {
+            match skills.instructions() {
+                Ok(Some(instructions)) => {
+                    config = config.with_instructions(instructions);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!(
+                        "kalari serve: cannot load skill instructions: {}",
+                        err.message
+                    );
+                }
+            }
+        }
+        config
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {

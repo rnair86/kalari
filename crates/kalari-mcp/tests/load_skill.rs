@@ -393,7 +393,7 @@ async fn upstream_tools_stay_listed_when_the_skill_catalog_fails() {
         reader,
         next_id: 0,
     };
-    session
+    let init = session
         .request(
             "initialize",
             json!({
@@ -403,6 +403,11 @@ async fn upstream_tools_stay_listed_when_the_skill_catalog_fails() {
             }),
         )
         .await;
+    assert!(init.get("result").is_some(), "{init}");
+    assert!(
+        init["result"].get("instructions").is_none(),
+        "unreadable skill catalog must omit instructions: {init}"
+    );
     session
         .send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
         .await;
@@ -414,4 +419,143 @@ async fn upstream_tools_stay_listed_when_the_skill_catalog_fails() {
         .filter_map(|tool| tool["name"].as_str())
         .collect();
     assert_eq!(names, ["demo__ping"]);
+}
+
+#[tokio::test]
+async fn initialize_instructions_list_installed_skills_within_budget() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    Database::open(&db_path).unwrap();
+    install(dir.path(), "alpha", "First skill summary", "Use alpha.");
+    install(dir.path(), "beta", "Second skill summary", "Use beta.");
+    std::fs::write(dir.path().join("config.toml"), "version = 1\n").unwrap();
+
+    let (writer, reader) = serve(dir.path());
+    let mut session = Session {
+        dir,
+        writer,
+        reader,
+        next_id: 0,
+    };
+    let init = session
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "skill-test", "version": "0.1.0" }
+            }),
+        )
+        .await;
+    let instructions = init["result"]["instructions"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing instructions: {init}"));
+    assert!(instructions.contains("load_skill"), "{instructions}");
+    assert!(
+        instructions.contains("- alpha: First skill summary"),
+        "{instructions}"
+    );
+    assert!(
+        instructions.contains("- beta: Second skill summary"),
+        "{instructions}"
+    );
+    assert!(instructions.chars().count() <= 2000, "{instructions}");
+
+    let (writer, reader) = serve(session.dir.path());
+    let mut stateless = Session {
+        dir: session.dir,
+        writer,
+        reader,
+        next_id: 0,
+    };
+    let discover = stateless
+        .request(
+            "server/discover",
+            json!({
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientInfo": { "name": "skill-test", "version": "0.1.0" },
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }),
+        )
+        .await;
+    let stateless_instructions = discover["result"]["instructions"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing stateless instructions: {discover}"));
+    assert!(
+        stateless_instructions.contains("- alpha: First skill summary"),
+        "{stateless_instructions}"
+    );
+}
+
+#[tokio::test]
+async fn initialize_omits_instructions_when_no_skills_are_installed() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    Database::open(&db_path).unwrap();
+    std::fs::write(dir.path().join("config.toml"), "version = 1\n").unwrap();
+
+    let (writer, reader) = serve(dir.path());
+    let mut session = Session {
+        dir,
+        writer,
+        reader,
+        next_id: 0,
+    };
+    let init = session
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "skill-test", "version": "0.1.0" }
+            }),
+        )
+        .await;
+    assert!(init.get("result").is_some(), "{init}");
+    assert!(
+        init["result"].get("instructions").is_none(),
+        "empty skill catalog must omit instructions: {init}"
+    );
+}
+
+#[tokio::test]
+async fn initialize_instructions_enforce_2000_char_budget() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    Database::open(&db_path).unwrap();
+    let long_desc = "x".repeat(300);
+    for idx in 0..80 {
+        let name = format!("skill-{idx:02}-with-a-fairly-long-name");
+        install(dir.path(), &name, &long_desc, "Body");
+    }
+    std::fs::write(dir.path().join("config.toml"), "version = 1\n").unwrap();
+
+    let (writer, reader) = serve(dir.path());
+    let mut session = Session {
+        dir,
+        writer,
+        reader,
+        next_id: 0,
+    };
+    let init = session
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": { "name": "skill-test", "version": "0.1.0" }
+            }),
+        )
+        .await;
+    let instructions = init["result"]["instructions"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing instructions: {init}"));
+    assert!(
+        instructions.chars().count() <= 2000,
+        "instructions exceeded 2000 chars: {}",
+        instructions.chars().count()
+    );
+    assert!(instructions.contains("more"), "{instructions}");
 }
