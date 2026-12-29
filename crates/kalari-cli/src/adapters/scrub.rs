@@ -116,12 +116,36 @@ fn safe_embedded_expansion_template(value: &str) -> bool {
     found && (rest.is_empty() || safe_literal_framing(rest))
 }
 
+fn is_auth_header_prefix(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let Some((name, spacing)) = prefix.split_once(':') else {
+        return false;
+    };
+    if spacing.chars().any(|ch| ch != ' ') || name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if ["sk-", "ghp_", "github_pat_", "glpat-", "xoxb-", "xoxp-"]
+        .iter()
+        .any(|token_prefix| lower.starts_with(token_prefix))
+    {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+}
+
 fn is_auth_header_placeholder(value: &str) -> bool {
     for scheme in ["Bearer ", "Basic "] {
         if let Some(index) = value.find(scheme) {
             let prefix = &value[..index];
             let token = &value[index + scheme.len()..];
-            if (prefix.is_empty() || prefix.trim_end().ends_with(':'))
+            if is_auth_header_prefix(prefix)
                 && (is_brace_placeholder(token) || is_template_placeholder(token))
             {
                 return true;

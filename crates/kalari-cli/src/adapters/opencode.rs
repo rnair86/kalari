@@ -3,8 +3,7 @@
 use super::{
     AgentAdapter, BypassContext, BypassReport, ConnectRequest, Format, OPENCODE_AGENT,
     RestoreRequest, ScrubbedServer, absolute_path_string, btreemap_to_json, connect_impl,
-    detect_bypasses_impl, is_kalari_command, map_strings_to_btree, restore_impl, scrub_launch_spec,
-    scrub_server_name,
+    detect_bypasses_impl, map_strings_to_btree, restore_impl, scrub_launch_spec, scrub_server_name,
 };
 use jsonc_parser::cst::{CstInputValue, CstObject};
 use kalari_core::ServerLaunchSpec;
@@ -127,8 +126,15 @@ impl Format for OpenCodeFormat {
         Some((command, args))
     }
 
-    fn is_kalari_entry(&self, value: &Value) -> bool {
-        is_kalari_entry(value)
+    fn has_standard_kalari_shape(&self, value: &Value) -> bool {
+        let Some(entry) = value.as_object() else {
+            return false;
+        };
+        entry
+            .keys()
+            .all(|key| matches!(key.as_str(), "type" | "command"))
+            && entry.get("type").and_then(Value::as_str) == Some("local")
+            && entry.get("command").is_some_and(Value::is_array)
     }
 
     fn scrub_server_entry(&self, key: &str, value: &Value) -> Result<ScrubbedServer, String> {
@@ -195,19 +201,4 @@ impl Format for OpenCodeFormat {
             secrets,
         })
     }
-}
-
-pub(super) fn is_kalari_entry(value: &Value) -> bool {
-    let Some(entry) = value.as_object() else {
-        return false;
-    };
-    let Some(parts) = entry.get("command").and_then(Value::as_array) else {
-        return false;
-    };
-    let mut parts = parts.iter().filter_map(Value::as_str);
-    let Some(command) = parts.next() else {
-        return false;
-    };
-    let args: Vec<String> = parts.map(str::to_string).collect();
-    is_kalari_command(command, &args)
 }

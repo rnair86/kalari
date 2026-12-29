@@ -259,6 +259,20 @@ pub(super) fn write_atomic_beneath(root: &Path, path: &Path, bytes: &[u8]) -> Re
     Ok(())
 }
 
+/// Validate that an optional path beneath `root` has no linked components and
+/// is either a regular file or absent, without reading its contents.
+pub(super) fn validate_beneath(root: &Path, path: &Path) -> Result<(), String> {
+    let (root_abs, file_name, ancestors) = split_target(root, path)?;
+    let file_name_path = Path::new(&file_name);
+    let parent = match open_parent_dir(&root_abs, &ancestors, false) {
+        Ok(dir) => dir,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    };
+    let _ = check_regular_or_absent(&parent, file_name_path, path)?;
+    Ok(())
+}
+
 /// Remove a file beneath `root` using directory-relative operations. A missing
 /// file or parent directory succeeds, while links are refused.
 pub(super) fn remove_file_beneath(root: &Path, path: &Path) -> Result<(), String> {

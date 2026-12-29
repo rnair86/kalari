@@ -3,8 +3,8 @@
 use super::{
     AgentAdapter, BypassContext, BypassReport, CLAUDE_CODE_AGENT, ConnectRequest, Format,
     RestoreRequest, ScrubbedServer, absolute_path_string, btreemap_to_json, connect_impl,
-    detect_bypasses_impl, is_kalari_command, map_strings_to_btree, restore_impl, scrub_env_map,
-    scrub_launch_spec, scrub_server_name, vector_strings,
+    detect_bypasses_impl, map_strings_to_btree, restore_impl, scrub_env_map, scrub_launch_spec,
+    scrub_server_name, vector_strings,
 };
 use jsonc_parser::cst::{CstInputValue, CstObject};
 use kalari_core::ServerLaunchSpec;
@@ -107,8 +107,18 @@ impl Format for ClaudeFormat {
         Some((command, args))
     }
 
-    fn is_kalari_entry(&self, value: &Value) -> bool {
-        is_kalari_entry(value)
+    fn has_standard_kalari_shape(&self, value: &Value) -> bool {
+        let Some(entry) = value.as_object() else {
+            return false;
+        };
+        entry
+            .keys()
+            .all(|key| matches!(key.as_str(), "type" | "command" | "args"))
+            && entry
+                .get("type")
+                .is_none_or(|kind| kind.as_str() == Some("stdio"))
+            && entry.get("command").is_some_and(Value::is_string)
+            && entry.get("args").is_some_and(Value::is_array)
     }
 
     fn scrub_server_entry(&self, key: &str, value: &Value) -> Result<ScrubbedServer, String> {
@@ -166,25 +176,4 @@ impl Format for ClaudeFormat {
             secrets,
         })
     }
-}
-
-pub(super) fn is_kalari_entry(value: &Value) -> bool {
-    let Some(entry) = value.as_object() else {
-        return false;
-    };
-    let Some(command) = entry.get("command").and_then(Value::as_str) else {
-        return false;
-    };
-    let args: Vec<String> = entry
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    is_kalari_command(command, &args)
 }

@@ -6,6 +6,7 @@ use kalari_cli::cmd_doctor::{DoctorRequest, run_doctor};
 use kalari_cli::cmd_skill::{
     AddSkillRequest, SkillAction, is_skill_source, run_add_skill, run_skill,
 };
+use kalari_cli::paths::{create_parent_dir, resolve_db_path};
 use kalari_cli::{cmd_history, cmd_review};
 use kalari_core::{DEFAULT_RETENTION_DAYS, HistoryStore};
 use kalari_skills::github::GitHubFetcher;
@@ -171,74 +172,6 @@ impl From<SkillCommand> for SkillAction {
             SkillCommand::Remove { name } => Self::Remove { name },
         }
     }
-}
-
-fn resolve_db_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
-    if let Some(path) = explicit {
-        return Ok(path);
-    }
-    if let Some(env_path) = std::env::var_os("KALARI_DB_PATH")
-        && !env_path.is_empty()
-    {
-        return Ok(PathBuf::from(env_path));
-    }
-
-    #[cfg(windows)]
-    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
-        && !local_app_data.is_empty()
-    {
-        return Ok(PathBuf::from(local_app_data)
-            .join("kalari")
-            .join("kalari.db"));
-    }
-
-    #[cfg(target_os = "macos")]
-    if let Some(home) = std::env::var_os("HOME")
-        && !home.is_empty()
-    {
-        return Ok(PathBuf::from(home)
-            .join("Library")
-            .join("Application Support")
-            .join("kalari")
-            .join("kalari.db"));
-    }
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
-            && !xdg.is_empty()
-        {
-            return Ok(PathBuf::from(xdg).join("kalari").join("kalari.db"));
-        }
-        if let Some(home) = std::env::var_os("HOME")
-            && !home.is_empty()
-        {
-            return Ok(PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("kalari")
-                .join("kalari.db"));
-        }
-    }
-
-    Err(
-        "could not determine Kalari database path from OS data directory; pass --db <path> or set KALARI_DB_PATH"
-            .to_string(),
-    )
-}
-
-fn create_parent_dir(db_path: PathBuf) -> Result<PathBuf, String> {
-    if let Some(parent) = db_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|err| {
-            format!(
-                "failed to create database directory '{}': {err}",
-                parent.display()
-            )
-        })?;
-    }
-    Ok(db_path)
 }
 
 fn resolve_project_root(explicit: Option<PathBuf>) -> String {

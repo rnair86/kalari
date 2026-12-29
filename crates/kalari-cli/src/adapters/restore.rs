@@ -1,6 +1,8 @@
 //! `disconnect --restore`: backup restore, hand-edit merge, and keychain refill.
 
-use super::safe_fs::{read_optional_beneath, remove_file_beneath, write_atomic_beneath};
+use super::safe_fs::{
+    read_optional_beneath, remove_file_beneath, validate_beneath, write_atomic_beneath,
+};
 use super::sidecar::{LOCK_FILE, backup_path_for, read_sidecar, write_sidecar};
 use super::{
     Format, RestoreRequest, normalize_project_root, parse_root, restore_previous_target,
@@ -211,7 +213,7 @@ pub(super) fn restore_impl(
         }
         // Validate every component of the backup path before touching the
         // target, even when a hand-edited target will not read the backup.
-        let _ = read_optional_beneath(request.state_dir, &actual)?;
+        validate_beneath(request.state_dir, &actual)?;
     }
     let current_text = read_optional_beneath(&project_root, &target)?;
     let current_sha = current_text
@@ -267,7 +269,7 @@ pub(super) fn restore_impl(
                             .and_then(|prop| prop.to_serde_value())
                             .is_some_and(|current| match entry.managed_entries.get(*key) {
                                 Some(expected) => *expected == current,
-                                None => format.is_kalari_entry(&current),
+                                None => super::is_kalari_entry(format, &current),
                             })
                     })
                     .cloned()

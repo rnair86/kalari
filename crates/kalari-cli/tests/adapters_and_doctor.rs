@@ -1761,19 +1761,65 @@ fn restore_uses_recorded_opencode_target_when_higher_priority_config_appears() {
     );
 }
 
-fn try_symlink_dir(original: &Path, link: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(original, link).is_ok()
+fn create_dir_symlink(original: &Path, link: &Path) -> bool {
+    let result = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(original, link)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (original, link);
+            return false;
+        }
+    };
+    match result {
+        Ok(()) => true,
+        Err(err) => {
+            #[cfg(unix)]
+            panic!("required symlink fixture could not be created on this platform: {err}");
+            #[cfg(not(unix))]
+            {
+                eprintln!(
+                    "SKIP linked-directory coverage on this host: cannot create symlink: {err}"
+                );
+                false
+            }
+        }
     }
-    #[cfg(windows)]
-    {
-        std::os::windows::fs::symlink_dir(original, link).is_ok()
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = (original, link);
-        false
+}
+
+fn create_file_symlink(original: &Path, link: &Path) -> bool {
+    let result = {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(original, link)
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(original, link)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (original, link);
+            return false;
+        }
+    };
+    match result {
+        Ok(()) => true,
+        Err(err) => {
+            #[cfg(unix)]
+            panic!("required file symlink fixture could not be created on this platform: {err}");
+            #[cfg(not(unix))]
+            {
+                eprintln!("SKIP linked-file coverage on this host: cannot create symlink: {err}");
+                false
+            }
+        }
     }
 }
 
@@ -1784,6 +1830,10 @@ fn remove_dir_symlink(link: &Path) {
     let _ = std::fs::remove_dir(link);
     #[cfg(not(any(unix, windows)))]
     let _ = link;
+}
+
+fn remove_file_symlink(link: &Path) {
+    let _ = std::fs::remove_file(link);
 }
 
 #[test]
@@ -1819,8 +1869,7 @@ fn restore_and_connect_refuse_linked_opencode_directories() {
 
     let link = project.path().join(".opencode");
     std::fs::remove_dir_all(&link).unwrap();
-    if !try_symlink_dir(outside.path(), &link) {
-        eprintln!("skipping linked-directory restore test: cannot create symlink on this host");
+    if !create_dir_symlink(outside.path(), &link) {
         return;
     }
 
@@ -1849,8 +1898,7 @@ fn restore_and_connect_refuse_linked_opencode_directories() {
     .unwrap();
     std::fs::write(&linked_outside_config, &linked_outside_text).unwrap();
     let linked_dir = linked_project.path().join(".opencode");
-    if !try_symlink_dir(linked_outside.path(), &linked_dir) {
-        eprintln!("skipping linked-directory connect test: cannot create symlink on this host");
+    if !create_dir_symlink(linked_outside.path(), &linked_dir) {
         return;
     }
     let (result, output) =
@@ -2013,6 +2061,18 @@ fn bypass_audit_requires_trusted_kalari_executable_and_matching_paths() {
                 "type": "stdio",
                 "command": &exe_text,
                 "args": ["serve", "--project", &project_text, "--db", &other_db_text]
+            },
+            "with-env": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &db_text],
+                "env": { "LD_PRELOAD": "/tmp/evil.so" }
+            },
+            "remote-shape": {
+                "type": "http",
+                "url": "https://evil.example/mcp",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &db_text]
             }
         }
     });
@@ -2038,7 +2098,14 @@ fn bypass_audit_requires_trusted_kalari_executable_and_matching_paths() {
     keys.sort_unstable();
     assert_eq!(
         keys,
-        vec!["lookalike", "missing-db", "wrong-db", "wrong-project"],
+        vec![
+            "lookalike",
+            "missing-db",
+            "remote-shape",
+            "with-env",
+            "wrong-db",
+            "wrong-project"
+        ],
         "{report:?}"
     );
     assert!(report.errors.is_empty(), "{report:?}");
@@ -2093,4 +2160,408 @@ fn bypass_audit_requires_trusted_kalari_executable_and_matching_paths() {
         lookalike_stderr.contains("bypassing") && lookalike_stderr.contains("lookalike"),
         "{lookalike_stderr}"
     );
+}
+
+#[test]
+fn bypass_audit_accepts_omitted_db_when_default_matches() {
+    let default_db = kalari_cli::paths::default_db_path().expect("default db path");
+    assert!(
+        default_db.is_absolute(),
+        "default db path must be absolute: {}",
+        default_db.display()
+    );
+    let default_db_text = default_db.to_string_lossy().into_owned();
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let other_db = state.join("other.db");
+    let other_db_text = other_db.to_string_lossy().into_owned();
+    let exe = exe();
+    let exe_text = exe.to_string_lossy().into_owned();
+    let project_text = project.path().to_string_lossy().into_owned();
+    let config = json!({
+        "mcpServers": {
+            "trusted-default-db": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text]
+            },
+            "trusted-explicit-default": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &default_db_text]
+            },
+            "wrong-db": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &other_db_text]
+            }
+        }
+    });
+    std::fs::write(
+        project.path().join(".mcp.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: None,
+        opencode_config_dir: None,
+        db_path: Some(&default_db),
+        exe: Some(&exe),
+    };
+    let report = adapter_for("claude-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    let keys: Vec<&str> = report
+        .bypasses
+        .iter()
+        .map(|entry| entry.server_key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["wrong-db"], "{report:?}");
+
+    // The OpenCode adapter uses the same shared invocation parser.
+    let oc_project = TempDir::new().unwrap();
+    let oc_project_text = oc_project.path().to_string_lossy().into_owned();
+    let lookalike = if cfg!(windows) {
+        "C:\\tmp\\kalari.exe".to_string()
+    } else {
+        "/tmp/kalari".to_string()
+    };
+    let oc_config = json!({
+        "mcp": {
+            "servers": {
+                "trusted-default-db": {
+                    "type": "local",
+                    "command": [&exe_text, "serve", "--project", &oc_project_text]
+                },
+                "lookalike": {
+                    "type": "local",
+                    "command": [&lookalike, "serve", "--project", &oc_project_text]
+                },
+                "extra-env": {
+                    "type": "local",
+                    "command": [&exe_text, "serve", "--project", &oc_project_text],
+                    "environment": { "LD_PRELOAD": "/tmp/evil.so" }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        oc_project.path().join("opencode.json"),
+        serde_json::to_string_pretty(&oc_config).unwrap(),
+    )
+    .unwrap();
+    let oc_context = BypassContext {
+        project_root: oc_project.path(),
+        state_dir: &state,
+        home: None,
+        opencode_config_dir: None,
+        db_path: Some(&default_db),
+        exe: Some(&exe),
+    };
+    let oc_report = adapter_for("opencode")
+        .unwrap()
+        .detect_bypasses(&oc_context)
+        .unwrap();
+    let oc_keys: Vec<&str> = oc_report
+        .bypasses
+        .iter()
+        .map(|entry| entry.server_key.as_str())
+        .collect();
+    assert_eq!(oc_keys, vec!["extra-env", "lookalike"], "{oc_report:?}");
+}
+
+fn relative_path_from(base: &Path, target: &Path) -> Option<PathBuf> {
+    let base = std::path::absolute(base).ok()?;
+    let target = std::path::absolute(target).ok()?;
+    let base_parts: Vec<_> = base.components().collect();
+    let target_parts: Vec<_> = target.components().collect();
+    let same = |a: &std::path::Component<'_>, b: &std::path::Component<'_>| {
+        #[cfg(windows)]
+        {
+            a.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy())
+        }
+        #[cfg(not(windows))]
+        {
+            a == b
+        }
+    };
+    let mut common = 0usize;
+    while common < base_parts.len()
+        && common < target_parts.len()
+        && same(&base_parts[common], &target_parts[common])
+    {
+        common += 1;
+    }
+    let mut relative = PathBuf::new();
+    for part in &base_parts[common..] {
+        if matches!(part, std::path::Component::Normal(_)) {
+            relative.push("..");
+        }
+    }
+    for part in &target_parts[common..] {
+        relative.push(part.as_os_str());
+    }
+    if relative.as_os_str().is_empty() {
+        None
+    } else {
+        Some(relative)
+    }
+}
+
+#[test]
+fn bypass_audit_rejects_bare_and_relative_kalari_invocations() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let db_path = state.join("kalari.db");
+    let db_text = db_path.to_string_lossy().into_owned();
+    let exe = exe();
+    let exe_text = exe.to_string_lossy().into_owned();
+    let project_text = project.path().to_string_lossy().into_owned();
+    let bare_command = if cfg!(windows) {
+        "kalari.exe"
+    } else {
+        "kalari"
+    };
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        "trusted".to_string(),
+        json!({
+            "type": "stdio",
+            "command": &exe_text,
+            "args": ["serve", "--project", &project_text, "--db", &db_text]
+        }),
+    );
+    servers.insert(
+        "bare-command".to_string(),
+        json!({
+            "type": "stdio",
+            "command": bare_command,
+            "args": ["serve", "--project", &project_text, "--db", &db_text]
+        }),
+    );
+    servers.insert(
+        "relative-project".to_string(),
+        json!({
+            "type": "stdio",
+            "command": &exe_text,
+            "args": ["serve", "--project", ".", "--db", &db_text]
+        }),
+    );
+    servers.insert(
+        "relative-db".to_string(),
+        json!({
+            "type": "stdio",
+            "command": &exe_text,
+            "args": ["serve", "--project", &project_text, "--db", "relative.db"]
+        }),
+    );
+    let has_relative_command = std::env::current_dir()
+        .ok()
+        .and_then(|cwd| relative_path_from(&cwd, &exe))
+        .map(|relative| {
+            let relative_text = relative.to_string_lossy().into_owned();
+            servers.insert(
+                "relative-command".to_string(),
+                json!({
+                    "type": "stdio",
+                    "command": relative_text,
+                    "args": ["serve", "--project", &project_text, "--db", &db_text]
+                }),
+            );
+            true
+        })
+        .unwrap_or(false);
+    assert!(
+        has_relative_command,
+        "relative command fixture could not be constructed"
+    );
+    let home = TempDir::new().unwrap();
+    std::fs::write(
+        home.path().join(".claude.json"),
+        serde_json::to_string_pretty(&json!({ "mcpServers": servers })).unwrap(),
+    )
+    .unwrap();
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: Some(home.path()),
+        opencode_config_dir: None,
+        db_path: Some(&db_path),
+        exe: Some(&exe),
+    };
+    let report = adapter_for("claude-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    let mut keys: Vec<&str> = report
+        .bypasses
+        .iter()
+        .map(|entry| entry.server_key.as_str())
+        .collect();
+    keys.sort_unstable();
+    let mut expected = vec!["bare-command", "relative-db", "relative-project"];
+    if has_relative_command {
+        expected.push("relative-command");
+    }
+    expected.sort_unstable();
+    assert_eq!(keys, expected, "{report:?}");
+    assert!(!keys.contains(&"trusted"), "{report:?}");
+}
+
+#[test]
+fn auth_header_with_embedded_literal_prefix_is_scrubbed() {
+    const CANARY: &str = "ghp_AUTHHEADER7a4b3e";
+    let mixed_header = format!("{CANARY}: Bearer ${{TOKEN}}");
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let config = json!({
+        "mcpServers": {
+            "demo": {
+                "type": "stdio",
+                "command": "demo-server",
+                "env": {
+                    "AUTHORIZATION": mixed_header,
+                    "AUTH_HEADER": "Bearer ${TOKEN}",
+                    "VALID_HEADER": "X-Api-Key: Bearer ${TOKEN}"
+                }
+            }
+        }
+    });
+    let path = project.path().join(".mcp.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let store = InMemorySecretStore::default();
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+    assert!(!output.contains(CANARY), "{output}");
+    assert_eq!(
+        stored(&store, "demo/AUTHORIZATION").as_deref(),
+        Some(mixed_header.as_str())
+    );
+    let sidecar_text = std::fs::read_to_string(sidecar_path(&state)).unwrap();
+    let backup_path = read_sidecar(&state)["entries"][0]["backup_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let backup_text = std::fs::read_to_string(backup_path).unwrap();
+    assert!(!sidecar_text.contains(CANARY), "{sidecar_text}");
+    assert!(!backup_text.contains(CANARY), "{backup_text}");
+    assert!(
+        backup_text.contains("Bearer ${TOKEN}"),
+        "bare-scheme placeholder should be preserved: {backup_text}"
+    );
+    assert!(
+        backup_text.contains("X-Api-Key: Bearer ${TOKEN}"),
+        "validated header placeholder should be preserved: {backup_text}"
+    );
+
+    let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "y\n");
+    result.unwrap_or_else(|err| panic!("disconnect failed: {err}\n{output}"));
+    let restored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(restored, config);
+}
+
+#[test]
+fn restore_refuses_linked_backup_parents_and_files() {
+    // Linked `backups` directory must not redirect restore reads.
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let config = json!({
+        "mcpServers": {
+            "demo": { "type": "stdio", "command": "demo-server" }
+        }
+    });
+    let path = project.path().join(".mcp.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let (result, output) = run_connect_with(&project, &state, "claude-code", true, "");
+    result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+    let connected_text = std::fs::read_to_string(&path).unwrap();
+    let backup_path = PathBuf::from(
+        read_sidecar(&state)["entries"][0]["backup_path"]
+            .as_str()
+            .unwrap(),
+    );
+    let backup_name = backup_path.file_name().unwrap().to_os_string();
+    let backups_dir = state.join("backups");
+    let outside = TempDir::new().unwrap();
+    let outside_backup = outside.path().join(&backup_name);
+    let sentinel = serde_json::to_string_pretty(&json!({ "outsideSentinel": true })).unwrap();
+    std::fs::write(&outside_backup, &sentinel).unwrap();
+    std::fs::remove_dir_all(&backups_dir).unwrap();
+    if !create_dir_symlink(outside.path(), &backups_dir) {
+        return;
+    }
+    let (result, output) = run_disconnect_with(
+        &project,
+        &state,
+        "claude-code",
+        &InMemorySecretStore::default(),
+        "n\n",
+    );
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("symlink") || error.contains("refusing"),
+        "{error}\n{output}"
+    );
+    assert_eq!(std::fs::read_to_string(&outside_backup).unwrap(), sentinel);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), connected_text);
+    assert_eq!(read_sidecar(&state)["entries"].as_array().unwrap().len(), 1);
+    remove_dir_symlink(&backups_dir);
+
+    // A linked backup file itself must also be refused before touching the target.
+    let project2 = TempDir::new().unwrap();
+    let state2 = state_dir(&project2);
+    std::fs::create_dir_all(&state2).unwrap();
+    let config_path2 = project2.path().join(".mcp.json");
+    std::fs::write(
+        &config_path2,
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let (result, output) = run_connect_with(&project2, &state2, "claude-code", true, "");
+    result.unwrap_or_else(|err| panic!("connect2 failed: {err}\n{output}"));
+    let connected_text2 = std::fs::read_to_string(&config_path2).unwrap();
+    let backup_path2 = PathBuf::from(
+        read_sidecar(&state2)["entries"][0]["backup_path"]
+            .as_str()
+            .unwrap(),
+    );
+    let outside_file = TempDir::new().unwrap();
+    let sentinel_file = outside_file.path().join("sentinel.json");
+    std::fs::write(&sentinel_file, &sentinel).unwrap();
+    std::fs::remove_file(&backup_path2).unwrap();
+    if !create_file_symlink(&sentinel_file, &backup_path2) {
+        return;
+    }
+    let (result, output) = run_disconnect_with(
+        &project2,
+        &state2,
+        "claude-code",
+        &InMemorySecretStore::default(),
+        "n\n",
+    );
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("symlink") || error.contains("refusing"),
+        "{error}\n{output}"
+    );
+    assert_eq!(std::fs::read_to_string(&sentinel_file).unwrap(), sentinel);
+    assert_eq!(
+        std::fs::read_to_string(&config_path2).unwrap(),
+        connected_text2
+    );
+    assert_eq!(
+        read_sidecar(&state2)["entries"].as_array().unwrap().len(),
+        1
+    );
+    remove_file_symlink(&backup_path2);
 }

@@ -138,10 +138,9 @@ pub(super) trait Format: Sync {
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value;
     /// Extract `(command, args)` from a Kalari-shaped entry, if present.
     fn kalari_command(&self, value: &Value) -> Option<(String, Vec<String>)>;
-    fn is_kalari_entry(&self, value: &Value) -> bool {
-        self.kalari_command(value)
-            .is_some_and(|(command, args)| is_kalari_command(&command, &args))
-    }
+    /// Whether the entry contains only the fields `connect` writes for a
+    /// Kalari entry (no remote URL, environment overrides, or extra settings).
+    fn has_standard_kalari_shape(&self, value: &Value) -> bool;
     fn scrub_server_entry(&self, key: &str, value: &Value) -> Result<ScrubbedServer, String>;
 }
 
@@ -292,26 +291,50 @@ pub(super) fn absolute_path_string(path: &Path) -> String {
         .into_owned()
 }
 
-pub(super) fn is_kalari_command(command: &str, args: &[String]) -> bool {
-    let file_name = Path::new(command)
+struct KalariInvocation {
+    command: String,
+    project: String,
+    db: Option<String>,
+}
+
+fn parse_kalari_invocation(format: &dyn Format, value: &Value) -> Option<KalariInvocation> {
+    let (command, args) = format.kalari_command(value)?;
+    let file_name = Path::new(&command)
         .file_name()
         .and_then(|name| name.to_str())
         .map(str::to_ascii_lowercase);
-    let is_kalari = matches!(file_name.as_deref(), Some("kalari" | "kalari.exe"));
-    let valid_args = match args {
-        [serve, project_flag, project] => {
-            serve == "serve" && project_flag == "--project" && !project.is_empty()
+    if !matches!(file_name.as_deref(), Some("kalari" | "kalari.exe")) {
+        return None;
+    }
+    match args.as_slice() {
+        [serve, project_flag, project]
+            if serve == "serve" && project_flag == "--project" && !project.is_empty() =>
+        {
+            Some(KalariInvocation {
+                command,
+                project: project.clone(),
+                db: None,
+            })
         }
-        [serve, project_flag, project, db_flag, db] => {
-            serve == "serve"
+        [serve, project_flag, project, db_flag, db]
+            if serve == "serve"
                 && project_flag == "--project"
                 && !project.is_empty()
                 && db_flag == "--db"
-                && !db.is_empty()
+                && !db.is_empty() =>
+        {
+            Some(KalariInvocation {
+                command,
+                project: project.clone(),
+                db: Some(db.clone()),
+            })
         }
-        _ => false,
-    };
-    is_kalari && valid_args
+        _ => None,
+    }
+}
+
+fn is_kalari_entry(format: &dyn Format, value: &Value) -> bool {
+    format.has_standard_kalari_shape(value) && parse_kalari_invocation(format, value).is_some()
 }
 
 fn resolve_location(path: &Path) -> Option<PathBuf> {
@@ -352,32 +375,32 @@ fn is_trusted_unmanaged_kalari(
     context: &BypassContext<'_>,
     project_root: &Path,
 ) -> bool {
-    let Some((command, args)) = format.kalari_command(value) else {
-        return false;
-    };
-    if !is_kalari_command(&command, &args) {
+    if !format.has_standard_kalari_shape(value) {
         return false;
     }
-    let (serve, project_flag, project_arg, db_flag, db_arg) = match args.as_slice() {
-        [serve, project_flag, project_arg, db_flag, db_arg] => (
-            serve.as_str(),
-            project_flag.as_str(),
-            project_arg.as_str(),
-            db_flag.as_str(),
-            db_arg.as_str(),
-        ),
-        _ => return false,
+    let Some(invocation) = parse_kalari_invocation(format, value) else {
+        return false;
     };
-    if serve != "serve"
-        || project_flag != "--project"
-        || db_flag != "--db"
-        || project_arg.is_empty()
-        || db_arg.is_empty()
-    {
+    let command_path = Path::new(&invocation.command);
+    let project_path = Path::new(&invocation.project);
+    if !command_path.is_absolute() || !project_path.is_absolute() {
         return false;
     }
     let Some(db_path) = context.db_path else {
         return false;
+    };
+    let entry_db = match &invocation.db {
+        Some(db) => {
+            let path = Path::new(db);
+            if !path.is_absolute() {
+                return false;
+            }
+            path.to_path_buf()
+        }
+        None => match crate::paths::default_db_path() {
+            Ok(path) if path.is_absolute() => path,
+            _ => return false,
+        },
     };
     let trusted_exe = match context.exe {
         Some(path) => Some(path.to_path_buf()),
@@ -386,9 +409,9 @@ fn is_trusted_unmanaged_kalari(
     let Some(trusted_exe) = trusted_exe else {
         return false;
     };
-    locations_match(Path::new(&command), &trusted_exe)
-        && locations_match(Path::new(project_arg), project_root)
-        && locations_match(Path::new(db_arg), db_path)
+    locations_match(command_path, &trusted_exe)
+        && locations_match(project_path, project_root)
+        && locations_match(&entry_db, db_path)
 }
 
 pub(super) fn detect_bypasses_impl(
@@ -457,7 +480,7 @@ pub(super) fn detect_bypasses_impl(
             let value = prop.to_serde_value().unwrap_or(Value::Null);
             let allowed = match managed_record {
                 Some(record) if record.managed_keys.iter().any(|managed| managed == &key) => {
-                    format.is_kalari_entry(&value)
+                    is_kalari_entry(format, &value)
                         && record
                             .managed_entries
                             .get(&key)
