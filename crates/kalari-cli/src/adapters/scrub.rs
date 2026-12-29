@@ -58,10 +58,40 @@ fn is_template_placeholder(value: &str) -> bool {
     }
 }
 
-fn is_embedded_expansion_template(value: &str) -> bool {
+const SUSPICIOUS_FRAMING: &[&str] = &[
+    "secret",
+    "token",
+    "pass",
+    "key",
+    "auth",
+    "bearer",
+    "basic",
+    "credential",
+    "cookie",
+    "sk-",
+    "ghp_",
+    "github",
+    "glpat",
+    "xox",
+];
+
+fn safe_literal_framing(literal: &str) -> bool {
+    let lower = literal.to_ascii_lowercase();
+    !lower
+        .chars()
+        .any(|ch| !(ch.is_ascii_alphabetic() || matches!(ch, '-' | '_' | '.')))
+        && !SUSPICIOUS_FRAMING
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
+fn safe_embedded_expansion_template(value: &str) -> bool {
     let mut rest = value;
     let mut found = false;
     while let Some(start) = rest.find("${") {
+        if !safe_literal_framing(&rest[..start]) {
+            return false;
+        }
         let after = &rest[start..];
         let Some(end) = after.find('}') else {
             return false;
@@ -72,7 +102,7 @@ fn is_embedded_expansion_template(value: &str) -> bool {
         found = true;
         rest = &after[end + 1..];
     }
-    found
+    found && (rest.is_empty() || safe_literal_framing(rest))
 }
 
 fn is_auth_header_placeholder(value: &str) -> bool {
@@ -90,6 +120,10 @@ fn is_auth_header_placeholder(value: &str) -> bool {
     false
 }
 
+fn is_safe_url_username(user: &str) -> bool {
+    !user.is_empty() && safe_literal_framing(user)
+}
+
 fn is_url_password_template(value: &str) -> bool {
     let Some((_, rest)) = value.split_once("://") else {
         return false;
@@ -101,25 +135,30 @@ fn is_url_password_template(value: &str) -> bool {
     let Some((user, password)) = userinfo.split_once(':') else {
         return false;
     };
-    (is_brace_placeholder(user) || is_template_placeholder(user))
-        && (is_brace_placeholder(password) || is_template_placeholder(password))
+    let valid_user =
+        is_brace_placeholder(user) || is_template_placeholder(user) || is_safe_url_username(user);
+    valid_user && (is_brace_placeholder(password) || is_template_placeholder(password))
 }
 
-fn is_placeholder(value: &str) -> bool {
-    if value.starts_with("keychain:")
-        || is_template_placeholder(value)
+fn is_placeholder_body(value: &str, allow_embedded: bool) -> bool {
+    is_template_placeholder(value)
         || is_brace_placeholder(value)
         || is_auth_header_placeholder(value)
         || is_url_password_template(value)
-    {
+        || (allow_embedded && safe_embedded_expansion_template(value))
+}
+
+fn is_placeholder(value: &str) -> bool {
+    if value.starts_with("keychain:") {
+        return true;
+    }
+    if is_placeholder_body(value, true) {
         return true;
     }
     if let Some((flag, rest)) = value.split_once('=')
         && flag.starts_with('-')
     {
-        return is_template_placeholder(rest)
-            || is_embedded_expansion_template(rest)
-            || is_auth_header_placeholder(rest);
+        return is_placeholder_body(rest, false);
     }
     false
 }

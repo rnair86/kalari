@@ -871,11 +871,14 @@ fn mixed_literal_secret_with_placeholder_is_scrubbed_not_treated_as_placeholder(
     std::fs::create_dir_all(&state).unwrap();
     let mixed_env = "real-secret-${SUFFIX}";
     let mixed_url = "postgres://${USER}:realpass@${HOST}/db";
+    let mixed_arg = "--token=prefix-${VAR}";
+    let mixed_arg2 = "--token=real-secret-${SUFFIX}";
     let config = json!({
         "mcpServers": {
             "demo": {
                 "type": "stdio",
                 "command": "demo-server",
+                "args": [mixed_arg, mixed_arg2],
                 "env": {
                     "API_KEY": mixed_env,
                     "DATABASE_URL": mixed_url,
@@ -908,6 +911,8 @@ fn mixed_literal_secret_with_placeholder_is_scrubbed_not_treated_as_placeholder(
         stored(&store, "demo/DATABASE_URL").as_deref(),
         Some(mixed_url)
     );
+    assert_eq!(stored(&store, "demo/TOKEN").as_deref(), Some(mixed_arg));
+    assert_eq!(stored(&store, "demo/TOKEN_2").as_deref(), Some(mixed_arg2));
 
     let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "y\n");
     result.unwrap_or_else(|err| panic!("disconnect failed: {err}\n{output}"));
@@ -960,7 +965,8 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
                     "--header=Bearer ${TOKEN}",
                     "--header",
                     "Authorization: Bearer ${TOKEN}",
-                    "--token=prefix-${VAR}",
+                    "--token",
+                    "prefix-${VAR}",
                     "--config={file:./config.json}",
                     "--data=${DATA:-fallback}",
                     "--token=${API_TOKEN}"
@@ -972,6 +978,7 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
                     "AUTHORIZATION": "Authorization: Bearer ${TOKEN}",
                     "AUTH_HEADER": "Bearer ${TOKEN}",
                     "DATABASE_URL": "postgres://${USER}:${PASS}@host/db",
+                    "DATABASE_URL_APP": "postgres://app:${PASS}@host/db",
                     "LEGACY": "keychain:demo/EXISTING",
                     "MODE": "fast"
                 }
@@ -1004,6 +1011,7 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
                         "AUTH_HEADER": "Bearer ${TOKEN}",
                         "OC_AUTH_HEADER": "Bearer {env:TOKEN}",
                         "DATABASE_URL": "postgres://${USER}:${PASS}@host/db",
+                        "DATABASE_URL_APP": "postgres://app:${PASS}@host/db",
                         "LEGACY": "keychain:demo/EXISTING",
                         "MODE": "fast"
                     }
@@ -1030,6 +1038,9 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
         Some(CANARY_ENV)
     );
     assert_eq!(stored(&store, "demo/API_KEY"), None);
+    assert_eq!(stored(&store, "demo/TOKEN"), None);
+    assert_eq!(stored(&store, "demo/DATABASE_URL"), None);
+    assert_eq!(stored(&store, "demo/DATABASE_URL_APP"), None);
 
     let claude_placeholders = [
         "${API_KEY}",
@@ -1038,8 +1049,9 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
         "Authorization: Bearer ${TOKEN}",
         "Bearer ${TOKEN}",
         "postgres://${USER}:${PASS}@host/db",
+        "postgres://app:${PASS}@host/db",
         "--header=Bearer ${TOKEN}",
-        "--token=prefix-${VAR}",
+        "prefix-${VAR}",
         "--config={file:./config.json}",
         "${DATA:-fallback}",
         "${API_TOKEN}",
@@ -1052,6 +1064,7 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
         "Bearer ${TOKEN}",
         "Bearer {env:TOKEN}",
         "postgres://${USER}:${PASS}@host/db",
+        "postgres://app:${PASS}@host/db",
         "--config={file:./config.json}",
         "${DATA:-fallback}",
         "${API_KEY}",
