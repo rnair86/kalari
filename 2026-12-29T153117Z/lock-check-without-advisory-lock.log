@@ -1,0 +1,18 @@
+Lock check run: temporarily commented out `AdvisoryLock::acquire` in:
+1. `crates/kalari-storage/src/onboard.rs` (`add_server`)
+2. `crates/kalari-cli/src/adapters/mod.rs` (`connect_impl`)
+
+Results:
+1. `onboard::tests::concurrent_add_server_writes_preserve_all_four_servers` -> FAILED (0.32s)
+   crates\kalari-storage\src\onboard.rs:427:9:
+   assertion `left == right` failed: [ServerName("server-0")]
+     left: 1
+    right: 4
+
+2. `connect::concurrent_connects_preserve_all_four_sidecar_entries` -> FAILED (0.26s)
+   crates\kalari-cli\tests\adapters_and_doctor\connect.rs:548:5:
+   assertion `left == right` failed: {"entries":[{"agent":"claude-code",...}],"version":1}
+     left: 1
+    right: 4
+
+Both `AdvisoryLock::acquire` calls were immediately restored afterward.

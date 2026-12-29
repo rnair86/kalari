@@ -1,0 +1,33 @@
+Commands (Run 2026-12-29T15:36:49Z, commit d590afc, Windows MSVC 14.52.37025):
+- cargo fmt --all -- --check -> exit 0
+- cargo clippy --workspace --all-targets -- -D warnings -> exit 0
+- cargo test --workspace -> exit 0
+
+Suite summary:
+- kalari-cli (lib): 3 passed; 0 failed; 0 ignored
+- kalari-cli (bin): 0 passed; 0 failed; 0 ignored
+- kalari-cli (adapters_and_doctor): 40 passed; 0 failed; 0 ignored (1.17s)
+- kalari-cli (add_server): 12 passed; 0 failed; 0 ignored (0.36s)
+- kalari-cli (history_cli): 2 passed; 0 failed; 0 ignored (0.12s)
+- kalari-cli (perf_budget): 1 passed; 0 failed; 0 ignored (0.91s)
+- kalari-cli (review_cli): 3 passed; 0 failed; 0 ignored (0.11s)
+- kalari-cli (serve_cli): 3 passed; 0 failed; 0 ignored (3.18s)
+- kalari-cli (skill_cli): 4 passed; 0 failed; 0 ignored (0.12s)
+- kalari-core (lib): 34 passed; 0 failed; 0 ignored (0.01s)
+- kalari-mcp (lib): 33 passed; 0 failed; 0 ignored (0.06s)
+- kalari-mcp (change_detection): 13 passed; 0 failed; 0 ignored (0.27s)
+- kalari-mcp (elicitation_flow): 11 passed; 0 failed; 0 ignored (0.17s)
+- kalari-mcp (fake_server_smoke): 1 passed; 0 failed; 0 ignored (0.03s)
+- kalari-mcp (fault_isolation): 9 passed; 0 failed; 0 ignored (5.77s)
+- kalari-mcp (inspect_server): 2 passed; 0 failed; 0 ignored (0.51s)
+- kalari-mcp (load_skill): 10 passed; 0 failed; 0 ignored (5.57s)
+- kalari-mcp (passthrough_skeleton): 5 passed; 0 failed; 0 ignored (0.33s)
+- kalari-mcp (perf_budget): 2 passed; 0 failed; 0 ignored (0.90s)
+- kalari-mcp (policy_reload): 5 passed; 0 failed; 0 ignored (0.17s)
+- kalari-mcp (secret_redaction): 6 passed; 0 failed; 0 ignored (0.25s)
+- kalari-skills (lib): 1 passed; 0 failed; 0 ignored (0.00s)
+- kalari-skills (skill_lifecycle): 12 passed; 0 failed; 0 ignored (0.10s)
+- kalari-storage (lib): 24 passed; 0 failed; 1 ignored (0.96s) [os_keychain_round_trip: needs unlocked OS keychain]
+- Doc-tests (all crates): 0 passed; 0 failed; 0 ignored
+
+Total: 236 passed; 0 failed; 1 ignored
