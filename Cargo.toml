@@ -14,6 +14,14 @@ edition = "2024"
 license = "MIT"
 rust-version = "1.89"
 
+# Keep debug/test binaries compact enough for the Gate 2 idle RSS budget
+# (unoptimized debug code pages can push the Linux process over 20 MB).
+[profile.dev]
+opt-level = 1
+
+[profile.test]
+opt-level = 1
+
 [workspace.dependencies]
 keyring = "4.2"
 base64 = "0.23"
