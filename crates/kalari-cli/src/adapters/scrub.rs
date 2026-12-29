@@ -121,7 +121,8 @@ fn is_auth_header_placeholder(value: &str) -> bool {
 }
 
 fn is_safe_url_username(user: &str) -> bool {
-    !user.is_empty() && safe_literal_framing(user)
+    user.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
 }
 
 fn is_url_password_template(value: &str) -> bool {

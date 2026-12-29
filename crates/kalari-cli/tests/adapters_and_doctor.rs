@@ -979,6 +979,8 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
                     "AUTH_HEADER": "Bearer ${TOKEN}",
                     "DATABASE_URL": "postgres://${USER}:${PASS}@host/db",
                     "DATABASE_URL_APP": "postgres://app:${PASS}@host/db",
+                    "DATABASE_URL_DIGITS": "postgres://app1:${PASS}@host/db",
+                    "REDIS_URL": "redis://:${PASS}@host:6379/0",
                     "LEGACY": "keychain:demo/EXISTING",
                     "MODE": "fast"
                 }
@@ -1012,6 +1014,8 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
                         "OC_AUTH_HEADER": "Bearer {env:TOKEN}",
                         "DATABASE_URL": "postgres://${USER}:${PASS}@host/db",
                         "DATABASE_URL_APP": "postgres://app:${PASS}@host/db",
+                        "DATABASE_URL_DIGITS": "postgres://app1:${PASS}@host/db",
+                        "REDIS_URL": "redis://:${PASS}@host:6379/0",
                         "LEGACY": "keychain:demo/EXISTING",
                         "MODE": "fast"
                     }
@@ -1041,6 +1045,8 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
     assert_eq!(stored(&store, "demo/TOKEN"), None);
     assert_eq!(stored(&store, "demo/DATABASE_URL"), None);
     assert_eq!(stored(&store, "demo/DATABASE_URL_APP"), None);
+    assert_eq!(stored(&store, "demo/DATABASE_URL_DIGITS"), None);
+    assert_eq!(stored(&store, "demo/REDIS_URL"), None);
 
     let claude_placeholders = [
         "${API_KEY}",
@@ -1050,6 +1056,8 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
         "Bearer ${TOKEN}",
         "postgres://${USER}:${PASS}@host/db",
         "postgres://app:${PASS}@host/db",
+        "postgres://app1:${PASS}@host/db",
+        "redis://:${PASS}@host:6379/0",
         "--header=Bearer ${TOKEN}",
         "prefix-${VAR}",
         "--config={file:./config.json}",
@@ -1065,6 +1073,8 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
         "Bearer {env:TOKEN}",
         "postgres://${USER}:${PASS}@host/db",
         "postgres://app:${PASS}@host/db",
+        "postgres://app1:${PASS}@host/db",
+        "redis://:${PASS}@host:6379/0",
         "--config={file:./config.json}",
         "${DATA:-fallback}",
         "${API_KEY}",
