@@ -794,6 +794,53 @@ fn connect_stores_plaintext_secrets_in_keychain_and_restores_with_opt_in_refill(
     );
 }
 
+struct NoWriteStore {
+    inner: InMemorySecretStore,
+}
+
+impl SecretStore for NoWriteStore {
+    fn get(&self, reference: &SecretRef) -> kalari_core::Result<Option<String>> {
+        self.inner.get(reference)
+    }
+
+    fn set(&self, _reference: &SecretRef, _value: &str) -> kalari_core::Result<()> {
+        Err(KalariError::Storage(
+            "unexpected keychain write for an identical existing secret".to_string(),
+        ))
+    }
+
+    fn delete(&self, _reference: &SecretRef) -> kalari_core::Result<()> {
+        Err(KalariError::Storage(
+            "unexpected keychain delete for an identical existing secret".to_string(),
+        ))
+    }
+}
+
+#[test]
+fn connect_reuses_identical_existing_keychain_secret_without_rewriting_it() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_claude_config(&project);
+    let inner = store_with(&[
+        ("demo/API_KEY", CANARY_ENV),
+        ("demo/TOKEN", &format!("--token={CANARY_ARG}")),
+    ]);
+    let store = NoWriteStore { inner };
+
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+    let sidecar = read_sidecar(&state);
+    assert_eq!(sidecar["entries"].as_array().unwrap().len(), 1);
+    let connected: Value =
+        serde_json::from_str(&std::fs::read_to_string(project.path().join(".mcp.json")).unwrap())
+            .unwrap();
+    assert!(connected["mcpServers"]["kalari"].is_object());
+    let api_ref = SecretRef::parse("keychain:demo/API_KEY").unwrap().unwrap();
+    assert_eq!(store.get(&api_ref).unwrap().as_deref(), Some(CANARY_ENV));
+}
+
 #[test]
 fn connect_refuses_to_overwrite_existing_keychain_secret_before_writing_config() {
     let project = TempDir::new().unwrap();
