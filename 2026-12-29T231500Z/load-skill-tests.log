@@ -1,0 +1,19 @@
+
+running 14 tests
+test upstream_tools_stay_listed_when_the_skill_catalog_fails ... ok
+test initialize_omits_instructions_when_empty_or_unconfigured ... ok
+test refuses_a_file_argument_that_is_not_a_string ... ok
+test get_info_reads_skills_fresh_without_caching ... ok
+test a_deny_rule_added_during_approval_wins ... ok
+test a_stateless_client_approves_through_input_required ... ok
+test history_keeps_only_known_argument_names ... ok
+test initialize_and_discover_include_installed_skill_instructions ... ok
+test refuses_files_outside_the_skill_and_unknown_skills ... ok
+test an_approved_ask_serves_the_skill ... ok
+test loads_skill_and_files_by_default_and_logs_each_load ... ok
+test rules_named_for_load_skill_override_the_default_allow ... ok
+test initialize_instructions_cap_300_long_skills_at_2000_chars ... ok
+test catalog_stays_within_2000_characters ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.49s
+

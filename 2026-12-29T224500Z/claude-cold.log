@@ -1,0 +1,14 @@
+PASS review-diff | kalari: review-diff | native: - | other: ToolSearch | connected success 9s
+PASS act-on-review | kalari: act-on-review | native: - | other: ToolSearch | connected success 10s
+PASS agent-routing | kalari: agent-routing,ask-question | native: - | other: ToolSearch,Read,Read | connected success 14s
+PASS ask-question | kalari: ask-question | native: - | other: Glob,ToolSearch | connected success 10s
+PASS build-ui | kalari: build-ui | native: - | other: ToolSearch | connected success 18s
+PASS discuss-further | kalari: discuss-further | native: - | other: ToolSearch | connected success 5s
+PASS explain-further | kalari: explain-further,ask-question | native: - | other: ToolSearch | connected success 10s
+PASS prove-it-works | kalari: prove-it-works,ask-question | native: - | other: ToolSearch,Read,Glob | connected success 9s
+PASS slicer | kalari: slicer | native: - | other: ToolSearch,Read | connected success 18s
+PASS work-issue | kalari: work-issue,ask-question | native: - | other: ToolSearch,Read | connected success 12s
+PASS write-ticket | kalari: write-ticket | native: - | other: ToolSearch,Glob | connected success 15s
+PASS (none) | kalari: - | native: - | other: - | connected success 4s
+PASS (none) | kalari: - | native: - | other: - | connected success 3s
+SUMMARY: skills 11/11, negatives 2/2

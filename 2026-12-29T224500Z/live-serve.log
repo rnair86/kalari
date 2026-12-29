@@ -1,0 +1,15 @@
+PASS empty DB omits instructions: {"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"kalari","version":"0.1.0"}}
+PASS 2025-11-25 initialize instructions:
+Kalari has installed skills. When one fits the task, load it with Kalari's load_skill tool:
+- act-on-review: Use when you are the author responding to code review findings, from review-diff, a PR comment, or any other reviewer, before changing code in response
+- agent-routing: Use when choosing a CLI agent, delegating to a worker or orchestrator (3+ parallel worktrees), picking a code reviewer's agent or family, resuming a wo
+- ask-question: Use before asking the user any question or clarification, including ambiguous requirements, design choices, and approval requests.
+- build-ui: Use when designing, building, changing, restyling, or reviewing a web front end in any framework, such as pages, components, layouts, forms, and overla
+- discuss-further: Use when the user picks "Discuss further" on a question you asked.
+- explain-further: Use when the user picks "Explain further" on a question you asked, or asks you to explain such a question more simply.
+- prove-it-works: Prove a change works by running it end-to-end and collecting screenshots, logs, or command output as evidence. Use when asked to verify implemented beh
+- review-diff: Use when asked to review a code diff, branch, PR, work-in-progress changes, or follow-up fix commits (re-review), or when work-issue reaches its review
+- slicer: Break a plan, spec, epic, or oversized ticket into small, independently verifiable slices with done checks, dependencies, and a coverage map. Use when 
+- work-issue: Use when asked to start, implement, fix, resume, or finish post-merge cleanup for a Jira ticket or GitHub issue through PR and closure. Excludes ticket
+- write-ticket: Create, rewrite, refine, or split Jira tickets and GitHub issues into self-contained implementation blueprints with story points. Use whenever filing a
+PASS 2026-07-28 server/discover instructions match 2025-11-25 exactly.
