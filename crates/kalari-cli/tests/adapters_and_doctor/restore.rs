@@ -557,6 +557,14 @@ fn restore_and_connect_refuse_linked_opencode_directories() {
     eprintln!("VERIFIED: linked .opencode directory refused by connect before target changed");
 }
 
+fn hand_edit_target(path: &std::path::Path) -> String {
+    let mut edited: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    edited["userEdit"] = json!({ "keep": true });
+    let text = serde_json::to_string_pretty(&edited).unwrap();
+    std::fs::write(path, &text).unwrap();
+    text
+}
+
 #[test]
 fn restore_refuses_linked_backup_parents_and_files() {
     // Linked `backups` directory must not redirect restore reads.
@@ -572,11 +580,7 @@ fn restore_refuses_linked_backup_parents_and_files() {
     std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
     let (result, output) = run_connect_with(&project, &state, "claude-code", true, "");
     result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
-    let mut hand_edited: Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    hand_edited["userEdit"] = json!({ "keep": true });
-    let hand_edited_text = serde_json::to_string_pretty(&hand_edited).unwrap();
-    std::fs::write(&path, &hand_edited_text).unwrap();
+    let hand_edited_text = hand_edit_target(&path);
     let backup_path = PathBuf::from(
         read_sidecar(&state)["entries"][0]["backup_path"]
             .as_str()
@@ -592,6 +596,7 @@ fn restore_refuses_linked_backup_parents_and_files() {
     if !create_dir_symlink(outside.path(), &backups_dir) {
         return;
     }
+    let sidecar_before = std::fs::read(sidecar_path(&state)).unwrap();
     let (result, output) = run_disconnect_with(
         &project,
         &state,
@@ -606,7 +611,7 @@ fn restore_refuses_linked_backup_parents_and_files() {
     );
     assert_eq!(std::fs::read_to_string(&outside_backup).unwrap(), sentinel);
     assert_eq!(std::fs::read_to_string(&path).unwrap(), hand_edited_text);
-    assert_eq!(read_sidecar(&state)["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(std::fs::read(sidecar_path(&state)).unwrap(), sidecar_before);
     remove_dir_symlink(&backups_dir);
     eprintln!(
         "VERIFIED: linked backups directory refused before hand-edited target or sidecar changed"
@@ -624,11 +629,7 @@ fn restore_refuses_linked_backup_parents_and_files() {
     .unwrap();
     let (result, output) = run_connect_with(&project2, &state2, "claude-code", true, "");
     result.unwrap_or_else(|err| panic!("connect2 failed: {err}\n{output}"));
-    let mut hand_edited2: Value =
-        serde_json::from_str(&std::fs::read_to_string(&config_path2).unwrap()).unwrap();
-    hand_edited2["userEdit"] = json!({ "keep": true });
-    let hand_edited_text2 = serde_json::to_string_pretty(&hand_edited2).unwrap();
-    std::fs::write(&config_path2, &hand_edited_text2).unwrap();
+    let hand_edited_text2 = hand_edit_target(&config_path2);
     let backup_path2 = PathBuf::from(
         read_sidecar(&state2)["entries"][0]["backup_path"]
             .as_str()
@@ -641,6 +642,7 @@ fn restore_refuses_linked_backup_parents_and_files() {
     if !create_file_symlink(&sentinel_file, &backup_path2) {
         return;
     }
+    let sidecar_before2 = std::fs::read(sidecar_path(&state2)).unwrap();
     let (result, output) = run_disconnect_with(
         &project2,
         &state2,
@@ -659,8 +661,8 @@ fn restore_refuses_linked_backup_parents_and_files() {
         hand_edited_text2
     );
     assert_eq!(
-        read_sidecar(&state2)["entries"].as_array().unwrap().len(),
-        1
+        std::fs::read(sidecar_path(&state2)).unwrap(),
+        sidecar_before2
     );
     remove_file_symlink(&backup_path2);
     eprintln!("VERIFIED: linked backup file refused before hand-edited target or sidecar changed");
