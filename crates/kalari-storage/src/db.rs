@@ -3,7 +3,9 @@ use kalari_core::{
     ServerName, ServerStatus, ToolDefinition, ToolReviewRecord, ToolStatus,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const SCHEMA_V1: &str = r#"
@@ -516,36 +518,78 @@ impl Database {
     }
 }
 
+/// Lazy shared SQLite connection for storage adapters in the same process.
+#[derive(Clone)]
+pub(crate) struct CachedDatabase {
+    db_path: PathBuf,
+    connection: Arc<Mutex<Option<Database>>>,
+}
+
+impl fmt::Debug for CachedDatabase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedDatabase")
+            .field("db_path", &self.db_path)
+            .finish()
+    }
+}
+
+impl CachedDatabase {
+    pub(crate) fn new(db_path: PathBuf) -> Self {
+        Self {
+            db_path,
+            connection: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub(crate) fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
+    pub(crate) fn with_db<T>(&self, operation: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
+        let mut guard = self
+            .connection
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.is_none() {
+            *guard = Some(Database::open(&self.db_path)?);
+        }
+        let db = guard
+            .as_ref()
+            .expect("database connection just initialized");
+        operation(db)
+    }
+}
+
 /// Thread-safe `CatalogStore` adapter backed by a local SQLite WAL file.
 #[derive(Debug, Clone)]
 pub struct SqliteCatalogStore {
-    db_path: PathBuf,
+    cache: CachedDatabase,
 }
 
 impl SqliteCatalogStore {
     pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
+        Self {
+            cache: CachedDatabase::new(db_path),
+        }
     }
 
     pub fn db_path(&self) -> &Path {
-        &self.db_path
+        self.cache.db_path()
     }
 }
 
 impl CatalogStore for SqliteCatalogStore {
     fn list_approved_tools(&self) -> Result<Vec<ApprovedToolRecord>> {
-        let db = Database::open(&self.db_path)?;
-        db.list_approved_tools()
+        self.cache.with_db(|db| db.list_approved_tools())
     }
 
     fn get_approved_server_command(&self, server: &ServerName) -> Result<Option<ServerLaunchSpec>> {
-        let db = Database::open(&self.db_path)?;
-        db.get_approved_server_command(server)
+        self.cache
+            .with_db(|db| db.get_approved_server_command(server))
     }
 
     fn get_approved_server(&self, server: &ServerName) -> Result<Option<ApprovedServerRecord>> {
-        let db = Database::open(&self.db_path)?;
-        db.get_approved_server(server)
+        self.cache.with_db(|db| db.get_approved_server(server))
     }
 
     fn hold_server_command_change(
@@ -554,23 +598,20 @@ impl CatalogStore for SqliteCatalogStore {
         pending_hash: &str,
         pending_command_json: &str,
     ) -> Result<()> {
-        let db = Database::open(&self.db_path)?;
-        db.hold_server_command_change(server, pending_hash, pending_command_json)
+        self.cache
+            .with_db(|db| db.hold_server_command_change(server, pending_hash, pending_command_json))
     }
 
     fn list_server_tools(&self, server: &ServerName) -> Result<Vec<ToolReviewRecord>> {
-        let db = Database::open(&self.db_path)?;
-        db.list_server_tools(server)
+        self.cache.with_db(|db| db.list_server_tools(server))
     }
 
     fn hold_new_tool(&self, server: &ServerName, def: &ToolDefinition) -> Result<()> {
-        let db = Database::open(&self.db_path)?;
-        db.hold_new_tool(server, def)
+        self.cache.with_db(|db| db.hold_new_tool(server, def))
     }
 
     fn hold_changed_tool(&self, server: &ServerName, def: &ToolDefinition) -> Result<()> {
-        let db = Database::open(&self.db_path)?;
-        db.hold_changed_tool(server, def)
+        self.cache.with_db(|db| db.hold_changed_tool(server, def))
     }
 }
 

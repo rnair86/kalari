@@ -1,0 +1,307 @@
+//! Secret detection and scrubbing helpers for agent server definitions.
+
+use kalari_core::{SecretRef, ServerLaunchSpec, ServerName, migrate_secrets};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// The server name used for scrub keychain accounts; falls back to a
+/// deterministic safe name for keys that are not valid Kalari server names.
+pub(super) fn scrub_server_name(key: &str) -> ServerName {
+    if let Ok(name) = ServerName::parse(key) {
+        return name;
+    }
+    let mut sanitized: String = key
+        .chars()
+        .map(|ch| {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '-' {
+                lower
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        sanitized = "server".to_string();
+    }
+    ServerName::parse(sanitized).unwrap_or_else(|_| ServerName::parse("server").unwrap())
+}
+
+const SUSPICIOUS_FRAMING: &[&str] = &[
+    "secret",
+    "token",
+    "pass",
+    "key",
+    "auth",
+    "bearer",
+    "basic",
+    "credential",
+    "cookie",
+    "sk-",
+    "ghp_",
+    "github",
+    "glpat",
+    "xox",
+];
+
+fn is_brace_placeholder(value: &str) -> bool {
+    let Some(inner) = value
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    if inner.contains("${") || inner.contains('}') {
+        return false;
+    }
+    let name = match inner.split_once(":-") {
+        Some((name, default)) => {
+            // A detected secret may fall back to a literal value that looks
+            // harmless but is still a credential. Never preserve non-empty
+            // literal defaults; only allow an empty fallback `${VAR:-}`.
+            if !default.is_empty() {
+                return false;
+            }
+            name
+        }
+        None => inner,
+    };
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn is_template_placeholder(value: &str) -> bool {
+    match value
+        .strip_prefix("{env:")
+        .or_else(|| value.strip_prefix("{file:"))
+    {
+        Some(rest) => {
+            rest.len() > 1 && rest.ends_with('}') && !rest[..rest.len() - 1].contains('}')
+        }
+        None => false,
+    }
+}
+
+fn safe_literal_framing(literal: &str) -> bool {
+    let lower = literal.to_ascii_lowercase();
+    !lower
+        .chars()
+        .any(|ch| !(ch.is_ascii_alphabetic() || matches!(ch, '-' | '_' | '.')))
+        && !SUSPICIOUS_FRAMING
+            .iter()
+            .any(|marker| lower.contains(marker))
+}
+
+fn safe_embedded_expansion_template(value: &str) -> bool {
+    let mut rest = value;
+    let mut found = false;
+    while let Some(start) = rest.find("${") {
+        if !safe_literal_framing(&rest[..start]) {
+            return false;
+        }
+        let after = &rest[start..];
+        let Some(end) = after.find('}') else {
+            return false;
+        };
+        if !is_brace_placeholder(&after[..=end]) {
+            return false;
+        }
+        found = true;
+        rest = &after[end + 1..];
+    }
+    found && (rest.is_empty() || safe_literal_framing(rest))
+}
+
+fn is_auth_header_prefix(prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return true;
+    }
+    let Some((name, spacing)) = prefix.split_once(':') else {
+        return false;
+    };
+    if spacing.chars().any(|ch| ch != ' ') || name.is_empty() || name.len() > 128 {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if ["sk-", "ghp_", "github_pat_", "glpat-", "xoxb-", "xoxp-"]
+        .iter()
+        .any(|token_prefix| lower.starts_with(token_prefix))
+    {
+        return false;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+}
+
+fn is_auth_header_placeholder(value: &str) -> bool {
+    for scheme in ["Bearer ", "Basic "] {
+        if let Some(index) = value.find(scheme) {
+            let prefix = &value[..index];
+            let token = &value[index + scheme.len()..];
+            if is_auth_header_prefix(prefix)
+                && (is_brace_placeholder(token) || is_template_placeholder(token))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_safe_url_username(user: &str) -> bool {
+    user.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+}
+
+fn is_url_password_template(value: &str) -> bool {
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let remainder = &rest[authority.len()..];
+    let lower_remainder = remainder.to_ascii_lowercase();
+    if remainder.contains(['?', '#']) {
+        // Query strings and fragments can carry opaque credentials (for
+        // example a signed URL signature). Treat any URL that has them as
+        // sensitive instead of trying to guess which parameters are safe.
+        return false;
+    }
+    if SUSPICIOUS_FRAMING
+        .iter()
+        .any(|marker| lower_remainder.contains(marker))
+    {
+        return false;
+    }
+    let Some((userinfo, _)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    let Some((user, password)) = userinfo.split_once(':') else {
+        return false;
+    };
+    let valid_user =
+        is_brace_placeholder(user) || is_template_placeholder(user) || is_safe_url_username(user);
+    valid_user && (is_brace_placeholder(password) || is_template_placeholder(password))
+}
+
+fn is_placeholder_body(value: &str, allow_embedded: bool) -> bool {
+    is_template_placeholder(value)
+        || is_brace_placeholder(value)
+        || is_auth_header_placeholder(value)
+        || is_url_password_template(value)
+        || (allow_embedded && safe_embedded_expansion_template(value))
+}
+
+fn is_placeholder(value: &str) -> bool {
+    if value.starts_with("keychain:") {
+        return true;
+    }
+    if is_placeholder_body(value, true) {
+        return true;
+    }
+    if let Some((flag, rest)) = value.split_once('=')
+        && flag.starts_with('-')
+    {
+        return is_placeholder_body(rest, false);
+    }
+    false
+}
+
+/// Replace detected secrets in a launch spec with `keychain:` markers while
+/// leaving variable placeholders and existing references untouched.
+pub(super) fn scrub_launch_spec(
+    server: &ServerName,
+    spec: &ServerLaunchSpec,
+) -> (ServerLaunchSpec, Vec<(SecretRef, String)>) {
+    let (mut scrubbed, secrets) = migrate_secrets(server, spec);
+    for (key, original) in &spec.env {
+        if is_placeholder(original) {
+            scrubbed.env.insert(key.clone(), original.clone());
+        }
+    }
+    for (index, original) in spec.args.iter().enumerate() {
+        if is_placeholder(original) && index < scrubbed.args.len() {
+            scrubbed.args[index] = original.clone();
+        }
+    }
+    let secrets = secrets
+        .into_iter()
+        .filter(|(_, value)| !is_placeholder(value))
+        .collect();
+    (scrubbed, secrets)
+}
+
+pub(super) fn scrub_env_map(
+    server: &ServerName,
+    env: &BTreeMap<String, String>,
+) -> (BTreeMap<String, String>, Vec<(SecretRef, String)>) {
+    let spec = ServerLaunchSpec {
+        command: String::new(),
+        args: Vec::new(),
+        env: env.clone(),
+    };
+    let (scrubbed, secrets) = scrub_launch_spec(server, &spec);
+    (scrubbed.env, secrets)
+}
+
+pub(super) fn map_strings_to_btree(
+    value: Option<&Value>,
+    field: &str,
+    key: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    let Some(value) = value else {
+        return Ok(out);
+    };
+    let Some(map) = value.as_object() else {
+        return Err(format!(
+            "server '{key}': '{field}' must be an object of strings"
+        ));
+    };
+    for (name, item) in map {
+        let Some(text) = item.as_str() else {
+            return Err(format!(
+                "server '{key}': '{field}' must be an object of strings"
+            ));
+        };
+        out.insert(name.clone(), text.to_string());
+    }
+    Ok(out)
+}
+
+pub(super) fn btreemap_to_json(map: &BTreeMap<String, String>) -> Value {
+    Value::Object(
+        map.iter()
+            .map(|(key, value)| (key.clone(), Value::String(value.clone())))
+            .collect(),
+    )
+}
+
+pub(super) fn vector_strings(
+    value: Option<&Value>,
+    field: &str,
+    key: &str,
+) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(format!(
+            "server '{key}': '{field}' must be a list of strings"
+        ));
+    };
+    items
+        .iter()
+        .map(|item| {
+            item.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("server '{key}': '{field}' must be a list of strings"))
+        })
+        .collect()
+}

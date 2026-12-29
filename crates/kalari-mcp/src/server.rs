@@ -1181,22 +1181,34 @@ fn secret_error(err: KalariError) -> McpError {
     }
 }
 
-/// Run `KalariServer` on process stdin/stdout with SQLite audit history
-/// and project root metadata, tearing down all pooled upstream child processes on EOF.
+/// Startup context for `serve_stdio_with_history`.
+pub struct ServeOptions {
+    pub project_root: String,
+    /// Warnings emitted to stderr before serving (for example, direct server
+    /// entries detected as bypassing Kalari).
+    pub startup_warnings: Vec<String>,
+}
+
+/// Run `KalariServer` on process stdin/stdout with SQLite audit history and
+/// project root metadata, emitting startup warnings to stderr before serving
+/// (for example, detected direct server entries bypassing Kalari).
 pub async fn serve_stdio_with_history(
     store: Arc<dyn CatalogStore>,
     config: Arc<dyn ConfigStore>,
     secrets: Arc<dyn SecretStore>,
     history: Arc<dyn HistoryStore>,
-    project_root: String,
+    options: ServeOptions,
     skills: Arc<dyn SkillCatalog>,
     skills_root: PathBuf,
 ) -> Result<(), ServerError> {
+    for warning in &options.startup_warnings {
+        eprintln!("kalari serve: warning: {warning}");
+    }
     let server = KalariServer::from_store(store, config)?
         .with_skills(skills, skills_root)
         .with_secret_store(secrets)
         .with_history_store(history)
-        .with_project_root(project_root);
+        .with_project_root(options.project_root);
     let pool = Arc::clone(&server.pool);
     let running = server
         .serve(stdio())

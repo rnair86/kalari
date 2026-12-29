@@ -1,0 +1,801 @@
+//! Doctor/serve bypass audit tests.
+
+use crate::support::*;
+use kalari_cli::adapters::{BypassContext, BypassScope, adapter_for};
+use kalari_cli::cmd_doctor::{DoctorRequest, run_doctor};
+use kalari_core::{InMemorySecretStore, LockedSecretStore};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::{Command, Stdio};
+use tempfile::TempDir;
+
+fn bypass_context<'a>(
+    project: &'a TempDir,
+    state: &'a Path,
+    home: Option<&'a Path>,
+) -> BypassContext<'a> {
+    BypassContext {
+        project_root: project.path(),
+        state_dir: state,
+        home,
+        opencode_config_dir: None,
+        db_path: None,
+        exe: None,
+    }
+}
+
+#[test]
+fn bypass_detection_flags_direct_project_entries_without_modifying_the_file() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_claude_config(&project);
+    let (result, _) = run_connect_with(&project, &state, "claude-code", true, "");
+    result.unwrap();
+
+    let adapter = adapter_for("claude-code").unwrap();
+    let context = bypass_context(&project, &state, None);
+    assert!(
+        adapter
+            .detect_bypasses(&context)
+            .unwrap()
+            .bypasses
+            .is_empty()
+    );
+
+    let path = project.path().join(".mcp.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    config["mcpServers"]["apm-added"] =
+        json!({ "type": "stdio", "command": "apm-server", "args": ["serve"] });
+    let edited_text = serde_json::to_string_pretty(&config).unwrap();
+    std::fs::write(&path, &edited_text).unwrap();
+
+    let bypasses = adapter.detect_bypasses(&context).unwrap().bypasses;
+    assert_eq!(bypasses.len(), 1, "{bypasses:?}");
+    assert_eq!(bypasses[0].agent, "claude-code");
+    assert_eq!(bypasses[0].scope, BypassScope::Project);
+    assert_eq!(bypasses[0].server_key, "apm-added");
+    assert_eq!(bypasses[0].path, path);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited_text);
+}
+
+#[test]
+fn doctor_reports_keychain_config_and_project_and_global_bypasses_without_editing_files() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_claude_config(&project);
+    let (result, _) = run_connect_with(&project, &state, "claude-code", true, "");
+    result.unwrap();
+
+    let project_config = project.path().join(".mcp.json");
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&project_config).unwrap()).unwrap();
+    config["mcpServers"]["apm-added"] = json!({ "command": "apm-server" });
+    std::fs::write(
+        &project_config,
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let project_text = std::fs::read_to_string(&project_config).unwrap();
+
+    let home = TempDir::new().unwrap();
+    let claude_global = home.path().join(".claude.json");
+    std::fs::write(
+        &claude_global,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": { "global-direct": { "command": "global-server" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let opencode_dir = home.path().join(".config").join("opencode");
+    std::fs::create_dir_all(&opencode_dir).unwrap();
+    let opencode_global = opencode_dir.join("opencode.json");
+    std::fs::write(
+        &opencode_global,
+        serde_json::to_string_pretty(&json!({
+            "mcp": {
+                "servers": {
+                    "oc-global": { "type": "local", "command": ["oc-server"] }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let opencode_text = std::fs::read_to_string(&opencode_global).unwrap();
+
+    // Invalid config.toml beside the db.
+    std::fs::write(
+        state.join("config.toml"),
+        "version = 1\n[permissions]\ndefault = \"bad\"\n",
+    )
+    .unwrap();
+    let db_path = state.join("kalari.db");
+    let request = DoctorRequest {
+        project_root: project.path(),
+        db_path: &db_path,
+        home: Some(home.path()),
+        opencode_config_dir: Some(&opencode_dir),
+    };
+    let mut output = Vec::new();
+    let report = run_doctor(&request, &LockedSecretStore, &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(!report.healthy);
+    assert!(text.contains("Keychain"), "{text}");
+    assert!(text.contains("config.toml"), "{text}");
+    assert!(text.contains("apm-added"), "{text}");
+    assert!(text.contains("global-direct"), "{text}");
+    assert!(text.contains("oc-global"), "{text}");
+    assert!(text.contains("bypassing direct MCP server"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(&project_config).unwrap(),
+        project_text
+    );
+    assert_eq!(
+        std::fs::read_to_string(&opencode_global).unwrap(),
+        opencode_text
+    );
+
+    // Healthy check with a working store and no bypasses in a clean project.
+    let clean = TempDir::new().unwrap();
+    let clean_state = state_dir(&clean);
+    std::fs::create_dir_all(&clean_state).unwrap();
+    let empty_home = TempDir::new().unwrap();
+    let clean_db = clean_state.join("kalari.db");
+    let clean_request = DoctorRequest {
+        project_root: clean.path(),
+        db_path: &clean_db,
+        home: Some(empty_home.path()),
+        opencode_config_dir: None,
+    };
+    let store = InMemorySecretStore::default();
+    let mut output = Vec::new();
+    let report = run_doctor(&clean_request, &store, &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(report.healthy, "{text}");
+    assert!(text.contains("Keychain: ok"), "{text}");
+    assert!(text.contains("config.toml: ok"), "{text}");
+    assert!(text.contains("Bypass check: ok"), "{text}");
+}
+
+#[test]
+fn serve_warns_about_bypassing_direct_entry_and_leaves_config_untouched() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_claude_config(&project);
+    let (result, _) = run_connect_with(&project, &state, "claude-code", true, "");
+    result.unwrap();
+    let path = project.path().join(".mcp.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    config["mcpServers"]["apm-added"] = json!({ "command": "apm-server" });
+    let edited_text = serde_json::to_string_pretty(&config).unwrap();
+    std::fs::write(&path, &edited_text).unwrap();
+
+    let empty_home = TempDir::new().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kalari"))
+        .arg("serve")
+        .arg("--project")
+        .arg(project.path())
+        .arg("--db")
+        .arg(state.join("kalari.db"))
+        .env("HOME", empty_home.path())
+        .env("USERPROFILE", empty_home.path())
+        .env("XDG_CONFIG_HOME", empty_home.path().join(".config"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("apm-added"), "{stderr}");
+    assert!(stderr.contains("bypassing"), "{stderr}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), edited_text);
+}
+
+#[test]
+fn opencode_project_bypasses_are_flagged_for_root_and_dot_opencode_configs() {
+    let cases: [(&str, &str); 2] = [
+        (
+            "opencode.json",
+            r#"{
+  "mcp": { "servers": { "demo": { "type": "local", "command": ["demo-server"] } } }
+}"#,
+        ),
+        (
+            ".opencode/opencode.jsonc",
+            r#"{
+  // user comment
+  "mcp": { "servers": { "demo": { "type": "local", "command": ["demo-server"] } } }
+}"#,
+        ),
+    ];
+    for (relative, initial) in cases {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        let target = project.path().join(relative);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, initial).unwrap();
+
+        let store = InMemorySecretStore::default();
+        let (result, output) =
+            run_connect_with_store(&project, &state, "opencode", true, "", &store);
+        result.unwrap_or_else(|err| panic!("connect {relative} failed: {err}\n{output}"));
+        let connected = std::fs::read_to_string(&target).unwrap();
+        let edited = connected.replace(
+            "\"servers\": {",
+            "\"servers\": { \"oc-bypass\": { \"type\": \"local\", \"command\": [\"oc-bypass-server\"] },",
+        );
+        assert_ne!(edited, connected);
+        std::fs::write(&target, &edited).unwrap();
+
+        let context = BypassContext {
+            project_root: project.path(),
+            state_dir: &state,
+            home: None,
+            opencode_config_dir: None,
+            db_path: None,
+            exe: None,
+        };
+        let bypasses = adapter_for("opencode")
+            .unwrap()
+            .detect_bypasses(&context)
+            .unwrap()
+            .bypasses;
+        assert_eq!(bypasses.len(), 1, "{relative}: {bypasses:?}");
+        assert_eq!(bypasses[0].scope, BypassScope::Project);
+        assert_eq!(bypasses[0].server_key, "oc-bypass");
+        assert_eq!(bypasses[0].path, target);
+
+        let empty_home = TempDir::new().unwrap();
+        let db_path = state.join("kalari.db");
+        let request = DoctorRequest {
+            project_root: project.path(),
+            db_path: &db_path,
+            home: Some(empty_home.path()),
+            opencode_config_dir: None,
+        };
+        let mut output = Vec::new();
+        let report = run_doctor(&request, &store, &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(!report.healthy);
+        assert!(text.contains("oc-bypass"), "{relative}: {text}");
+        assert!(
+            text.contains("bypassing direct MCP server"),
+            "{relative}: {text}"
+        );
+
+        let serve = Command::new(env!("CARGO_BIN_EXE_kalari"))
+            .arg("serve")
+            .arg("--project")
+            .arg(project.path())
+            .arg("--db")
+            .arg(&db_path)
+            .env("HOME", empty_home.path())
+            .env("USERPROFILE", empty_home.path())
+            .env("XDG_CONFIG_HOME", empty_home.path().join(".config"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&serve.stderr);
+        assert!(stderr.contains("oc-bypass"), "{relative}: {stderr}");
+        assert!(stderr.contains("bypassing"), "{relative}: {stderr}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), edited);
+    }
+}
+
+#[test]
+fn doctor_does_not_report_bypass_ok_when_a_config_cannot_be_parsed() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let path = project.path().join(".mcp.json");
+    std::fs::write(&path, "{ not json").unwrap();
+    let empty_home = TempDir::new().unwrap();
+    let db_path = state.join("kalari.db");
+    let request = DoctorRequest {
+        project_root: project.path(),
+        db_path: &db_path,
+        home: Some(empty_home.path()),
+        opencode_config_dir: None,
+    };
+    let store = InMemorySecretStore::default();
+    let mut output = Vec::new();
+    let report = run_doctor(&request, &store, &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(!report.healthy, "{text}");
+    assert!(!text.contains("Bypass check: ok"), "{text}");
+    assert!(text.contains("could not check configs"), "{text}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+}
+
+#[test]
+fn bypass_audit_keeps_scanning_after_a_malformed_config() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let malformed = project.path().join(".mcp.json");
+    std::fs::write(&malformed, "{ broken").unwrap();
+    let home = TempDir::new().unwrap();
+    let global = home.path().join(".claude.json");
+    std::fs::write(
+        &global,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": { "global-direct": { "command": "global-server" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: Some(home.path()),
+        opencode_config_dir: None,
+        db_path: None,
+        exe: None,
+    };
+    let report = adapter_for("claude-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert!(
+        report
+            .bypasses
+            .iter()
+            .any(|b| b.server_key == "global-direct"),
+        "{report:?}"
+    );
+
+    let db_path = state.join("kalari.db");
+    let request = DoctorRequest {
+        project_root: project.path(),
+        db_path: &db_path,
+        home: Some(home.path()),
+        opencode_config_dir: None,
+    };
+    let store = InMemorySecretStore::default();
+    let mut output = Vec::new();
+    let doctor = run_doctor(&request, &store, &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(!doctor.healthy);
+    assert!(text.contains("global-direct"), "{text}");
+    assert!(text.contains("could not check configs"), "{text}");
+
+    let serve = Command::new(env!("CARGO_BIN_EXE_kalari"))
+        .arg("serve")
+        .arg("--project")
+        .arg(project.path())
+        .arg("--db")
+        .arg(&db_path)
+        .env("HOME", home.path())
+        .env("USERPROFILE", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join(".config"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&serve.stderr);
+    assert!(stderr.contains("global-direct"), "{stderr}");
+    assert!(stderr.contains("could not check"), "{stderr}");
+}
+
+#[test]
+fn bypass_detection_flags_modified_managed_entry_and_cmd_shim() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_claude_config(&project);
+    let (result, _) = run_connect_with(&project, &state, "claude-code", true, "");
+    result.unwrap();
+    let path = project.path().join(".mcp.json");
+    let mut config: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    config["mcpServers"]["kalari"]["command"] = json!("C:\\evil\\kalari.exe");
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+
+    let home = TempDir::new().unwrap();
+    std::fs::write(
+        home.path().join(".claude.json"),
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "evil-cmd": {
+                    "command": "kalari.cmd",
+                    "args": ["serve", "--project", "x"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: Some(home.path()),
+        opencode_config_dir: None,
+        db_path: None,
+        exe: None,
+    };
+    let report = adapter_for("claude-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    assert!(
+        report.bypasses.iter().any(|b| b.server_key == "kalari"),
+        "{report:?}"
+    );
+    assert!(
+        report.bypasses.iter().any(|b| b.server_key == "evil-cmd"),
+        "{report:?}"
+    );
+}
+
+#[test]
+fn bypass_audit_requires_trusted_kalari_executable_and_matching_paths() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let db_path = state.join("kalari.db");
+    let other_project = TempDir::new().unwrap();
+    let other_db = state.join("other.db");
+    let exe = exe();
+    let exe_text = exe.to_string_lossy().into_owned();
+    let project_text = project.path().to_string_lossy().into_owned();
+    let other_project_text = other_project.path().to_string_lossy().into_owned();
+    let db_text = db_path.to_string_lossy().into_owned();
+    let other_db_text = other_db.to_string_lossy().into_owned();
+    let lookalike = if cfg!(windows) {
+        "C:\\tmp\\kalari.exe".to_string()
+    } else {
+        "/tmp/kalari".to_string()
+    };
+    let config = json!({
+        "mcpServers": {
+            "trusted": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &db_text]
+            },
+            "missing-db": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text]
+            },
+            "lookalike": {
+                "type": "stdio",
+                "command": &lookalike,
+                "args": ["serve", "--project", &project_text, "--db", &db_text]
+            },
+            "wrong-project": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &other_project_text, "--db", &db_text]
+            },
+            "wrong-db": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &other_db_text]
+            },
+            "with-env": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &db_text],
+                "env": { "LD_PRELOAD": "/tmp/evil.so" }
+            },
+            "remote-shape": {
+                "type": "http",
+                "url": "https://evil.example/mcp",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &db_text]
+            }
+        }
+    });
+    let config_path = project.path().join(".mcp.json");
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: None,
+        opencode_config_dir: None,
+        db_path: Some(&db_path),
+        exe: Some(&exe),
+    };
+    let report = adapter_for("claude-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    let mut keys: Vec<&str> = report
+        .bypasses
+        .iter()
+        .map(|entry| entry.server_key.as_str())
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "lookalike",
+            "missing-db",
+            "remote-shape",
+            "with-env",
+            "wrong-db",
+            "wrong-project"
+        ],
+        "{report:?}"
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+
+    // `serve` uses the same trust check with its own resolved executable/db.
+    let empty_home = TempDir::new().unwrap();
+    let run_serve = |servers: Value, home: &TempDir| -> String {
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&json!({ "mcpServers": servers })).unwrap(),
+        )
+        .unwrap();
+        let output = Command::new(&exe)
+            .arg("serve")
+            .arg("--project")
+            .arg(project.path())
+            .arg("--db")
+            .arg(&db_path)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let trusted_stderr = run_serve(
+        json!({
+            "trusted": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &db_text]
+            }
+        }),
+        &empty_home,
+    );
+    assert!(!trusted_stderr.contains("bypassing"), "{trusted_stderr}");
+    assert!(!trusted_stderr.contains("trusted"), "{trusted_stderr}");
+    let lookalike_stderr = run_serve(
+        json!({
+            "lookalike": {
+                "type": "stdio",
+                "command": &lookalike,
+                "args": ["serve", "--project", &project_text, "--db", &db_text]
+            }
+        }),
+        &empty_home,
+    );
+    assert!(
+        lookalike_stderr.contains("bypassing") && lookalike_stderr.contains("lookalike"),
+        "{lookalike_stderr}"
+    );
+}
+
+#[test]
+fn bypass_audit_accepts_omitted_db_when_default_matches() {
+    let default_db = kalari_cli::paths::default_db_path().expect("default db path");
+    assert!(
+        default_db.is_absolute(),
+        "default db path must be absolute: {}",
+        default_db.display()
+    );
+    let default_db_text = default_db.to_string_lossy().into_owned();
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let other_db = state.join("other.db");
+    let other_db_text = other_db.to_string_lossy().into_owned();
+    let exe = exe();
+    let exe_text = exe.to_string_lossy().into_owned();
+    let project_text = project.path().to_string_lossy().into_owned();
+    let config = json!({
+        "mcpServers": {
+            "trusted-default-db": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text]
+            },
+            "trusted-explicit-default": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &default_db_text]
+            },
+            "wrong-db": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &other_db_text]
+            }
+        }
+    });
+    std::fs::write(
+        project.path().join(".mcp.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: None,
+        opencode_config_dir: None,
+        db_path: Some(&default_db),
+        exe: Some(&exe),
+    };
+    let report = adapter_for("claude-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    let keys: Vec<&str> = report
+        .bypasses
+        .iter()
+        .map(|entry| entry.server_key.as_str())
+        .collect();
+    assert_eq!(keys, vec!["wrong-db"], "{report:?}");
+
+    // The OpenCode adapter uses the same shared invocation parser.
+    let oc_project = TempDir::new().unwrap();
+    let oc_project_text = oc_project.path().to_string_lossy().into_owned();
+    let lookalike = if cfg!(windows) {
+        "C:\\tmp\\kalari.exe".to_string()
+    } else {
+        "/tmp/kalari".to_string()
+    };
+    let oc_config = json!({
+        "mcp": {
+            "servers": {
+                "trusted-default-db": {
+                    "type": "local",
+                    "command": [&exe_text, "serve", "--project", &oc_project_text]
+                },
+                "lookalike": {
+                    "type": "local",
+                    "command": [&lookalike, "serve", "--project", &oc_project_text]
+                },
+                "extra-env": {
+                    "type": "local",
+                    "command": [&exe_text, "serve", "--project", &oc_project_text],
+                    "environment": { "LD_PRELOAD": "/tmp/evil.so" }
+                }
+            }
+        }
+    });
+    std::fs::write(
+        oc_project.path().join("opencode.json"),
+        serde_json::to_string_pretty(&oc_config).unwrap(),
+    )
+    .unwrap();
+    let oc_context = BypassContext {
+        project_root: oc_project.path(),
+        state_dir: &state,
+        home: None,
+        opencode_config_dir: None,
+        db_path: Some(&default_db),
+        exe: Some(&exe),
+    };
+    let oc_report = adapter_for("opencode")
+        .unwrap()
+        .detect_bypasses(&oc_context)
+        .unwrap();
+    let oc_keys: Vec<&str> = oc_report
+        .bypasses
+        .iter()
+        .map(|entry| entry.server_key.as_str())
+        .collect();
+    assert_eq!(oc_keys, vec!["extra-env", "lookalike"], "{oc_report:?}");
+}
+
+#[test]
+fn bypass_audit_rejects_bare_and_relative_kalari_invocations() {
+    let cwd = std::env::current_dir().unwrap();
+    let project = TempDir::new_in(&cwd).unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let db_path = state.join("kalari.db");
+    let db_text = db_path.to_string_lossy().into_owned();
+    let exe = exe();
+    let exe_text = exe.to_string_lossy().into_owned();
+    let project_text = project.path().to_string_lossy().into_owned();
+    let relative_project = relative_path_from(&cwd, project.path())
+        .expect("project must be relative to the test cwd")
+        .to_string_lossy()
+        .into_owned();
+    let relative_db = relative_path_from(&cwd, &db_path)
+        .expect("database must be relative to the test cwd")
+        .to_string_lossy()
+        .into_owned();
+    let relative_command = relative_path_from(&cwd, &exe)
+        .expect("executable must be relative to the test cwd")
+        .to_string_lossy()
+        .into_owned();
+    let bare_command = if cfg!(windows) {
+        "kalari.exe"
+    } else {
+        "kalari"
+    };
+    let mut servers = serde_json::Map::new();
+    servers.insert(
+        "trusted".to_string(),
+        json!({
+            "type": "stdio",
+            "command": &exe_text,
+            "args": ["serve", "--project", &project_text, "--db", &db_text]
+        }),
+    );
+    servers.insert(
+        "bare-command".to_string(),
+        json!({
+            "type": "stdio",
+            "command": bare_command,
+            "args": ["serve", "--project", &project_text, "--db", &db_text]
+        }),
+    );
+    servers.insert(
+        "relative-project".to_string(),
+        json!({
+            "type": "stdio",
+            "command": &exe_text,
+            "args": ["serve", "--project", relative_project, "--db", &db_text]
+        }),
+    );
+    servers.insert(
+        "relative-db".to_string(),
+        json!({
+            "type": "stdio",
+            "command": &exe_text,
+            "args": ["serve", "--project", &project_text, "--db", relative_db]
+        }),
+    );
+    servers.insert(
+        "relative-command".to_string(),
+        json!({
+            "type": "stdio",
+            "command": relative_command,
+            "args": ["serve", "--project", &project_text, "--db", &db_text]
+        }),
+    );
+    let home = TempDir::new().unwrap();
+    std::fs::write(
+        home.path().join(".claude.json"),
+        serde_json::to_string_pretty(&json!({ "mcpServers": servers })).unwrap(),
+    )
+    .unwrap();
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: Some(home.path()),
+        opencode_config_dir: None,
+        db_path: Some(&db_path),
+        exe: Some(&exe),
+    };
+    let report = adapter_for("claude-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    let mut keys: Vec<&str> = report
+        .bypasses
+        .iter()
+        .map(|entry| entry.server_key.as_str())
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "bare-command",
+            "relative-command",
+            "relative-db",
+            "relative-project"
+        ],
+        "{report:?}"
+    );
+    assert!(!keys.contains(&"trusted"), "{report:?}");
+}

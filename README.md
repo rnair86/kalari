@@ -51,13 +51,81 @@ Kalari v1 is being built in small vertical slices (a GPUI desktop app will follo
 | Workspace, SQLite WAL storage, advisory file locking, clean `kalari-storage` adapter | Done |
 | Passthrough `kalari serve` (`2025-xx` + `2026-07-28`), lazy upstream spawn, direct cross-OS shim launcher | Done |
 | Permission rule engine (`deny > ask > allow`) and live fail-closed `config.toml` reload | Done |
-| Dual-version `ask` elicitation approvals with pre-dispatch recheck | Planned (Slice S4) |
+| Dual-version `ask` elicitation approvals with pre-dispatch recheck | Done |
 | OS keychain secret injection and stderr/error redaction | Done |
-| Pre-spawn command hash and canonical tool-change detection (`kalari review`) | Planned (Slice S6) |
-| Startup/call timeouts, 4 MiB payload cap, and audit history (`kalari history`) | Planned (Slice S7) |
+| Pre-spawn command hash and canonical tool-change detection (`kalari review`) | Done |
+| Startup/call timeouts, 4 MiB payload cap, and audit history (`kalari history`) | Done |
 | Interactive server onboarding (`kalari add`) | Done |
 | Version-pinned skills and `load_skill` tool | Done |
-| Agent adapters (`connect`, `disconnect --restore`, `doctor`) and 3-OS CI | Planned (Slice S10) |
+| Agent adapters (`connect`, `disconnect --restore`, `doctor`) and 3-OS CI | Done |
+
+## Quickstart
+
+Requires Rust 1.89 or newer. Install the `kalari` binary from this repository:
+
+```powershell
+cargo install --path crates/kalari-cli
+```
+
+Then, from a project directory:
+
+```powershell
+# 1. Add each local MCP server once (secrets move into your OS keychain).
+#    Pass a JSON file containing either an mcpServers object or one server.
+kalari add servers.json
+
+# 2. Connect the project-local agent configs to `kalari serve`.
+#    Review the previewed diff and confirm, or pass --yes to apply it.
+kalari connect claude-code
+kalari connect opencode
+
+# 3. Audit keychain health, config.toml, and any bypassing direct entries.
+kalari doctor
+
+# 4. Run the proxy yourself if needed (agents launch it from the configs above).
+kalari serve --project .
+```
+
+`kalari connect` updates `.mcp.json` for Claude Code and `opencode.json` /
+`.opencode/opencode.jsonc` for OpenCode, keeps the original server definitions
+in a secret-scrubbed backup, and records the managed entry and file hash in
+`managed-configs.json` under the OS application data directory beside
+`kalari.db` (Windows: `%LOCALAPPDATA%\kalari`; macOS:
+`~/Library/Application Support/kalari`; Linux: `$XDG_DATA_HOME/kalari` or
+`~/.local/share/kalari`). Plaintext secrets are never written to backups or
+`managed-configs.json`.
+
+### Restoring an agent config
+
+Run `kalari disconnect <agent> --restore` (or `kalari disconnect <agent>
+--restore --project <path>` if you are outside the project root). If the agent
+config has not changed since `kalari connect`, Kalari restores the scrubbed
+backup. If you
+hand-edited it later, Kalari removes only its `kalari` entry, keeps your edits,
+and re-adds the original server entries without overwriting names you added.
+When scrubbed secrets exist, Kalari asks before writing them back from your OS
+keychain as plaintext (default: no).
+
+### Manual restore (if the `kalari` binary cannot run)
+
+1. Open `managed-configs.json` in the Kalari application data directory and
+   find the entry for your `project_root` and agent. Note `target_path`,
+   `backup_path`, and `managed_keys`.
+2. Edit the target file directly:
+   - Claude Code (`.mcp.json`): remove the server named `kalari` from
+     `mcpServers`.
+   - OpenCode (`opencode.json` or `.opencode/opencode.jsonc`): remove the
+     server named `kalari` from `mcp.servers`.
+3. Re-add your original server entries (from the scrubbed `backup_path` file
+   or the entry's `scrubbed_originals`). Values replaced by
+   `keychain:<server>/<VAR>` were scrubbed; re-enter those secrets manually or
+   copy them from your OS keychain. Keep any hand edits you made after
+   connecting.
+4. Remove that entry from `managed-configs.json` (and optionally delete the
+   backup file) so a future `kalari connect` starts clean.
+5. Validate that the edited JSON/JSONC file parses before starting the agent.
+   For Claude Code, re-approve the project servers in Claude if prompted; for
+   OpenCode, check the server connection with `opencode mcp list`.
 
 ## Project Structure
 
@@ -80,7 +148,10 @@ Requires Rust 1.89 or newer (`cargo` and `rustc`).
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo deny check licenses
 ```
+
+CI runs the same checks on Windows, macOS, and Linux (`.github/workflows/ci.yml`).
 
 To run the binary directly:
 

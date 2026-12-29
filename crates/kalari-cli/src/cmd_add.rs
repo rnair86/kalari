@@ -145,8 +145,8 @@ pub(crate) const CANCELLED: &str = "cancelled";
 pub(crate) fn confirm(
     question: &str,
     assume_yes: bool,
-    input: &mut impl BufRead,
-    output: &mut impl Write,
+    input: &mut (impl BufRead + ?Sized),
+    output: &mut (impl Write + ?Sized),
 ) -> Result<(), String> {
     if assume_yes {
         return Ok(());

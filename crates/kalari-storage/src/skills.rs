@@ -1,6 +1,6 @@
 //! `installed_skills` and `skill_versions` access.
 
-use crate::db::{Database, map_sqlite_err, now_unix_secs};
+use crate::db::{CachedDatabase, Database, map_sqlite_err, now_unix_secs};
 use kalari_core::{InstalledSkill, KalariError, Result, SkillCatalog};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use std::path::PathBuf;
@@ -190,19 +190,21 @@ impl Database {
     }
 }
 
-/// `SkillCatalog` that opens the database on each read, like the tool catalog.
+/// `SkillCatalog` backed by a lazily opened shared SQLite connection.
 pub struct SqliteSkillCatalog {
-    db_path: PathBuf,
+    cache: CachedDatabase,
 }
 
 impl SqliteSkillCatalog {
     pub fn new(db_path: PathBuf) -> Self {
-        Self { db_path }
+        Self {
+            cache: CachedDatabase::new(db_path),
+        }
     }
 }
 
 impl SkillCatalog for SqliteSkillCatalog {
     fn list_skills(&self) -> Result<Vec<InstalledSkill>> {
-        Database::open(&self.db_path)?.list_skills()
+        self.cache.with_db(|db| db.list_skills())
     }
 }
