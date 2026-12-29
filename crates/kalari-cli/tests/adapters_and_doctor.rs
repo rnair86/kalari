@@ -5,7 +5,7 @@ use kalari_cli::cmd_connect::{run_connect, run_disconnect};
 use kalari_cli::cmd_doctor::{DoctorRequest, run_doctor};
 use kalari_core::{InMemorySecretStore, LockedSecretStore, SecretRef, SecretStore};
 use serde_json::{Value, json};
-use std::io::{Cursor, Write};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tempfile::TempDir;
@@ -28,6 +28,18 @@ fn run_connect_with(
     assume_yes: bool,
     input: &str,
 ) -> (Result<(), String>, String) {
+    let store = InMemorySecretStore::default();
+    run_connect_with_store(project, state, agent, assume_yes, input, &store)
+}
+
+fn run_connect_with_store(
+    project: &TempDir,
+    state: &Path,
+    agent: &str,
+    assume_yes: bool,
+    input: &str,
+    store: &dyn SecretStore,
+) -> (Result<(), String>, String) {
     let db = state.join("kalari.db");
     let exe = exe();
     let request = ConnectRequest {
@@ -35,6 +47,7 @@ fn run_connect_with(
         state_dir: state,
         db_path: &db,
         exe: &exe,
+        store,
         assume_yes,
     };
     let mut output = Vec::new();
@@ -637,8 +650,23 @@ fn cli_connect_and_disconnect_restore_round_trip() {
     let project = TempDir::new().unwrap();
     let state = state_dir(&project);
     let db_path = state.join("kalari.db");
-    write_claude_config(&project);
+    std::fs::create_dir_all(&state).unwrap();
     let config_path = project.path().join(".mcp.json");
+    // No plaintext secrets here: the CLI uses the OS keychain, which headless CI may lock.
+    std::fs::write(
+        &config_path,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "demo": {
+                    "type": "stdio",
+                    "command": "demo-server",
+                    "env": { "MODE": "fast" }
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
 
     let output = Command::new(env!("CARGO_BIN_EXE_kalari"))
         .arg("connect")
@@ -661,7 +689,7 @@ fn cli_connect_and_disconnect_restore_round_trip() {
     assert_no_canary(&connected, "connected config");
     assert!(connected.contains("\"kalari\""), "{connected}");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_kalari"))
+    let output = Command::new(env!("CARGO_BIN_EXE_kalari"))
         .arg("disconnect")
         .arg("claude-code")
         .arg("--restore")
@@ -669,20 +697,17 @@ fn cli_connect_and_disconnect_restore_round_trip() {
         .arg(project.path())
         .arg("--db")
         .arg(&db_path)
-        .stdin(Stdio::piped())
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    child.stdin.as_mut().unwrap().write_all(b"n\n").unwrap();
-    let output = child.wait_with_output().unwrap();
     assert!(
         output.status.success(),
         "disconnect failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     let restored = std::fs::read_to_string(&config_path).unwrap();
-    assert_no_canary(&restored, "restored config");
     assert!(!restored.contains("\"kalari\""), "{restored}");
     assert!(restored.contains("\"demo\""), "{restored}");
     let sidecar: Value =
@@ -723,4 +748,337 @@ fn serve_warns_about_bypassing_direct_entry_and_leaves_config_untouched() {
     assert!(stderr.contains("apm-added"), "{stderr}");
     assert!(stderr.contains("bypassing"), "{stderr}");
     assert_eq!(std::fs::read_to_string(&path).unwrap(), edited_text);
+}
+
+fn stored(store: &InMemorySecretStore, account: &str) -> Option<String> {
+    let reference = SecretRef::parse(&format!("keychain:{account}"))
+        .unwrap()
+        .unwrap();
+    store.get(&reference).unwrap()
+}
+
+#[test]
+fn connect_stores_plaintext_secrets_in_keychain_and_restores_with_opt_in_refill() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_claude_config(&project);
+    let store = InMemorySecretStore::default();
+
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+    assert_eq!(stored(&store, "demo/API_KEY").as_deref(), Some(CANARY_ENV));
+    assert_eq!(
+        stored(&store, "demo/TOKEN").as_deref(),
+        Some(format!("--token={CANARY_ARG}").as_str())
+    );
+
+    let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "y\n");
+    result.unwrap_or_else(|err| panic!("disconnect failed: {err}\n{output}"));
+    let restored: Value =
+        serde_json::from_str(&std::fs::read_to_string(project.path().join(".mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(restored["mcpServers"]["demo"]["env"]["API_KEY"], CANARY_ENV);
+    assert_eq!(
+        restored["mcpServers"]["demo"]["args"],
+        json!([format!("--token={CANARY_ARG}")])
+    );
+}
+
+#[test]
+fn connect_fails_closed_when_keychain_is_unavailable_and_leaves_config_unchanged() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_claude_config(&project);
+    let config_path = project.path().join(".mcp.json");
+    let original = std::fs::read_to_string(&config_path).unwrap();
+
+    let (result, output) = run_connect_with_store(
+        &project,
+        &state,
+        "claude-code",
+        true,
+        "",
+        &LockedSecretStore,
+    );
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("keychain") || error.contains("Keychain"),
+        "{error}\n{output}"
+    );
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+    assert!(!sidecar_path(&state).exists());
+    let backups = state.join("backups");
+    assert!(
+        !backups.exists() || std::fs::read_dir(&backups).unwrap().next().is_none(),
+        "no backup should be written when keychain writes fail"
+    );
+}
+
+#[test]
+fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let claude = json!({
+        "mcpServers": {
+            "demo": {
+                "type": "stdio",
+                "command": "demo-server",
+                "args": [
+                    "--header=Bearer ${TOKEN}",
+                    "--config={file:./config.json}",
+                    "--data=${DATA:-fallback}",
+                    "--token=${API_TOKEN}"
+                ],
+                "env": {
+                    "API_KEY": "${API_KEY}",
+                    "CONFIG": "{env:CONFIG}",
+                    "SECRET_FILE": "{file:./secret.txt}",
+                    "LEGACY": "keychain:demo/EXISTING",
+                    "MODE": "fast"
+                }
+            },
+            "secret-srv": {
+                "type": "stdio",
+                "command": "secret-server",
+                "env": { "API_KEY": CANARY_ENV }
+            }
+        }
+    });
+    let claude_path = project.path().join(".mcp.json");
+    std::fs::write(&claude_path, serde_json::to_string_pretty(&claude).unwrap()).unwrap();
+    let opencode = json!({
+        "mcp": {
+            "servers": {
+                "demo": {
+                    "type": "local",
+                    "command": [
+                        "demo-server",
+                        "--api-key",
+                        "{env:MCP_API_KEY}",
+                        "--config={file:./config.json}",
+                        "--data=${DATA:-fallback}"
+                    ],
+                    "environment": {
+                        "API_KEY": "${API_KEY}",
+                        "URL": "{env:API_URL}",
+                        "TOKEN_FILE": "{file:./token.txt}",
+                        "LEGACY": "keychain:demo/EXISTING",
+                        "MODE": "fast"
+                    }
+                }
+            }
+        }
+    });
+    let opencode_path = project.path().join("opencode.json");
+    std::fs::write(
+        &opencode_path,
+        serde_json::to_string_pretty(&opencode).unwrap(),
+    )
+    .unwrap();
+
+    let store = InMemorySecretStore::default();
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect claude failed: {err}\n{output}"));
+    let (result, output) = run_connect_with_store(&project, &state, "opencode", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect opencode failed: {err}\n{output}"));
+
+    assert_eq!(
+        stored(&store, "secret-srv/API_KEY").as_deref(),
+        Some(CANARY_ENV)
+    );
+    assert_eq!(stored(&store, "demo/API_KEY"), None);
+
+    let claude_placeholders = [
+        "${API_KEY}",
+        "{env:CONFIG}",
+        "{file:./secret.txt}",
+        "--header=Bearer ${TOKEN}",
+        "--config={file:./config.json}",
+        "${DATA:-fallback}",
+        "${API_TOKEN}",
+        "keychain:demo/EXISTING",
+    ];
+    let opencode_placeholders = [
+        "{env:MCP_API_KEY}",
+        "{env:API_URL}",
+        "{file:./token.txt}",
+        "--config={file:./config.json}",
+        "${DATA:-fallback}",
+        "${API_KEY}",
+        "keychain:demo/EXISTING",
+    ];
+    let sidecar_text = std::fs::read_to_string(sidecar_path(&state)).unwrap();
+    let sidecar: Value = serde_json::from_str(&sidecar_text).unwrap();
+    for entry in sidecar["entries"].as_array().unwrap() {
+        let backup = std::fs::read_to_string(entry["backup_path"].as_str().unwrap()).unwrap();
+        let expected = if entry["agent"] == "claude-code" {
+            &claude_placeholders[..]
+        } else {
+            &opencode_placeholders[..]
+        };
+        for placeholder in expected {
+            assert!(
+                backup.contains(placeholder),
+                "backup missing {placeholder}: {backup}"
+            );
+            assert!(
+                sidecar_text.contains(placeholder),
+                "sidecar missing {placeholder}"
+            );
+        }
+        assert!(!backup.contains("keychain:demo/API_KEY"), "{backup}");
+    }
+
+    let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "y\n");
+    result.unwrap_or_else(|err| panic!("disconnect claude failed: {err}\n{output}"));
+    let restored_claude: Value =
+        serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
+    assert_eq!(restored_claude, claude);
+
+    let (result, output) = run_disconnect_with(&project, &state, "opencode", &store, "n\n");
+    result.unwrap_or_else(|err| panic!("disconnect opencode failed: {err}\n{output}"));
+    let restored_opencode: Value =
+        serde_json::from_str(&std::fs::read_to_string(&opencode_path).unwrap()).unwrap();
+    assert_eq!(restored_opencode, opencode);
+}
+
+#[test]
+fn hand_edited_restore_recreates_removed_server_section_with_originals() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_claude_config(&project);
+    let store = InMemorySecretStore::default();
+    let (result, _) = run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap();
+
+    let path = project.path().join(".mcp.json");
+    std::fs::write(&path, r#"{"userEdit": true}"#).unwrap();
+    let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "y\n");
+    result.unwrap_or_else(|err| panic!("disconnect failed: {err}\n{output}"));
+    let restored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(restored["userEdit"], true);
+    assert_eq!(restored["mcpServers"]["demo"]["env"]["API_KEY"], CANARY_ENV);
+    assert_eq!(restored["mcpServers"]["demo"]["env"]["MODE"], "fast");
+}
+
+#[test]
+fn opencode_project_bypasses_are_flagged_for_root_and_dot_opencode_configs() {
+    let cases: [(&str, &str); 2] = [
+        (
+            "opencode.json",
+            r#"{
+  "mcp": { "servers": { "demo": { "type": "local", "command": ["demo-server"] } } }
+}"#,
+        ),
+        (
+            ".opencode/opencode.jsonc",
+            r#"{
+  // user comment
+  "mcp": { "servers": { "demo": { "type": "local", "command": ["demo-server"] } } }
+}"#,
+        ),
+    ];
+    for (relative, initial) in cases {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        let target = project.path().join(relative);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, initial).unwrap();
+
+        let store = InMemorySecretStore::default();
+        let (result, output) =
+            run_connect_with_store(&project, &state, "opencode", true, "", &store);
+        result.unwrap_or_else(|err| panic!("connect {relative} failed: {err}\n{output}"));
+        let connected = std::fs::read_to_string(&target).unwrap();
+        let edited = connected.replace(
+            "\"servers\": {",
+            "\"servers\": { \"oc-bypass\": { \"type\": \"local\", \"command\": [\"oc-bypass-server\"] },",
+        );
+        assert_ne!(edited, connected);
+        std::fs::write(&target, &edited).unwrap();
+
+        let context = BypassContext {
+            project_root: project.path(),
+            state_dir: &state,
+            home: None,
+            opencode_config_dir: None,
+        };
+        let bypasses = adapter_for("opencode")
+            .unwrap()
+            .detect_bypasses(&context)
+            .unwrap();
+        assert_eq!(bypasses.len(), 1, "{relative}: {bypasses:?}");
+        assert_eq!(bypasses[0].scope, BypassScope::Project);
+        assert_eq!(bypasses[0].server_key, "oc-bypass");
+        assert_eq!(bypasses[0].path, target);
+
+        let empty_home = TempDir::new().unwrap();
+        let db_path = state.join("kalari.db");
+        let request = DoctorRequest {
+            project_root: project.path(),
+            db_path: &db_path,
+            home: Some(empty_home.path()),
+            opencode_config_dir: None,
+        };
+        let mut output = Vec::new();
+        let report = run_doctor(&request, &store, &mut output).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        assert!(!report.healthy);
+        assert!(text.contains("oc-bypass"), "{relative}: {text}");
+        assert!(
+            text.contains("bypassing direct MCP server"),
+            "{relative}: {text}"
+        );
+
+        let serve = Command::new(env!("CARGO_BIN_EXE_kalari"))
+            .arg("serve")
+            .arg("--project")
+            .arg(project.path())
+            .arg("--db")
+            .arg(&db_path)
+            .env("HOME", empty_home.path())
+            .env("USERPROFILE", empty_home.path())
+            .env("XDG_CONFIG_HOME", empty_home.path().join(".config"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&serve.stderr);
+        assert!(stderr.contains("oc-bypass"), "{relative}: {stderr}");
+        assert!(stderr.contains("bypassing"), "{relative}: {stderr}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), edited);
+    }
+}
+
+#[test]
+fn doctor_does_not_report_bypass_ok_when_a_config_cannot_be_parsed() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let path = project.path().join(".mcp.json");
+    std::fs::write(&path, "{ not json").unwrap();
+    let empty_home = TempDir::new().unwrap();
+    let db_path = state.join("kalari.db");
+    let request = DoctorRequest {
+        project_root: project.path(),
+        db_path: &db_path,
+        home: Some(empty_home.path()),
+        opencode_config_dir: None,
+    };
+    let store = InMemorySecretStore::default();
+    let mut output = Vec::new();
+    let report = run_doctor(&request, &store, &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(!report.healthy, "{text}");
+    assert!(!text.contains("Bypass check: ok"), "{text}");
+    assert!(text.contains("could not check configs"), "{text}");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
 }

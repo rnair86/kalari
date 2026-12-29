@@ -1,10 +1,10 @@
 //! Project-local Claude Code `.mcp.json` adapter.
 
 use super::{
-    AgentAdapter, Bypass, BypassContext, ConnectRequest, Format, RestoreRequest,
-    absolute_path_string, btreemap_to_json, connect_impl, detect_bypasses_impl, is_kalari_command,
-    map_strings_to_btree, restore_impl, scrub_env_map, scrub_launch_spec, scrub_server_name,
-    vector_strings,
+    AgentAdapter, Bypass, BypassContext, CLAUDE_CODE_AGENT, ConnectRequest, Format, RestoreRequest,
+    ScrubbedServer, absolute_path_string, btreemap_to_json, connect_impl, detect_bypasses_impl,
+    is_kalari_command, map_strings_to_btree, restore_impl, scrub_env_map, scrub_launch_spec,
+    scrub_server_name, vector_strings,
 };
 use jsonc_parser::cst::{CstInputValue, CstObject};
 use kalari_core::ServerLaunchSpec;
@@ -17,7 +17,7 @@ pub struct ClaudeCodeAdapter;
 
 impl AgentAdapter for ClaudeCodeAdapter {
     fn name(&self) -> &'static str {
-        "claude-code"
+        CLAUDE_CODE_AGENT
     }
 
     fn connect(
@@ -47,7 +47,7 @@ struct ClaudeFormat;
 
 impl Format for ClaudeFormat {
     fn name(&self) -> &'static str {
-        "claude-code"
+        CLAUDE_CODE_AGENT
     }
 
     fn target_path(&self, project_root: &Path) -> PathBuf {
@@ -122,78 +122,72 @@ impl Format for ClaudeFormat {
         Ok(())
     }
 
-    fn scrub_server_entry(&self, key: &str, value: &Value) -> Value {
+    fn scrub_server_entry(&self, key: &str, value: &Value) -> ScrubbedServer {
         let mut out = value.clone();
-        let Some(entry) = out.as_object_mut() else {
-            return out;
-        };
-        let server = scrub_server_name(key);
-        let command = entry
-            .get("command")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let args = entry
-            .get("args")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let env = entry
-            .get("env")
-            .and_then(Value::as_object)
-            .map(|map| {
+        let mut secrets = Vec::new();
+        if let Some(entry) = out.as_object_mut() {
+            let server = scrub_server_name(key);
+            let command = entry
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let args = entry
+                .get("args")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let env = entry
+                .get("env")
+                .and_then(Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(name, val)| {
+                            val.as_str().map(|text| (name.clone(), text.to_string()))
+                        })
+                        .collect::<BTreeMap<_, _>>()
+                })
+                .unwrap_or_default();
+            let spec = ServerLaunchSpec {
+                command,
+                args,
+                env: env.clone(),
+            };
+            let (scrubbed, spec_secrets) = scrub_launch_spec(&server, &spec);
+            secrets.extend(spec_secrets);
+            if entry.contains_key("args") && scrubbed.args != spec.args {
+                entry.insert(
+                    "args".to_string(),
+                    Value::Array(scrubbed.args.iter().cloned().map(Value::String).collect()),
+                );
+            }
+            if entry.contains_key("env") {
+                entry.insert("env".to_string(), btreemap_to_json(&scrubbed.env));
+            }
+            if let Some(headers) = entry.get("headers").and_then(Value::as_object).map(|map| {
                 map.iter()
                     .filter_map(|(name, val)| {
                         val.as_str().map(|text| (name.clone(), text.to_string()))
                     })
                     .collect::<BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
-        let spec = ServerLaunchSpec {
-            command,
-            args,
-            env: env.clone(),
-        };
-        let scrubbed = scrub_launch_spec(&server, &spec);
-        if entry.contains_key("args") && scrubbed.args != spec.args {
-            entry.insert(
-                "args".to_string(),
-                Value::Array(scrubbed.args.iter().cloned().map(Value::String).collect()),
-            );
-        }
-        if entry.contains_key("env") {
-            entry.insert("env".to_string(), btreemap_to_json(&scrubbed.env));
-        }
-        if let Some(headers) = entry.get("headers").and_then(Value::as_object).map(|map| {
-            map.iter()
-                .filter_map(|(name, val)| val.as_str().map(|text| (name.clone(), text.to_string())))
-                .collect::<BTreeMap<_, _>>()
-        }) {
-            let cleaned = scrub_env_map(&server, &headers);
-            if cleaned != headers {
-                entry.insert("headers".to_string(), btreemap_to_json(&cleaned));
+            }) {
+                let (cleaned, header_secrets) = scrub_env_map(&server, &headers);
+                secrets.extend(header_secrets);
+                if cleaned != headers {
+                    entry.insert("headers".to_string(), btreemap_to_json(&cleaned));
+                }
             }
         }
-        if let Some(url) = entry.get("url").and_then(Value::as_str).map(str::to_string) {
-            let url_spec = ServerLaunchSpec {
-                command: String::new(),
-                args: vec![url.clone()],
-                env: BTreeMap::new(),
-            };
-            let cleaned = scrub_launch_spec(&server, &url_spec);
-            if cleaned.args.first() != Some(&url)
-                && let Some(new_url) = cleaned.args.first()
-            {
-                entry.insert("url".to_string(), Value::String(new_url.clone()));
-            }
+        ScrubbedServer {
+            value: out,
+            secrets,
         }
-        out
     }
 }
 

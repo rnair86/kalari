@@ -97,9 +97,10 @@ in a secret-scrubbed backup, and records the managed entry and file hash in
 
 ### Restoring an agent config
 
-Run `kalari disconnect <agent> --restore` (or `kalari connect` with `--project
-<path>` if you are outside the project root). If the agent config has not
-changed since `kalari connect`, Kalari restores the scrubbed backup. If you
+Run `kalari disconnect <agent> --restore` (or `kalari disconnect <agent>
+--restore --project <path>` if you are outside the project root). If the agent
+config has not changed since `kalari connect`, Kalari restores the scrubbed
+backup. If you
 hand-edited it later, Kalari removes only its `kalari` entry, keeps your edits,
 and re-adds the original server entries without overwriting names you added.
 When scrubbed secrets exist, Kalari asks before writing them back from your OS

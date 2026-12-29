@@ -1,9 +1,9 @@
 //! Project-local OpenCode (`opencode.json` / `.opencode/opencode.jsonc`) adapter.
 
 use super::{
-    AgentAdapter, Bypass, BypassContext, ConnectRequest, Format, RestoreRequest,
-    absolute_path_string, btreemap_to_json, connect_impl, detect_bypasses_impl, is_kalari_command,
-    map_strings_to_btree, restore_impl, scrub_launch_spec, scrub_server_name,
+    AgentAdapter, Bypass, BypassContext, ConnectRequest, Format, OPENCODE_AGENT, RestoreRequest,
+    ScrubbedServer, absolute_path_string, btreemap_to_json, connect_impl, detect_bypasses_impl,
+    is_kalari_command, map_strings_to_btree, restore_impl, scrub_launch_spec, scrub_server_name,
 };
 use jsonc_parser::cst::{CstInputValue, CstObject};
 use kalari_core::ServerLaunchSpec;
@@ -16,7 +16,7 @@ pub struct OpenCodeAdapter;
 
 impl AgentAdapter for OpenCodeAdapter {
     fn name(&self) -> &'static str {
-        "opencode"
+        OPENCODE_AGENT
     }
 
     fn connect(
@@ -46,7 +46,7 @@ struct OpenCodeFormat;
 
 impl Format for OpenCodeFormat {
     fn name(&self) -> &'static str {
-        "opencode"
+        OPENCODE_AGENT
     }
 
     fn target_path(&self, project_root: &Path) -> PathBuf {
@@ -148,59 +148,63 @@ impl Format for OpenCodeFormat {
         Ok(())
     }
 
-    fn scrub_server_entry(&self, key: &str, value: &Value) -> Value {
+    fn scrub_server_entry(&self, key: &str, value: &Value) -> ScrubbedServer {
         let mut out = value.clone();
-        let Some(entry) = out.as_object_mut() else {
-            return out;
-        };
-        let server = scrub_server_name(key);
-        let parts: Vec<String> = entry
-            .get("command")
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut parts = parts.into_iter();
-        let command = parts.next().unwrap_or_default();
-        let args: Vec<String> = parts.collect();
-        let env = entry
-            .get("environment")
-            .and_then(Value::as_object)
-            .map(|map| {
-                map.iter()
-                    .filter_map(|(name, val)| {
-                        val.as_str().map(|text| (name.clone(), text.to_string()))
-                    })
-                    .collect::<BTreeMap<_, _>>()
-            })
-            .unwrap_or_default();
-        let spec = ServerLaunchSpec {
-            command,
-            args,
-            env: env.clone(),
-        };
-        let scrubbed = scrub_launch_spec(&server, &spec);
-        let original_parts = [spec.command.clone()]
-            .into_iter()
-            .chain(spec.args.iter().cloned())
-            .collect::<Vec<_>>();
-        let mut new_parts = vec![scrubbed.command];
-        new_parts.extend(scrubbed.args);
-        if entry.contains_key("command") && new_parts != original_parts {
-            entry.insert(
-                "command".to_string(),
-                Value::Array(new_parts.into_iter().map(Value::String).collect()),
-            );
+        let mut secrets = Vec::new();
+        if let Some(entry) = out.as_object_mut() {
+            let server = scrub_server_name(key);
+            let parts: Vec<String> = entry
+                .get("command")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut parts = parts.into_iter();
+            let command = parts.next().unwrap_or_default();
+            let args: Vec<String> = parts.collect();
+            let env = entry
+                .get("environment")
+                .and_then(Value::as_object)
+                .map(|map| {
+                    map.iter()
+                        .filter_map(|(name, val)| {
+                            val.as_str().map(|text| (name.clone(), text.to_string()))
+                        })
+                        .collect::<BTreeMap<_, _>>()
+                })
+                .unwrap_or_default();
+            let spec = ServerLaunchSpec {
+                command,
+                args,
+                env: env.clone(),
+            };
+            let (scrubbed, spec_secrets) = scrub_launch_spec(&server, &spec);
+            secrets.extend(spec_secrets);
+            let original_parts = [spec.command.clone()]
+                .into_iter()
+                .chain(spec.args.iter().cloned())
+                .collect::<Vec<_>>();
+            let mut new_parts = vec![scrubbed.command];
+            new_parts.extend(scrubbed.args);
+            if entry.contains_key("command") && new_parts != original_parts {
+                entry.insert(
+                    "command".to_string(),
+                    Value::Array(new_parts.into_iter().map(Value::String).collect()),
+                );
+            }
+            if entry.contains_key("environment") {
+                entry.insert("environment".to_string(), btreemap_to_json(&scrubbed.env));
+            }
         }
-        if entry.contains_key("environment") {
-            entry.insert("environment".to_string(), btreemap_to_json(&scrubbed.env));
+        ScrubbedServer {
+            value: out,
+            secrets,
         }
-        out
     }
 }
 

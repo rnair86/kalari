@@ -1,8 +1,7 @@
 //! `kalari doctor`: audit keychain health, config validity, and bypassing
 //! direct server entries in project and global agent configs.
 
-use crate::adapters::{BypassContext, all_adapters};
-use crate::cmd_review::escape_control_chars;
+use crate::adapters::{BypassContext, all_adapters, say, state_dir_for};
 use kalari_core::{SecretRef, SecretStore};
 use kalari_storage::ConfigSource;
 use std::io::Write;
@@ -18,18 +17,6 @@ pub struct DoctorRequest<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DoctorReport {
     pub healthy: bool,
-}
-
-fn say(output: &mut dyn Write, text: &str) -> Result<(), String> {
-    writeln!(output, "{}", escape_control_chars(text))
-        .map_err(|err| format!("failed to write output: {err}"))
-}
-
-fn state_dir_for(db_path: &Path) -> &Path {
-    match db_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
 }
 
 pub fn run_doctor(
@@ -67,6 +54,7 @@ pub fn run_doctor(
         opencode_config_dir: request.opencode_config_dir,
     };
     let mut found_bypass = false;
+    let mut check_error = false;
     for adapter in all_adapters() {
         match adapter.detect_bypasses(&context) {
             Ok(bypasses) => {
@@ -77,6 +65,7 @@ pub fn run_doctor(
                 }
             }
             Err(err) => {
+                check_error = true;
                 healthy = false;
                 say(
                     output,
@@ -85,7 +74,7 @@ pub fn run_doctor(
             }
         }
     }
-    if !found_bypass {
+    if !found_bypass && !check_error {
         say(output, "Bypass check: ok")?;
     }
     Ok(DoctorReport { healthy })

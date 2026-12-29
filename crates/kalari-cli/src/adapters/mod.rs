@@ -11,12 +11,12 @@ use crate::cmd_review::escape_control_chars;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstNode, CstObject, CstRootNode};
 use kalari_core::{
-    SecretRef, SecretStore, ServerLaunchSpec, ServerName, migrate_secrets, sha256_hex,
+    KalariError, SecretRef, SecretStore, ServerLaunchSpec, ServerName, migrate_secrets, sha256_hex,
 };
 use kalari_storage::{AdvisoryLock, write_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -26,6 +26,10 @@ pub use opencode::OpenCodeAdapter;
 
 /// Server key Kalari inserts into project-local agent configs.
 pub const KALARI_SERVER_KEY: &str = "kalari";
+
+pub const CLAUDE_CODE_AGENT: &str = "claude-code";
+pub const OPENCODE_AGENT: &str = "opencode";
+const ADAPTER_NAMES: [&str; 2] = [CLAUDE_CODE_AGENT, OPENCODE_AGENT];
 
 /// File holding the sidecar state beside `kalari.db`.
 pub const SIDECAR_FILE: &str = "managed-configs.json";
@@ -43,6 +47,9 @@ pub struct ManagedConfig {
     pub target_path: String,
     pub managed_keys: Vec<String>,
     pub scrubbed_originals: BTreeMap<String, Value>,
+    /// `keychain:<server>/<var>` accounts created while scrubbing this config.
+    #[serde(default)]
+    pub secret_refs: Vec<String>,
     pub backup_path: Option<String>,
     pub synced_sha256: String,
 }
@@ -69,6 +76,7 @@ pub struct ConnectRequest<'a> {
     pub state_dir: &'a Path,
     pub db_path: &'a Path,
     pub exe: &'a Path,
+    pub store: &'a dyn SecretStore,
     pub assume_yes: bool,
 }
 
@@ -148,23 +156,42 @@ pub(super) trait Format: Sync {
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value;
     fn is_kalari_entry(&self, value: &Value) -> bool;
     fn validate_server_entry(&self, key: &str, value: &Value) -> Result<(), String>;
-    fn scrub_server_entry(&self, key: &str, value: &Value) -> Value;
+    fn scrub_server_entry(&self, key: &str, value: &Value) -> ScrubbedServer;
+}
+
+pub(super) struct ScrubbedServer {
+    pub value: Value,
+    pub secrets: Vec<(SecretRef, String)>,
+}
+
+fn new_adapter(name: &str) -> Option<Box<dyn AgentAdapter>> {
+    match name {
+        CLAUDE_CODE_AGENT => Some(Box::new(ClaudeCodeAdapter)),
+        OPENCODE_AGENT => Some(Box::new(OpenCodeAdapter)),
+        _ => None,
+    }
 }
 
 /// Look up an adapter by the CLI name (`claude-code` or `opencode`).
 pub fn adapter_for(name: &str) -> Result<Box<dyn AgentAdapter>, String> {
-    match name {
-        "claude-code" => Ok(Box::new(ClaudeCodeAdapter)),
-        "opencode" => Ok(Box::new(OpenCodeAdapter)),
-        other => Err(format!(
-            "unknown agent '{other}'; expected 'claude-code' or 'opencode'"
-        )),
-    }
+    new_adapter(name).ok_or_else(|| {
+        format!("unknown agent '{name}'; expected '{CLAUDE_CODE_AGENT}' or '{OPENCODE_AGENT}'")
+    })
 }
 
 /// All adapters in stable order for read-only audits.
 pub fn all_adapters() -> Vec<Box<dyn AgentAdapter>> {
-    vec![Box::new(ClaudeCodeAdapter), Box::new(OpenCodeAdapter)]
+    ADAPTER_NAMES
+        .iter()
+        .filter_map(|name| new_adapter(name))
+        .collect()
+}
+
+pub fn state_dir_for(db_path: &Path) -> &Path {
+    match db_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
 }
 
 /// Locate the user's home directory from the environment.
@@ -299,7 +326,7 @@ fn write_failed(err: std::io::Error) -> String {
     format!("failed to write output: {err}")
 }
 
-fn say(output: &mut dyn Write, text: &str) -> Result<(), String> {
+pub(crate) fn say(output: &mut dyn Write, text: &str) -> Result<(), String> {
     writeln!(output, "{}", escape_control_chars(text)).map_err(write_failed)
 }
 
@@ -330,17 +357,67 @@ fn scrub_server_name(key: &str) -> ServerName {
     ServerName::parse(sanitized).unwrap_or_else(|_| ServerName::parse("server").unwrap())
 }
 
+fn is_brace_placeholder(value: &str) -> bool {
+    let Some(inner) = value
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return false;
+    };
+    if inner.contains("${") || inner.contains('}') {
+        return false;
+    }
+    let name = inner.split_once(":-").map_or(inner, |(name, _)| name);
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn is_template_placeholder(value: &str) -> bool {
+    match value
+        .strip_prefix("{env:")
+        .or_else(|| value.strip_prefix("{file:"))
+    {
+        Some(rest) => {
+            rest.len() > 1 && rest.ends_with('}') && !rest[..rest.len() - 1].contains('}')
+        }
+        None => false,
+    }
+}
+
 fn is_placeholder(value: &str) -> bool {
-    value.contains("${")
-        || value.contains("{env:")
-        || value.contains("{file:")
-        || value.starts_with("keychain:")
+    if value.starts_with("keychain:")
+        || is_brace_placeholder(value)
+        || is_template_placeholder(value)
+    {
+        return true;
+    }
+    if let Some((flag, rest)) = value.split_once('=')
+        && flag.starts_with('-')
+    {
+        if is_brace_placeholder(rest) || is_template_placeholder(rest) {
+            return true;
+        }
+        if let Some((scheme, token)) = rest.split_once(' ')
+            && matches!(scheme, "Bearer" | "Basic")
+            && is_brace_placeholder(token)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Replace detected secrets in a launch spec with `keychain:` markers while
 /// leaving variable placeholders and existing references untouched.
-pub(super) fn scrub_launch_spec(server: &ServerName, spec: &ServerLaunchSpec) -> ServerLaunchSpec {
-    let (mut scrubbed, _) = migrate_secrets(server, spec);
+pub(super) fn scrub_launch_spec(
+    server: &ServerName,
+    spec: &ServerLaunchSpec,
+) -> (ServerLaunchSpec, Vec<(SecretRef, String)>) {
+    let (mut scrubbed, secrets) = migrate_secrets(server, spec);
     for (key, original) in &spec.env {
         if is_placeholder(original) {
             scrubbed.env.insert(key.clone(), original.clone());
@@ -351,19 +428,24 @@ pub(super) fn scrub_launch_spec(server: &ServerName, spec: &ServerLaunchSpec) ->
             scrubbed.args[index] = original.clone();
         }
     }
-    scrubbed
+    let secrets = secrets
+        .into_iter()
+        .filter(|(_, value)| !is_placeholder(value))
+        .collect();
+    (scrubbed, secrets)
 }
 
 pub(super) fn scrub_env_map(
     server: &ServerName,
     env: &BTreeMap<String, String>,
-) -> BTreeMap<String, String> {
+) -> (BTreeMap<String, String>, Vec<(SecretRef, String)>) {
     let spec = ServerLaunchSpec {
         command: String::new(),
         args: Vec::new(),
         env: env.clone(),
     };
-    scrub_launch_spec(server, &spec).env
+    let (scrubbed, secrets) = scrub_launch_spec(server, &spec);
+    (scrubbed.env, secrets)
 }
 
 fn map_strings_to_btree(
@@ -439,13 +521,11 @@ pub(super) fn detect_bypasses_impl(
 ) -> Result<Vec<Bypass>, String> {
     let project_root = normalize_project_root(context.project_root)?;
     let project_root_str = project_root.to_string_lossy().into_owned();
-    // Validate the sidecar so a corrupt state file is reported rather than ignored.
     let sidecar = read_sidecar(context.state_dir)?;
-    let _managed_target = sidecar
+    let managed = sidecar
         .entries
         .iter()
-        .find(|entry| entry.project_root == project_root_str && entry.agent == format.name())
-        .map(|entry| PathBuf::from(&entry.target_path));
+        .find(|entry| entry.project_root == project_root_str && entry.agent == format.name());
 
     let mut targets: Vec<(PathBuf, BypassScope)> = Vec::new();
     for path in format.project_configs(&project_root) {
@@ -469,12 +549,22 @@ pub(super) fn detect_bypasses_impl(
             Ok(None) => continue,
             Err(err) => return Err(format!("{}: {err}", path.display())),
         };
+        let managed_keys = match (scope, managed) {
+            (BypassScope::Project, Some(record))
+                if Path::new(&record.target_path) == path.as_path() =>
+            {
+                Some(record.managed_keys.as_slice())
+            }
+            _ => None,
+        };
         for prop in servers.properties() {
             let Some(key) = prop.decoded_name() else {
                 continue;
             };
             let value = prop.to_serde_value().unwrap_or(Value::Null);
-            if !format.is_kalari_entry(&value) {
+            let is_managed_kalari = format.is_kalari_entry(&value)
+                && managed_keys.is_none_or(|keys| keys.iter().any(|managed| managed == &key));
+            if !is_managed_kalari {
                 bypasses.push(Bypass {
                     agent: format.name(),
                     scope,
@@ -517,6 +607,45 @@ fn preview(
     Ok(())
 }
 
+struct KeychainRollback<'a> {
+    store: &'a dyn SecretStore,
+    previous: Vec<(SecretRef, Option<String>)>,
+}
+
+impl<'a> KeychainRollback<'a> {
+    fn new(store: &'a dyn SecretStore) -> Self {
+        Self {
+            store,
+            previous: Vec::new(),
+        }
+    }
+
+    fn set(&mut self, reference: &SecretRef, value: &str) -> Result<(), KalariError> {
+        let previous = self.store.get(reference)?;
+        self.store.set(reference, value)?;
+        self.previous.push((reference.clone(), previous));
+        Ok(())
+    }
+
+    fn keep(mut self) {
+        self.previous.clear();
+    }
+}
+
+impl Drop for KeychainRollback<'_> {
+    fn drop(&mut self) {
+        for (reference, previous) in &self.previous {
+            let restored = match previous {
+                Some(value) => self.store.set(reference, value),
+                None => self.store.delete(reference),
+            };
+            if restored.is_err() {
+                eprintln!("kalari connect: could not roll back keychain entry '{reference}'");
+            }
+        }
+    }
+}
+
 pub(super) fn connect_impl(
     format: &dyn Format,
     request: &ConnectRequest<'_>,
@@ -556,9 +685,14 @@ pub(super) fn connect_impl(
         };
 
     let mut scrubbed_originals = BTreeMap::new();
+    let mut pending_secrets: BTreeMap<String, (SecretRef, String)> = BTreeMap::new();
     for (key, value) in &original_servers {
         format.validate_server_entry(key, value)?;
-        scrubbed_originals.insert(key.clone(), format.scrub_server_entry(key, value));
+        let scrubbed = format.scrub_server_entry(key, value);
+        for (reference, secret) in scrubbed.secrets {
+            pending_secrets.insert(reference.account(), (reference, secret));
+        }
+        scrubbed_originals.insert(key.clone(), scrubbed.value);
     }
 
     let backup_path = original_text.as_ref().map(|_| {
@@ -632,6 +766,13 @@ pub(super) fn connect_impl(
         root.to_string()
     };
 
+    let mut stored_secrets = KeychainRollback::new(request.store);
+    for (reference, secret) in pending_secrets.values() {
+        stored_secrets.set(reference, secret).map_err(|err| {
+            format!("cannot store secret '{reference}' in the OS keychain: {err}")
+        })?;
+    }
+
     if let (Some(path), Some(text)) = (&backup_path, &backup_text) {
         write_atomic(path, text.as_bytes())
             .map_err(|err| format!("failed to write backup '{}': {err}", path.display()))?;
@@ -649,6 +790,7 @@ pub(super) fn connect_impl(
         target_path: target.to_string_lossy().into_owned(),
         managed_keys: vec![KALARI_SERVER_KEY.to_string()],
         scrubbed_originals,
+        secret_refs: pending_secrets.keys().cloned().collect(),
         backup_path: backup_path
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned()),
@@ -669,6 +811,7 @@ pub(super) fn connect_impl(
         }
         return Err(err);
     }
+    stored_secrets.keep();
 
     say(
         output,
@@ -864,10 +1007,14 @@ pub(super) fn restore_impl(
                 })?;
                 let root = parse_root(&backup_text, &backup_path)?;
                 let _ = root_object(&root, &backup_path)?;
-                let mut refs = BTreeMap::new();
+                let mut all_refs = BTreeMap::new();
                 if let Some(value) = root.to_serde_value() {
-                    collect_refs_value(&value, &mut refs);
+                    collect_refs_value(&value, &mut all_refs);
                 }
+                let refs: BTreeMap<String, SecretRef> = all_refs
+                    .into_iter()
+                    .filter(|(account, _)| entry.secret_refs.contains(account))
+                    .collect();
                 let replacements = prompt_refill(&refs, &target, request.store, input, output)?;
                 if refs.is_empty() {
                     (Some(backup_text), "restored untouched backup")
@@ -884,21 +1031,40 @@ pub(super) fn restore_impl(
         let current = current_text.as_deref().unwrap_or("{}\n");
         let root = parse_root(current, &target)?;
         let root_obj = root_object(&root, &target)?;
-        let mut refs = BTreeMap::new();
-        for value in entry.scrubbed_originals.values() {
-            collect_refs_value(value, &mut refs);
-        }
-        let replacements = prompt_refill(&refs, &target, request.store, input, output)?;
-        let originals: BTreeMap<String, Value> = entry
+        let current_servers = format.servers_cst(&root_obj, false)?;
+        let existing_keys: BTreeSet<String> = current_servers
+            .as_ref()
+            .map(|servers| {
+                servers
+                    .properties()
+                    .iter()
+                    .filter_map(|prop| prop.decoded_name())
+                    .filter(|key| !entry.managed_keys.contains(key))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let originals_to_add: BTreeMap<String, Value> = entry
             .scrubbed_originals
             .iter()
-            .map(|(key, value)| {
-                let mut value = value.clone();
+            .filter(|(key, _)| !existing_keys.contains(*key))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let mut all_refs = BTreeMap::new();
+        for value in originals_to_add.values() {
+            collect_refs_value(value, &mut all_refs);
+        }
+        let refs: BTreeMap<String, SecretRef> = all_refs
+            .into_iter()
+            .filter(|(account, _)| entry.secret_refs.contains(account))
+            .collect();
+        let replacements = prompt_refill(&refs, &target, request.store, input, output)?;
+        let originals: BTreeMap<String, Value> = originals_to_add
+            .into_iter()
+            .map(|(key, mut value)| {
                 rewrite_value_refs(&mut value, &replacements);
-                (key.clone(), value)
+                (key, value)
             })
             .collect();
-        let current_servers = format.servers_cst(&root_obj, false)?;
         if current_servers.is_none() && originals.is_empty() {
             match &current_text {
                 Some(text) => (
@@ -920,9 +1086,7 @@ pub(super) fn restore_impl(
                 }
             }
             for (key, value) in &originals {
-                if servers.get(key).is_none() {
-                    servers.append(key, value_to_input(value));
-                }
+                servers.append(key, value_to_input(value));
             }
             (
                 Some(root.to_string()),

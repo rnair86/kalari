@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use kalari_cli::adapters::{self, BypassContext, ConnectRequest, RestoreRequest};
+use kalari_cli::adapters::{self, BypassContext, ConnectRequest, RestoreRequest, state_dir_for};
 use kalari_cli::cmd_add::{AddRequest, run_add};
 use kalari_cli::cmd_connect::{run_connect, run_disconnect};
 use kalari_cli::cmd_doctor::{DoctorRequest, run_doctor};
@@ -13,7 +13,7 @@ use kalari_skills::store::SkillStore;
 use kalari_storage::{
     ConfigSource, OsKeychainStore, SqliteCatalogStore, SqliteHistoryStore, SqliteSkillCatalog,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -256,13 +256,6 @@ fn resolve_project_root(explicit: Option<PathBuf>) -> String {
     cwd.to_string_lossy().into_owned()
 }
 
-fn state_dir_for(db_path: &Path) -> &Path {
-    match db_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    }
-}
-
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -360,7 +353,7 @@ async fn main() -> ExitCode {
                 project_root,
                 startup_warnings: bypass_warnings,
             };
-            if let Err(err) = kalari_mcp::server::serve_stdio_with_history_with_options(
+            if let Err(err) = kalari_mcp::server::serve_stdio_with_history(
                 store,
                 Arc::new(config),
                 Arc::new(OsKeychainStore),
@@ -458,11 +451,13 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            let store = OsKeychainStore;
             let request = ConnectRequest {
                 project_root: &project_root,
                 state_dir,
                 db_path: &db_path,
                 exe: &exe,
+                store: &store,
                 assume_yes: yes,
             };
             let stdin = std::io::stdin();

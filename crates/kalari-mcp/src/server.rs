@@ -1189,36 +1189,10 @@ pub struct ServeOptions {
     pub startup_warnings: Vec<String>,
 }
 
-/// Run `KalariServer` on process stdin/stdout with SQLite audit history
-/// and project root metadata, tearing down all pooled upstream child processes on EOF.
+/// Run `KalariServer` on process stdin/stdout with SQLite audit history and
+/// project root metadata, emitting startup warnings to stderr before serving
+/// (for example, detected direct server entries bypassing Kalari).
 pub async fn serve_stdio_with_history(
-    store: Arc<dyn CatalogStore>,
-    config: Arc<dyn ConfigStore>,
-    secrets: Arc<dyn SecretStore>,
-    history: Arc<dyn HistoryStore>,
-    project_root: String,
-    skills: Arc<dyn SkillCatalog>,
-    skills_root: PathBuf,
-) -> Result<(), ServerError> {
-    let options = ServeOptions {
-        project_root,
-        startup_warnings: Vec::new(),
-    };
-    serve_stdio_with_history_with_options(
-        store,
-        config,
-        secrets,
-        history,
-        options,
-        skills,
-        skills_root,
-    )
-    .await
-}
-
-/// Like [`serve_stdio_with_history`], emitting startup warnings to stderr before
-/// serving (for example, detected direct server entries bypassing Kalari).
-pub async fn serve_stdio_with_history_with_options(
     store: Arc<dyn CatalogStore>,
     config: Arc<dyn ConfigStore>,
     secrets: Arc<dyn SecretStore>,
