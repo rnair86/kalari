@@ -818,6 +818,57 @@ fn connect_refuses_to_overwrite_existing_keychain_secret_before_writing_config()
 }
 
 #[test]
+fn mixed_literal_secret_with_placeholder_is_scrubbed_not_treated_as_placeholder() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let mixed_env = "real-secret-${SUFFIX}";
+    let mixed_url = "postgres://${USER}:realpass@${HOST}/db";
+    let config = json!({
+        "mcpServers": {
+            "demo": {
+                "type": "stdio",
+                "command": "demo-server",
+                "env": {
+                    "API_KEY": mixed_env,
+                    "DATABASE_URL": mixed_url,
+                    "MODE": "fast"
+                }
+            }
+        }
+    });
+    let path = project.path().join(".mcp.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let store = InMemorySecretStore::default();
+
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+    assert!(!output.contains("real-secret"), "{output}");
+    assert!(!output.contains("realpass"), "{output}");
+    let backup = read_sidecar(&state)["entries"][0]["backup_path"]
+        .as_str()
+        .map(std::fs::read_to_string)
+        .unwrap()
+        .unwrap();
+    let sidecar = std::fs::read_to_string(sidecar_path(&state)).unwrap();
+    for text in [&backup, &sidecar] {
+        assert!(!text.contains("real-secret"), "{text}");
+        assert!(!text.contains("realpass"), "{text}");
+    }
+    assert_eq!(stored(&store, "demo/API_KEY").as_deref(), Some(mixed_env));
+    assert_eq!(
+        stored(&store, "demo/DATABASE_URL").as_deref(),
+        Some(mixed_url)
+    );
+
+    let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "y\n");
+    result.unwrap_or_else(|err| panic!("disconnect failed: {err}\n{output}"));
+    let restored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(restored, config);
+}
+
+#[test]
 fn connect_fails_closed_when_keychain_is_unavailable_and_leaves_config_unchanged() {
     let project = TempDir::new().unwrap();
     let state = state_dir(&project);
@@ -904,6 +955,7 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
                         "URL": "{env:API_URL}",
                         "TOKEN_FILE": "{file:./token.txt}",
                         "AUTH_HEADER": "Bearer ${TOKEN}",
+                        "OC_AUTH_HEADER": "Bearer {env:TOKEN}",
                         "DATABASE_URL": "postgres://${USER}:${PASS}@host/db",
                         "LEGACY": "keychain:demo/EXISTING",
                         "MODE": "fast"
@@ -951,6 +1003,7 @@ fn placeholders_are_preserved_in_backups_and_restores_for_both_agents() {
         "{env:API_URL}",
         "{file:./token.txt}",
         "Bearer ${TOKEN}",
+        "Bearer {env:TOKEN}",
         "postgres://${USER}:${PASS}@host/db",
         "--config={file:./config.json}",
         "${DATA:-fallback}",

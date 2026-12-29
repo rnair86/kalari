@@ -58,7 +58,7 @@ fn is_template_placeholder(value: &str) -> bool {
     }
 }
 
-fn is_expansion_template(value: &str) -> bool {
+fn is_embedded_expansion_template(value: &str) -> bool {
     let mut rest = value;
     let mut found = false;
     while let Some(start) = rest.find("${") {
@@ -75,17 +75,51 @@ fn is_expansion_template(value: &str) -> bool {
     found
 }
 
+fn is_auth_header_placeholder(value: &str) -> bool {
+    for scheme in ["Bearer ", "Basic "] {
+        if let Some(index) = value.find(scheme) {
+            let prefix = &value[..index];
+            let token = &value[index + scheme.len()..];
+            if (prefix.is_empty() || prefix.trim_end().ends_with(':'))
+                && (is_brace_placeholder(token) || is_template_placeholder(token))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_url_password_template(value: &str) -> bool {
+    let Some((_, rest)) = value.split_once("://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Some((userinfo, _)) = authority.rsplit_once('@') else {
+        return false;
+    };
+    let Some((user, password)) = userinfo.split_once(':') else {
+        return false;
+    };
+    (is_brace_placeholder(user) || is_template_placeholder(user))
+        && (is_brace_placeholder(password) || is_template_placeholder(password))
+}
+
 fn is_placeholder(value: &str) -> bool {
     if value.starts_with("keychain:")
         || is_template_placeholder(value)
-        || is_expansion_template(value)
+        || is_brace_placeholder(value)
+        || is_auth_header_placeholder(value)
+        || is_url_password_template(value)
     {
         return true;
     }
     if let Some((flag, rest)) = value.split_once('=')
         && flag.starts_with('-')
     {
-        return is_template_placeholder(rest);
+        return is_template_placeholder(rest)
+            || is_embedded_expansion_template(rest)
+            || is_auth_header_placeholder(rest);
     }
     false
 }
