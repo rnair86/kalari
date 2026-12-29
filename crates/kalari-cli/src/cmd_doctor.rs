@@ -47,11 +47,14 @@ pub fn run_doctor(
     }
 
     let state_dir = state_dir_for(request.db_path);
+    let trusted_exe = std::env::current_exe().ok();
     let context = BypassContext {
         project_root: request.project_root,
         state_dir,
         home: request.home,
         opencode_config_dir: request.opencode_config_dir,
+        db_path: Some(request.db_path),
+        exe: trusted_exe.as_deref(),
     };
     let mut found_bypass = false;
     let mut check_error = false;

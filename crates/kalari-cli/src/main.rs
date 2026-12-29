@@ -330,7 +330,7 @@ async fn main() -> ExitCode {
             let skills_root = SkillStore::root_for(&db_path);
             let skills = Arc::new(SqliteSkillCatalog::new(db_path.clone()));
             let had_database = db_path.exists();
-            let history = Arc::new(SqliteHistoryStore::new(db_path));
+            let history = Arc::new(SqliteHistoryStore::new(db_path.clone()));
             let retention_days = config
                 .current()
                 .map(|c| c.retention_days)
@@ -344,11 +344,14 @@ async fn main() -> ExitCode {
             let home = adapters::home_dir_from_env();
             let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
             let bypass_warnings = {
+                let trusted_exe = std::env::current_exe().ok();
                 let context = BypassContext {
                     project_root: &project_path,
                     state_dir: &state_dir,
                     home: home.as_deref(),
                     opencode_config_dir: opencode_dir.as_deref(),
+                    db_path: Some(&db_path),
+                    exe: trusted_exe.as_deref(),
                 };
                 adapters::bypass_warnings(&context)
             };

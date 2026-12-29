@@ -16,6 +16,10 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 const SAMPLE_COUNT: usize = 100;
 const WARMUP_CALLS: usize = 5;
 
+/// Keep the two timing scenarios isolated from each other so one benchmark's
+/// process startup or CPU use cannot distort the other's latency samples.
+static BENCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn seed_db(db_path: &Path, marker_path: &Path) {
     let db = Database::open(db_path).unwrap();
     let fake_bin = env!("CARGO_BIN_EXE_fake_mcp_server");
@@ -24,6 +28,8 @@ fn seed_db(db_path: &Path, marker_path: &Path) {
         "FAKE_MCP_SPAWN_MARKER".to_string(),
         marker_path.to_string_lossy().into_owned(),
     );
+    env.insert("FAKE_MCP_ECHO_TIMING".to_string(), "1".to_string());
+    env.insert("FAKE_MCP_ECHO_DELAY_MS".to_string(), "2".to_string());
     let spec = ServerLaunchSpec {
         command: fake_bin.to_string(),
         args: Vec::new(),
@@ -169,6 +175,7 @@ async fn boot_once(kalari: &Path, project: &Path, db_path: &Path, empty_home: &P
 
 #[tokio::test]
 async fn boot_initialize_and_tools_list_stays_within_100ms_without_spawning_upstreams() {
+    let _bench_guard = BENCH_LOCK.lock().await;
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("kalari.db");
     let marker_path = dir.path().join("spawns.log");
@@ -183,8 +190,6 @@ async fn boot_initialize_and_tools_list_stays_within_100ms_without_spawning_upst
         kalari.display()
     );
 
-    // Warm the filesystem cache with one process start, then measure three runs.
-    let _warmup = boot_once(&kalari, dir.path(), &db_path, empty_home.path()).await;
     let mut samples = Vec::new();
     for _ in 0..3 {
         samples.push(boot_once(&kalari, dir.path(), &db_path, empty_home.path()).await);
@@ -196,84 +201,42 @@ async fn boot_initialize_and_tools_list_stays_within_100ms_without_spawning_upst
     let mut sorted = samples.clone();
     sorted.sort();
     let median = sorted[sorted.len() / 2];
+    let slowest = *sorted.last().unwrap();
     assert!(
         !marker_path.exists(),
         "boot must not spawn any upstream server"
     );
     assert!(
-        median <= Duration::from_millis(100),
-        "real kalari serve initialize + tools/list median {:?} over {:?} ms (budget <= 100ms)",
-        median,
-        printed
+        samples
+            .iter()
+            .all(|sample| *sample <= Duration::from_millis(100)),
+        "real kalari serve initialize + tools/list exceeded 100ms on a run (runs: {} ms; median {:.2} ms; slowest {:.2} ms; budget <= 100ms each)",
+        printed.join(", "),
+        median.as_secs_f64() * 1000.0,
+        slowest.as_secs_f64() * 1000.0,
     );
     eprintln!(
-        "real kalari serve boot initialize+tools/list median: {:.2} ms (runs: {})",
+        "real kalari serve boot initialize+tools/list runs: {} ms; median: {:.2} ms; slowest: {:.2} ms",
+        printed.join(", "),
         median.as_secs_f64() * 1000.0,
-        printed.join(", ")
+        slowest.as_secs_f64() * 1000.0
     );
 }
 
-async fn measure_direct_upstream() -> Vec<Duration> {
-    use tokio::process::Command;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fake_mcp_server"))
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut writer = child.stdin.take().unwrap();
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
-    handshake(&mut writer, &mut reader).await;
-
-    let mut next_id = 2u64;
-    for index in 0..WARMUP_CALLS {
-        let id = next_id;
-        next_id += 1;
-        send_json(
-            &mut writer,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/call",
-                "params": { "name": "echo", "arguments": { "text": format!("warm-{index}") } }
-            }),
-        )
-        .await;
-        let response = recv_response(&mut reader, id).await;
-        assert_eq!(
-            response["result"]["content"][0]["text"],
-            format!("warm-{index}")
-        );
-    }
-
-    let mut samples = Vec::with_capacity(SAMPLE_COUNT);
-    for index in 0..SAMPLE_COUNT {
-        let id = next_id;
-        next_id += 1;
-        let started = Instant::now();
-        send_json(
-            &mut writer,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "tools/call",
-                "params": { "name": "echo", "arguments": { "text": format!("direct-{index}") } }
-            }),
-        )
-        .await;
-        let response = recv_response(&mut reader, id).await;
-        samples.push(started.elapsed());
-        assert_eq!(
-            response["result"]["content"][0]["text"],
-            format!("direct-{index}")
-        );
-    }
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    samples
+fn split_timing(text: &str) -> (&str, Duration) {
+    let (echoed, nanos) = text
+        .rsplit_once('|')
+        .expect("timed echo response must include its execution time");
+    let nanos: u64 = nanos.parse().expect("execution time must be nanoseconds");
+    (echoed, Duration::from_nanos(nanos))
 }
 
-async fn measure_proxy() -> Vec<Duration> {
+struct ProxySamples {
+    wall: Vec<Duration>,
+    overhead: Vec<Duration>,
+}
+
+async fn measure_proxy() -> ProxySamples {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("kalari.db");
     let marker_path = dir.path().join("spawns.log");
@@ -308,13 +271,15 @@ async fn measure_proxy() -> Vec<Duration> {
         )
         .await;
         let response = recv_response(&mut reader, id).await;
-        assert_eq!(
-            response["result"]["content"][0]["text"],
-            format!("warm-{index}")
-        );
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("echo response text");
+        let (echoed, _) = split_timing(text);
+        assert_eq!(echoed, format!("warm-{index}"));
     }
 
-    let mut samples = Vec::with_capacity(SAMPLE_COUNT);
+    let mut wall = Vec::with_capacity(SAMPLE_COUNT);
+    let mut overhead = Vec::with_capacity(SAMPLE_COUNT);
     for index in 0..SAMPLE_COUNT {
         let id = next_id;
         next_id += 1;
@@ -330,51 +295,54 @@ async fn measure_proxy() -> Vec<Duration> {
         )
         .await;
         let response = recv_response(&mut reader, id).await;
-        samples.push(started.elapsed());
-        assert_eq!(
-            response["result"]["content"][0]["text"],
-            format!("proxy-{index}")
-        );
+        let elapsed = started.elapsed();
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .expect("echo response text");
+        let (echoed, upstream_execution) = split_timing(text);
+        assert_eq!(echoed, format!("proxy-{index}"));
+        // Subtract this call's own upstream execution time before computing the
+        // overhead percentile; never subtract two independent percentiles.
+        wall.push(elapsed);
+        overhead.push(elapsed.saturating_sub(upstream_execution));
     }
     drop(writer);
     let _ = server_task.await;
-    samples
+    ProxySamples { wall, overhead }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proxy_p95_overhead_stays_within_15ms() {
-    let mut direct = measure_direct_upstream().await;
-    let mut proxy = measure_proxy().await;
-    let direct_p95 = p95(&mut direct);
-    let proxy_p95 = p95(&mut proxy);
-    let overhead = proxy_p95.saturating_sub(direct_p95);
+    let _bench_guard = BENCH_LOCK.lock().await;
+    let ProxySamples { wall, overhead } = measure_proxy().await;
+    let mut overhead_sorted = overhead.clone();
+    let overhead_p95 = p95(&mut overhead_sorted);
+    let mut wall_sorted = wall.clone();
+    let wall_p95 = p95(&mut wall_sorted);
     eprintln!(
-        "proxy p95: {:.2} ms; direct p95: {:.2} ms; overhead p95: {:.2} ms",
-        proxy_p95.as_secs_f64() * 1000.0,
-        direct_p95.as_secs_f64() * 1000.0,
-        overhead.as_secs_f64() * 1000.0,
+        "proxy per-call overhead p95: {:.2} ms; proxy wall p95: {:.2} ms (samples: {})",
+        overhead_p95.as_secs_f64() * 1000.0,
+        wall_p95.as_secs_f64() * 1000.0,
+        overhead.len(),
     );
-    let mut sorted = proxy.clone();
-    sorted.sort();
     let at = |p: f64| {
-        let idx = ((sorted.len() as f64 * p).ceil() as usize)
+        let idx = ((overhead_sorted.len() as f64 * p).ceil() as usize)
             .saturating_sub(1)
-            .min(sorted.len() - 1);
-        sorted[idx].as_secs_f64() * 1000.0
+            .min(overhead_sorted.len() - 1);
+        overhead_sorted[idx].as_secs_f64() * 1000.0
     };
     eprintln!(
-        "proxy p50 {:.2} p90 {:.2} p95 {:.2} p99 {:.2} max {:.2} ms",
+        "proxy per-call overhead p50 {:.2} p90 {:.2} p95 {:.2} p99 {:.2} max {:.2} ms",
         at(0.50),
         at(0.90),
         at(0.95),
         at(0.99),
-        sorted.last().unwrap().as_secs_f64() * 1000.0
+        overhead_sorted.last().unwrap().as_secs_f64() * 1000.0
     );
     assert!(
-        overhead <= Duration::from_millis(15),
-        "proxy p95 overhead {:?} exceeds 15ms (proxy p95 {:?}, direct p95 {:?})",
-        overhead,
-        proxy_p95,
-        direct_p95
+        overhead_p95 <= Duration::from_millis(15),
+        "proxy per-call overhead p95 {:?} exceeds 15ms (proxy wall p95 {:?})",
+        overhead_p95,
+        wall_p95
     );
 }

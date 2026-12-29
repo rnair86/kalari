@@ -1,16 +1,16 @@
 //! `disconnect --restore`: backup restore, hand-edit merge, and keychain refill.
 
+use super::safe_fs::{read_optional_beneath, remove_file_beneath, write_atomic_beneath};
 use super::sidecar::{LOCK_FILE, backup_path_for, read_sidecar, write_sidecar};
 use super::{
-    Format, RestoreRequest, normalize_project_root, parse_root, read_optional, root_object, say,
-    value_to_input, write_failed,
+    Format, RestoreRequest, normalize_project_root, parse_root, restore_previous_target,
+    root_object, say, value_to_input, write_failed,
 };
 use jsonc_parser::cst::CstNode;
 use kalari_core::{SecretRef, SecretStore, sha256_hex};
-use kalari_storage::{AdvisoryLock, write_atomic};
+use kalari_storage::AdvisoryLock;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -155,16 +155,14 @@ fn prompt_refill(
     Ok(replacements)
 }
 
-fn reject_symlink(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
-            "refusing to operate on symlink path '{}'",
-            path.display()
-        )),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(format!("cannot inspect '{}': {err}", path.display())),
-    }
+fn managed_refs(
+    all_refs: BTreeMap<String, SecretRef>,
+    allowed: &[String],
+) -> BTreeMap<String, SecretRef> {
+    all_refs
+        .into_iter()
+        .filter(|(account, _)| allowed.contains(account))
+        .collect()
 }
 
 pub(super) fn restore_impl(
@@ -191,15 +189,17 @@ pub(super) fn restore_impl(
     };
     let entry = sidecar.entries[index].clone();
     let target = PathBuf::from(&entry.target_path);
-    let expected_target = format.target_path(&project_root);
-    if target != expected_target {
+    if !format
+        .project_configs(&project_root)
+        .iter()
+        .any(|candidate| candidate == &target)
+    {
         return Err(format!(
-            "managed-configs.json target_path '{}' does not match expected '{}'; refusing to restore",
+            "managed-configs.json target_path '{}' is not a supported {} project config; refusing to restore",
             target.display(),
-            expected_target.display()
+            format.name()
         ));
     }
-    reject_symlink(&target)?;
     if let Some(backup_path) = &entry.backup_path {
         let actual = PathBuf::from(backup_path);
         let expected = backup_path_for(request.state_dir, format.name(), &target);
@@ -209,10 +209,11 @@ pub(super) fn restore_impl(
                 actual.display()
             ));
         }
-        reject_symlink(&actual)?;
-        reject_symlink(&request.state_dir.join("backups"))?;
+        // Validate every component of the backup path before touching the
+        // target, even when a hand-edited target will not read the backup.
+        let _ = read_optional_beneath(request.state_dir, &actual)?;
     }
-    let current_text = read_optional(&target)?;
+    let current_text = read_optional_beneath(&project_root, &target)?;
     let current_sha = current_text
         .as_ref()
         .map(|text| sha256_hex(text.as_bytes()));
@@ -223,22 +224,20 @@ pub(super) fn restore_impl(
         match &entry.backup_path {
             Some(backup_path) => {
                 let backup_path = PathBuf::from(backup_path);
-                let backup_text = read_optional(&backup_path)?.ok_or_else(|| {
-                    format!(
-                        "backup file '{}' is missing; cannot restore untouched config",
-                        backup_path.display()
-                    )
-                })?;
+                let backup_text = read_optional_beneath(request.state_dir, &backup_path)?
+                    .ok_or_else(|| {
+                        format!(
+                            "backup file '{}' is missing; cannot restore untouched config",
+                            backup_path.display()
+                        )
+                    })?;
                 let root = parse_root(&backup_text, &backup_path)?;
                 let _ = root_object(&root, &backup_path)?;
                 let mut all_refs = BTreeMap::new();
                 if let Some(value) = root.to_serde_value() {
                     collect_refs_value(&value, &mut all_refs);
                 }
-                let refs: BTreeMap<String, SecretRef> = all_refs
-                    .into_iter()
-                    .filter(|(account, _)| entry.secret_refs.contains(account))
-                    .collect();
+                let refs = managed_refs(all_refs, &entry.secret_refs);
                 let replacements = prompt_refill(&refs, &target, request.store, input, output)?;
                 if refs.is_empty() {
                     (Some(backup_text), "restored untouched backup")
@@ -307,10 +306,7 @@ pub(super) fn restore_impl(
         for value in originals_to_add.values() {
             collect_refs_value(value, &mut all_refs);
         }
-        let refs: BTreeMap<String, SecretRef> = all_refs
-            .into_iter()
-            .filter(|(account, _)| entry.secret_refs.contains(account))
-            .collect();
+        let refs = managed_refs(all_refs, &entry.secret_refs);
         let replacements = prompt_refill(&refs, &target, request.store, input, output)?;
         let originals: BTreeMap<String, Value> = originals_to_add
             .into_iter()
@@ -349,7 +345,7 @@ pub(super) fn restore_impl(
         }
     };
 
-    if read_optional(&target)? != current_text {
+    if read_optional_beneath(&project_root, &target)? != current_text {
         return Err(
             "configuration file changed during restore prompt; rerun 'kalari disconnect --restore'"
                 .to_string(),
@@ -358,32 +354,20 @@ pub(super) fn restore_impl(
 
     match &restored_text {
         Some(text) => {
-            write_atomic(&target, text.as_bytes())
+            write_atomic_beneath(&project_root, &target, text.as_bytes())
                 .map_err(|err| format!("failed to write '{}': {err}", target.display()))?;
         }
-        None => match fs::remove_file(&target) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(format!("failed to remove '{}': {err}", target.display())),
-        },
+        None => remove_file_beneath(&project_root, &target)?,
     }
 
     sidecar.entries.remove(index);
     if let Err(err) = write_sidecar(request.state_dir, &sidecar) {
         // Keep target and sidecar consistent if the sidecar update fails.
-        match &current_text {
-            Some(current) => {
-                let _ = write_atomic(&target, current.as_bytes());
-            }
-            None => {
-                let _ = fs::remove_file(&target);
-            }
-        }
+        restore_previous_target(&project_root, &target, current_text.as_deref());
         return Err(err);
     }
     if let Some(backup_path) = &entry.backup_path
-        && let Err(err) = fs::remove_file(backup_path)
-        && err.kind() != std::io::ErrorKind::NotFound
+        && let Err(err) = remove_file_beneath(request.state_dir, Path::new(backup_path))
     {
         say(
             output,

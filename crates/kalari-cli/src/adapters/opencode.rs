@@ -117,6 +117,16 @@ impl Format for OpenCodeFormat {
         })
     }
 
+    fn kalari_command(&self, value: &Value) -> Option<(String, Vec<String>)> {
+        let entry = value.as_object()?;
+        let mut parts = entry.get("command")?.as_array()?.iter();
+        let command = parts.next()?.as_str()?.to_string();
+        let args = parts
+            .map(|part| part.as_str().map(str::to_string))
+            .collect::<Option<Vec<_>>>()?;
+        Some((command, args))
+    }
+
     fn is_kalari_entry(&self, value: &Value) -> bool {
         is_kalari_entry(value)
     }

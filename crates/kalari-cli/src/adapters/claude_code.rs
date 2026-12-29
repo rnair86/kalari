@@ -93,6 +93,20 @@ impl Format for ClaudeFormat {
         })
     }
 
+    fn kalari_command(&self, value: &Value) -> Option<(String, Vec<String>)> {
+        let entry = value.as_object()?;
+        let command = entry.get("command")?.as_str()?.to_string();
+        let args = match entry.get("args") {
+            Some(value) => value
+                .as_array()?
+                .iter()
+                .map(|arg| arg.as_str().map(str::to_string))
+                .collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+        };
+        Some((command, args))
+    }
+
     fn is_kalari_entry(&self, value: &Value) -> bool {
         is_kalari_entry(value)
     }

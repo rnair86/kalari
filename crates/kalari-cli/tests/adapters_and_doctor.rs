@@ -513,6 +513,8 @@ fn bypass_context<'a>(
         state_dir: state,
         home,
         opencode_config_dir: None,
+        db_path: None,
+        exe: None,
     }
 }
 
@@ -1196,6 +1198,8 @@ fn opencode_project_bypasses_are_flagged_for_root_and_dot_opencode_configs() {
             state_dir: &state,
             home: None,
             opencode_config_dir: None,
+            db_path: None,
+            exe: None,
         };
         let bypasses = adapter_for("opencode")
             .unwrap()
@@ -1618,6 +1622,8 @@ fn bypass_audit_keeps_scanning_after_a_malformed_config() {
         state_dir: &state,
         home: Some(home.path()),
         opencode_config_dir: None,
+        db_path: None,
+        exe: None,
     };
     let report = adapter_for("claude-code")
         .unwrap()
@@ -1698,6 +1704,8 @@ fn bypass_detection_flags_modified_managed_entry_and_cmd_shim() {
         state_dir: &state,
         home: Some(home.path()),
         opencode_config_dir: None,
+        db_path: None,
+        exe: None,
     };
     let report = adapter_for("claude-code")
         .unwrap()
@@ -1710,5 +1718,379 @@ fn bypass_detection_flags_modified_managed_entry_and_cmd_shim() {
     assert!(
         report.bypasses.iter().any(|b| b.server_key == "evil-cmd"),
         "{report:?}"
+    );
+}
+
+#[test]
+fn restore_uses_recorded_opencode_target_when_higher_priority_config_appears() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    write_opencode_config(&project);
+    let original: Value = serde_json::from_str(
+        &std::fs::read_to_string(project.path().join("opencode.json")).unwrap(),
+    )
+    .unwrap();
+    let store = InMemorySecretStore::default();
+    let (result, output) = run_connect_with_store(&project, &state, "opencode", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect opencode failed: {err}\n{output}"));
+
+    std::fs::create_dir_all(project.path().join(".opencode")).unwrap();
+    let higher_priority = project.path().join(".opencode").join("opencode.jsonc");
+    let higher_priority_text =
+        "{\n  // unrelated setting added after connect\n  \"theme\": \"light\"\n}\n";
+    std::fs::write(&higher_priority, higher_priority_text).unwrap();
+
+    let (result, output) = run_disconnect_with(&project, &state, "opencode", &store, "y\n");
+    result.unwrap_or_else(|err| panic!("disconnect opencode failed: {err}\n{output}"));
+    let restored: Value = serde_json::from_str(
+        &std::fs::read_to_string(project.path().join("opencode.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(restored, original);
+    assert!(restored["mcp"]["servers"].get("kalari").is_none());
+    assert_eq!(
+        std::fs::read_to_string(&higher_priority).unwrap(),
+        higher_priority_text
+    );
+    assert!(
+        read_sidecar(&state)["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn try_symlink_dir(original: &Path, link: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(original, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::symlink_dir(original, link).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (original, link);
+        false
+    }
+}
+
+fn remove_dir_symlink(link: &Path) {
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(link);
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(link);
+    #[cfg(not(any(unix, windows)))]
+    let _ = link;
+}
+
+#[test]
+fn restore_and_connect_refuse_linked_opencode_directories() {
+    // Restore must not follow a linked parent directory.
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir_all(project.path().join(".opencode")).unwrap();
+    let config = json!({
+        "mcp": {
+            "servers": {
+                "demo": { "type": "local", "command": ["demo-server"] }
+            }
+        }
+    });
+    std::fs::write(
+        project.path().join(".opencode").join("opencode.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+    let store = InMemorySecretStore::default();
+    let (result, output) = run_connect_with_store(&project, &state, "opencode", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+
+    let outside = TempDir::new().unwrap();
+    let outside_config = outside.path().join("opencode.json");
+    let outside_text = serde_json::to_string_pretty(&json!({
+        "mcp": { "servers": { "outside-sentinel": { "type": "local", "command": ["victim"] } } }
+    }))
+    .unwrap();
+    std::fs::write(&outside_config, &outside_text).unwrap();
+
+    let link = project.path().join(".opencode");
+    std::fs::remove_dir_all(&link).unwrap();
+    if !try_symlink_dir(outside.path(), &link) {
+        eprintln!("skipping linked-directory restore test: cannot create symlink on this host");
+        return;
+    }
+
+    let (result, output) = run_disconnect_with(&project, &state, "opencode", &store, "n\n");
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("symlink") || error.contains("refusing"),
+        "{error}\n{output}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&outside_config).unwrap(),
+        outside_text
+    );
+    assert_eq!(read_sidecar(&state)["entries"].as_array().unwrap().len(), 1);
+    remove_dir_symlink(&link);
+
+    // Connect must not follow a linked parent directory either.
+    let linked_project = TempDir::new().unwrap();
+    let linked_state = state_dir(&linked_project);
+    std::fs::create_dir_all(&linked_state).unwrap();
+    let linked_outside = TempDir::new().unwrap();
+    let linked_outside_config = linked_outside.path().join("opencode.json");
+    let linked_outside_text = serde_json::to_string_pretty(&json!({
+        "mcp": { "servers": { "outside-sentinel": { "type": "local", "command": ["victim"] } } }
+    }))
+    .unwrap();
+    std::fs::write(&linked_outside_config, &linked_outside_text).unwrap();
+    let linked_dir = linked_project.path().join(".opencode");
+    if !try_symlink_dir(linked_outside.path(), &linked_dir) {
+        eprintln!("skipping linked-directory connect test: cannot create symlink on this host");
+        return;
+    }
+    let (result, output) =
+        run_connect_with_store(&linked_project, &linked_state, "opencode", true, "", &store);
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("symlink") || error.contains("refusing"),
+        "{error}\n{output}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&linked_outside_config).unwrap(),
+        linked_outside_text
+    );
+    assert!(!sidecar_path(&linked_state).exists());
+    remove_dir_symlink(&linked_dir);
+}
+
+#[test]
+fn opaque_placeholder_fallback_in_secret_field_is_scrubbed() {
+    const OPAQUE_DEFAULT: &str = "OpaqueFallback9f2c1d";
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let fallback_value = format!("${{TOKEN:-{OPAQUE_DEFAULT}}}");
+    let config = json!({
+        "mcpServers": {
+            "demo": {
+                "type": "stdio",
+                "command": "demo-server",
+                "env": { "API_KEY": fallback_value }
+            }
+        }
+    });
+    let path = project.path().join(".mcp.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let store = InMemorySecretStore::default();
+
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+    assert!(!output.contains(OPAQUE_DEFAULT), "{output}");
+    assert_eq!(
+        stored(&store, "demo/API_KEY").as_deref(),
+        Some(fallback_value.as_str())
+    );
+
+    let sidecar_text = std::fs::read_to_string(sidecar_path(&state)).unwrap();
+    let backup_path = read_sidecar(&state)["entries"][0]["backup_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let backup_text = std::fs::read_to_string(backup_path).unwrap();
+    assert!(!sidecar_text.contains(OPAQUE_DEFAULT), "{sidecar_text}");
+    assert!(!backup_text.contains(OPAQUE_DEFAULT), "{backup_text}");
+
+    let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "y\n");
+    result.unwrap_or_else(|err| panic!("disconnect failed: {err}\n{output}"));
+    let restored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(restored, config);
+}
+
+#[test]
+fn url_query_and_fragment_literal_values_are_scrubbed() {
+    const OPAQUE_QUERY: &str = "OpaqueSignature7a4b3e";
+    const OPAQUE_FRAGMENT: &str = "OpaqueFragment5d6e7f";
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let query_url = format!("postgres://app:${{PASS}}@host/db?sig={OPAQUE_QUERY}");
+    let fragment_url = format!("postgres://app:${{PASS}}@host/db#{OPAQUE_FRAGMENT}");
+    let config = json!({
+        "mcpServers": {
+            "demo": {
+                "type": "stdio",
+                "command": "demo-server",
+                "env": {
+                    "DATABASE_URL": query_url,
+                    "DATABASE_URL_FRAGMENT": fragment_url
+                }
+            }
+        }
+    });
+    let path = project.path().join(".mcp.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let store = InMemorySecretStore::default();
+
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+    for canary in [OPAQUE_QUERY, OPAQUE_FRAGMENT] {
+        assert!(!output.contains(canary), "{output}");
+    }
+    assert_eq!(
+        stored(&store, "demo/DATABASE_URL").as_deref(),
+        Some(query_url.as_str())
+    );
+    assert_eq!(
+        stored(&store, "demo/DATABASE_URL_FRAGMENT").as_deref(),
+        Some(fragment_url.as_str())
+    );
+    let sidecar_text = std::fs::read_to_string(sidecar_path(&state)).unwrap();
+    let backup_path = read_sidecar(&state)["entries"][0]["backup_path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let backup_text = std::fs::read_to_string(backup_path).unwrap();
+    for canary in [OPAQUE_QUERY, OPAQUE_FRAGMENT] {
+        assert!(!sidecar_text.contains(canary), "{sidecar_text}");
+        assert!(!backup_text.contains(canary), "{backup_text}");
+    }
+
+    let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "y\n");
+    result.unwrap_or_else(|err| panic!("disconnect failed: {err}\n{output}"));
+    let restored: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(restored, config);
+}
+
+#[test]
+fn bypass_audit_requires_trusted_kalari_executable_and_matching_paths() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let db_path = state.join("kalari.db");
+    let other_project = TempDir::new().unwrap();
+    let other_db = state.join("other.db");
+    let exe = exe();
+    let exe_text = exe.to_string_lossy().into_owned();
+    let project_text = project.path().to_string_lossy().into_owned();
+    let other_project_text = other_project.path().to_string_lossy().into_owned();
+    let db_text = db_path.to_string_lossy().into_owned();
+    let other_db_text = other_db.to_string_lossy().into_owned();
+    let lookalike = if cfg!(windows) {
+        "C:\\tmp\\kalari.exe".to_string()
+    } else {
+        "/tmp/kalari".to_string()
+    };
+    let config = json!({
+        "mcpServers": {
+            "trusted": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &db_text]
+            },
+            "missing-db": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text]
+            },
+            "lookalike": {
+                "type": "stdio",
+                "command": &lookalike,
+                "args": ["serve", "--project", &project_text, "--db", &db_text]
+            },
+            "wrong-project": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &other_project_text, "--db", &db_text]
+            },
+            "wrong-db": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &other_db_text]
+            }
+        }
+    });
+    let config_path = project.path().join(".mcp.json");
+    std::fs::write(&config_path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: None,
+        opencode_config_dir: None,
+        db_path: Some(&db_path),
+        exe: Some(&exe),
+    };
+    let report = adapter_for("claude-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    let mut keys: Vec<&str> = report
+        .bypasses
+        .iter()
+        .map(|entry| entry.server_key.as_str())
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["lookalike", "missing-db", "wrong-db", "wrong-project"],
+        "{report:?}"
+    );
+    assert!(report.errors.is_empty(), "{report:?}");
+
+    // `serve` uses the same trust check with its own resolved executable/db.
+    let empty_home = TempDir::new().unwrap();
+    let run_serve = |servers: Value, home: &TempDir| -> String {
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&json!({ "mcpServers": servers })).unwrap(),
+        )
+        .unwrap();
+        let output = Command::new(&exe)
+            .arg("serve")
+            .arg("--project")
+            .arg(project.path())
+            .arg("--db")
+            .arg(&db_path)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join(".config"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let trusted_stderr = run_serve(
+        json!({
+            "trusted": {
+                "type": "stdio",
+                "command": &exe_text,
+                "args": ["serve", "--project", &project_text, "--db", &db_text]
+            }
+        }),
+        &empty_home,
+    );
+    assert!(!trusted_stderr.contains("bypassing"), "{trusted_stderr}");
+    assert!(!trusted_stderr.contains("trusted"), "{trusted_stderr}");
+    let lookalike_stderr = run_serve(
+        json!({
+            "lookalike": {
+                "type": "stdio",
+                "command": &lookalike,
+                "args": ["serve", "--project", &project_text, "--db", &db_text]
+            }
+        }),
+        &empty_home,
+    );
+    assert!(
+        lookalike_stderr.contains("bypassing") && lookalike_stderr.contains("lookalike"),
+        "{lookalike_stderr}"
     );
 }

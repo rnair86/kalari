@@ -44,14 +44,6 @@ const SUSPICIOUS_FRAMING: &[&str] = &[
     "xox",
 ];
 
-fn is_safe_default(text: &str) -> bool {
-    text.chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-        && !SUSPICIOUS_FRAMING
-            .iter()
-            .any(|marker| text.to_ascii_lowercase().contains(marker))
-}
-
 fn is_brace_placeholder(value: &str) -> bool {
     let Some(inner) = value
         .strip_prefix("${")
@@ -62,15 +54,18 @@ fn is_brace_placeholder(value: &str) -> bool {
     if inner.contains("${") || inner.contains('}') {
         return false;
     }
-    let (name, default) = match inner.split_once(":-") {
-        Some((name, default)) => (name, Some(default)),
-        None => (inner, None),
+    let name = match inner.split_once(":-") {
+        Some((name, default)) => {
+            // A detected secret may fall back to a literal value that looks
+            // harmless but is still a credential. Never preserve non-empty
+            // literal defaults; only allow an empty fallback `${VAR:-}`.
+            if !default.is_empty() {
+                return false;
+            }
+            name
+        }
+        None => inner,
     };
-    if let Some(default) = default
-        && !is_safe_default(default)
-    {
-        return false;
-    }
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -148,6 +143,12 @@ fn is_url_password_template(value: &str) -> bool {
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let remainder = &rest[authority.len()..];
     let lower_remainder = remainder.to_ascii_lowercase();
+    if remainder.contains(['?', '#']) {
+        // Query strings and fragments can carry opaque credentials (for
+        // example a signed URL signature). Treat any URL that has them as
+        // sensitive instead of trying to guess which parameters are safe.
+        return false;
+    }
     if SUSPICIOUS_FRAMING
         .iter()
         .any(|marker| lower_remainder.contains(marker))

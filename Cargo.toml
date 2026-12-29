@@ -17,6 +17,8 @@ rust-version = "1.89"
 [workspace.dependencies]
 keyring = "4.2"
 base64 = "0.23"
+cap-fs-ext = "4.0"
+cap-std = "4.0"
 clap = { version = "4.6", features = ["derive"] }
 flate2 = "1.2"
 getrandom = "0.4"

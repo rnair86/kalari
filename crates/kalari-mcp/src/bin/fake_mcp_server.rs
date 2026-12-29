@@ -272,6 +272,7 @@ fn handle_request(msg: &Value) -> io::Result<()> {
             }
         }
         "tools/call" => {
+            let execution_started = std::time::Instant::now();
             record_call_marker();
             if std::env::var_os("FAKE_MCP_HANG_CALL").is_some() {
                 spawn_grandchild_if_requested();
@@ -297,10 +298,20 @@ fn handle_request(msg: &Value) -> io::Result<()> {
                 match name {
                     "echo" => {
                         let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                        if let Ok(delay) = std::env::var("FAKE_MCP_ECHO_DELAY_MS")
+                            && let Ok(millis) = delay.parse::<u64>()
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(millis));
+                        }
+                        let reported = if std::env::var_os("FAKE_MCP_ECHO_TIMING").is_some() {
+                            format!("{text}|{}", execution_started.elapsed().as_nanos())
+                        } else {
+                            text.to_string()
+                        };
                         send_result(
                             req_id,
                             json!({
-                                "content": [{ "type": "text", "text": text }]
+                                "content": [{ "type": "text", "text": reported }]
                             }),
                         )?;
                         if text == "__fail_list__" {

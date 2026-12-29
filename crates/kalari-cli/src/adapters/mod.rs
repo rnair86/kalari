@@ -6,6 +6,7 @@
 pub mod claude_code;
 pub mod opencode;
 mod restore;
+mod safe_fs;
 mod scrub;
 mod sidecar;
 
@@ -14,8 +15,9 @@ use crate::cmd_review::escape_control_chars;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
 use kalari_core::{KalariError, SecretRef, SecretStore, sha256_hex};
-use kalari_storage::{AdvisoryLock, write_atomic};
+use kalari_storage::AdvisoryLock;
 use restore::restore_impl;
+use safe_fs::{read_optional_beneath, remove_file_beneath, write_atomic_beneath};
 use scrub::{
     btreemap_to_json, map_strings_to_btree, scrub_env_map, scrub_launch_spec, scrub_server_name,
     vector_strings,
@@ -23,6 +25,7 @@ use scrub::{
 use serde_json::{Map, Value};
 use sidecar::{backup_path_for, read_sidecar, write_sidecar};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -61,6 +64,11 @@ pub struct BypassContext<'a> {
     pub state_dir: &'a Path,
     pub home: Option<&'a Path>,
     pub opencode_config_dir: Option<&'a Path>,
+    /// Database path used to verify unmanaged `kalari` entries.
+    pub db_path: Option<&'a Path>,
+    /// Trusted Kalari executable override for unmanaged entry verification
+    /// (defaults to the current process executable).
+    pub exe: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +136,12 @@ pub(super) trait Format: Sync {
     fn global_configs(&self, context: &BypassContext<'_>) -> Vec<PathBuf>;
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String>;
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value;
-    fn is_kalari_entry(&self, value: &Value) -> bool;
+    /// Extract `(command, args)` from a Kalari-shaped entry, if present.
+    fn kalari_command(&self, value: &Value) -> Option<(String, Vec<String>)>;
+    fn is_kalari_entry(&self, value: &Value) -> bool {
+        self.kalari_command(value)
+            .is_some_and(|(command, args)| is_kalari_command(&command, &args))
+    }
     fn scrub_server_entry(&self, key: &str, value: &Value) -> Result<ScrubbedServer, String>;
 }
 
@@ -301,6 +314,83 @@ pub(super) fn is_kalari_command(command: &str, args: &[String]) -> bool {
     is_kalari && valid_args
 }
 
+fn resolve_location(path: &Path) -> Option<PathBuf> {
+    let absolute = std::path::absolute(path).ok()?;
+    let mut existing = absolute.as_path();
+    let mut missing: Vec<OsString> = Vec::new();
+    while !existing.exists() {
+        missing.push(existing.file_name()?.to_os_string());
+        existing = existing.parent()?;
+    }
+    let mut resolved = fs::canonicalize(existing).ok()?;
+    for part in missing.iter().rev() {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+fn locations_match(actual: &Path, expected: &Path) -> bool {
+    let (Some(actual), Some(expected)) = (resolve_location(actual), resolve_location(expected))
+    else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        actual
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        actual == expected
+    }
+}
+
+fn is_trusted_unmanaged_kalari(
+    format: &dyn Format,
+    value: &Value,
+    context: &BypassContext<'_>,
+    project_root: &Path,
+) -> bool {
+    let Some((command, args)) = format.kalari_command(value) else {
+        return false;
+    };
+    if !is_kalari_command(&command, &args) {
+        return false;
+    }
+    let (serve, project_flag, project_arg, db_flag, db_arg) = match args.as_slice() {
+        [serve, project_flag, project_arg, db_flag, db_arg] => (
+            serve.as_str(),
+            project_flag.as_str(),
+            project_arg.as_str(),
+            db_flag.as_str(),
+            db_arg.as_str(),
+        ),
+        _ => return false,
+    };
+    if serve != "serve"
+        || project_flag != "--project"
+        || db_flag != "--db"
+        || project_arg.is_empty()
+        || db_arg.is_empty()
+    {
+        return false;
+    }
+    let Some(db_path) = context.db_path else {
+        return false;
+    };
+    let trusted_exe = match context.exe {
+        Some(path) => Some(path.to_path_buf()),
+        None => std::env::current_exe().ok(),
+    };
+    let Some(trusted_exe) = trusted_exe else {
+        return false;
+    };
+    locations_match(Path::new(&command), &trusted_exe)
+        && locations_match(Path::new(project_arg), project_root)
+        && locations_match(Path::new(db_arg), db_path)
+}
+
 pub(super) fn detect_bypasses_impl(
     format: &dyn Format,
     context: &BypassContext<'_>,
@@ -373,7 +463,7 @@ pub(super) fn detect_bypasses_impl(
                             .get(&key)
                             .is_none_or(|expected| expected == &value)
                 }
-                _ => format.is_kalari_entry(&value),
+                _ => is_trusted_unmanaged_kalari(format, &value, context, &project_root),
             };
             if !allowed {
                 report.bypasses.push(Bypass {
@@ -476,6 +566,18 @@ impl Drop for KeychainRollback<'_> {
     }
 }
 
+/// Restore a target file to its pre-change state after a later write fails.
+pub(super) fn restore_previous_target(project_root: &Path, target: &Path, previous: Option<&str>) {
+    match previous {
+        Some(text) => {
+            let _ = write_atomic_beneath(project_root, target, text.as_bytes());
+        }
+        None => {
+            let _ = remove_file_beneath(project_root, target);
+        }
+    }
+}
+
 pub(super) fn connect_impl(
     format: &dyn Format,
     request: &ConnectRequest<'_>,
@@ -505,7 +607,7 @@ pub(super) fn connect_impl(
         if other == target {
             continue;
         }
-        let Some(text) = read_optional(&other)? else {
+        let Some(text) = read_optional_beneath(&project_root, &other)? else {
             continue;
         };
         let root = parse_root(&text, &other)?;
@@ -524,7 +626,7 @@ pub(super) fn connect_impl(
         }
     }
 
-    let original_text = read_optional(&target)?;
+    let original_text = read_optional_beneath(&project_root, &target)?;
     let original_doc_text = original_text.as_deref().unwrap_or("{}\n");
     let original_root = parse_root(original_doc_text, &target)?;
     let original_root_obj = root_object(&original_root, &target)?;
@@ -577,7 +679,7 @@ pub(super) fn connect_impl(
         input,
         output,
     )?;
-    if read_optional(&target)? != original_text {
+    if read_optional_beneath(&project_root, &target)? != original_text {
         return Err(
             "configuration file changed during confirmation; rerun 'kalari connect'".to_string(),
         );
@@ -629,12 +731,12 @@ pub(super) fn connect_impl(
     }
 
     if let (Some(path), Some(text)) = (&backup_path, &backup_text) {
-        write_atomic(path, text.as_bytes())
+        write_atomic_beneath(request.state_dir, path, text.as_bytes())
             .map_err(|err| format!("failed to write backup '{}': {err}", path.display()))?;
     }
-    if let Err(err) = write_atomic(&target, new_text.as_bytes()) {
+    if let Err(err) = write_atomic_beneath(&project_root, &target, new_text.as_bytes()) {
         if let Some(path) = &backup_path {
-            let _ = fs::remove_file(path);
+            let _ = remove_file_beneath(request.state_dir, path);
         }
         return Err(format!("failed to write '{}': {err}", target.display()));
     }
@@ -654,16 +756,9 @@ pub(super) fn connect_impl(
     };
     sidecar.entries.push(record);
     if let Err(err) = write_sidecar(request.state_dir, &sidecar) {
-        match &original_text {
-            Some(original) => {
-                let _ = write_atomic(&target, original.as_bytes());
-            }
-            None => {
-                let _ = fs::remove_file(&target);
-            }
-        }
+        restore_previous_target(&project_root, &target, original_text.as_deref());
         if let Some(path) = &backup_path {
-            let _ = fs::remove_file(path);
+            let _ = remove_file_beneath(request.state_dir, path);
         }
         return Err(err);
     }
