@@ -1,5 +1,5 @@
-//! Gate 2 performance budgets for the in-process runtime:
-//! - `initialize` + `tools/list` boot <= 100 ms with zero upstream spawns
+//! Gate 2 performance budgets:
+//! - real `kalari serve` process `initialize` + `tools/list` boot <= 100 ms with zero upstream spawns
 //! - proxy p95 overhead <= 15 ms excluding upstream execution
 
 use kalari_core::{ServerLaunchSpec, launch_command_hash, tool_canonical_hash};
@@ -130,26 +130,24 @@ fn p95(samples: &mut [Duration]) -> Duration {
     samples[index]
 }
 
-#[tokio::test]
-async fn boot_initialize_and_tools_list_stays_within_100ms_without_spawning_upstreams() {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("kalari.db");
-    let marker_path = dir.path().join("spawns.log");
-    seed_db(&db_path, &marker_path);
-    let config = allow_all(&dir);
-
+async fn boot_once(kalari: &Path, project: &Path, db_path: &Path, empty_home: &Path) -> Duration {
     let started = Instant::now();
-    let (client_to_server, server_rx) = tokio::io::duplex(64 * 1024);
-    let (server_tx, server_to_client) = tokio::io::duplex(64 * 1024);
-    let server =
-        KalariServer::from_store(Arc::new(SqliteCatalogStore::new(db_path.clone())), config)
-            .unwrap();
-    let server_task = tokio::spawn(async move {
-        let running = server.serve((server_rx, server_tx)).await.unwrap();
-        let _ = running.waiting().await;
-    });
-    let mut writer = client_to_server;
-    let mut reader = BufReader::new(server_to_client);
+    let mut child = tokio::process::Command::new(kalari)
+        .arg("serve")
+        .arg("--project")
+        .arg(project)
+        .arg("--db")
+        .arg(db_path)
+        .env("HOME", empty_home)
+        .env("USERPROFILE", empty_home)
+        .env("XDG_CONFIG_HOME", empty_home.join(".config"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut writer = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
     handshake(&mut writer, &mut reader).await;
     send_json(
         &mut writer,
@@ -159,23 +157,60 @@ async fn boot_initialize_and_tools_list_stays_within_100ms_without_spawning_upst
     let list = recv_response(&mut reader, 2).await;
     let elapsed = started.elapsed();
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "fake-srv__echo");
+    assert!(
+        tools.iter().any(|tool| tool["name"] == "fake-srv__echo"),
+        "{list:?}"
+    );
+    drop(writer);
+    let status = child.wait().await.unwrap();
+    assert!(status.success(), "kalari serve exited with {status}");
+    elapsed
+}
+
+#[tokio::test]
+async fn boot_initialize_and_tools_list_stays_within_100ms_without_spawning_upstreams() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("kalari.db");
+    let marker_path = dir.path().join("spawns.log");
+    seed_db(&db_path, &marker_path);
+    allow_all(&dir);
+    let empty_home = TempDir::new().unwrap();
+    let kalari = std::path::PathBuf::from(env!("CARGO_BIN_EXE_fake_mcp_server"))
+        .with_file_name(format!("kalari{}", std::env::consts::EXE_SUFFIX));
+    assert!(
+        kalari.is_file(),
+        "expected the kalari binary beside fake_mcp_server at {} (run cargo test --workspace)",
+        kalari.display()
+    );
+
+    // Warm the filesystem cache with one process start, then measure three runs.
+    let _warmup = boot_once(&kalari, dir.path(), &db_path, empty_home.path()).await;
+    let mut samples = Vec::new();
+    for _ in 0..3 {
+        samples.push(boot_once(&kalari, dir.path(), &db_path, empty_home.path()).await);
+    }
+    let printed: Vec<String> = samples
+        .iter()
+        .map(|sample| format!("{:.2}", sample.as_secs_f64() * 1000.0))
+        .collect();
+    let mut sorted = samples.clone();
+    sorted.sort();
+    let median = sorted[sorted.len() / 2];
     assert!(
         !marker_path.exists(),
         "boot must not spawn any upstream server"
     );
     assert!(
-        elapsed <= Duration::from_millis(100),
-        "initialize + tools/list took {:?} (budget <= 100ms)",
-        elapsed
+        median <= Duration::from_millis(100),
+        "real kalari serve initialize + tools/list median {:?} over {:?} ms (budget <= 100ms)",
+        median,
+        printed
     );
     eprintln!(
-        "boot initialize+tools/list: {:.2} ms",
-        elapsed.as_secs_f64() * 1000.0
+        "real kalari serve boot initialize+tools/list median: {:.2} ms (runs: {})",
+        median.as_secs_f64() * 1000.0,
+        printed.join(", ")
     );
-    drop(writer);
-    let _ = server_task.await;
 }
 
 async fn measure_direct_upstream() -> Vec<Duration> {

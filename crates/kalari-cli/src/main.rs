@@ -329,13 +329,16 @@ async fn main() -> ExitCode {
             let store = Arc::new(SqliteCatalogStore::new(db_path.clone()));
             let skills_root = SkillStore::root_for(&db_path);
             let skills = Arc::new(SqliteSkillCatalog::new(db_path.clone()));
+            let had_database = db_path.exists();
             let history = Arc::new(SqliteHistoryStore::new(db_path));
             let retention_days = config
                 .current()
                 .map(|c| c.retention_days)
                 .unwrap_or(DEFAULT_RETENTION_DAYS);
             // Startup retention pruning is best-effort so old history never blocks serving.
-            let _ = history.prune_older_than(retention_days);
+            if had_database {
+                let _ = history.prune_older_than(retention_days);
+            }
             let project_root = resolve_project_root(project);
             let project_path = PathBuf::from(&project_root);
             let home = adapters::home_dir_from_env();

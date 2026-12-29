@@ -57,11 +57,19 @@ pub fn run_doctor(
     let mut check_error = false;
     for adapter in all_adapters() {
         match adapter.detect_bypasses(&context) {
-            Ok(bypasses) => {
-                for bypass in bypasses {
+            Ok(report) => {
+                for bypass in report.bypasses {
                     found_bypass = true;
                     healthy = false;
                     say(output, &format!("Bypass: {}", bypass.describe()))?;
+                }
+                for err in report.errors {
+                    check_error = true;
+                    healthy = false;
+                    say(
+                        output,
+                        &format!("{}: could not check configs: {err}", adapter.name()),
+                    )?;
                 }
             }
             Err(err) => {

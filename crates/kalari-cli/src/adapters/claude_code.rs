@@ -1,15 +1,14 @@
 //! Project-local Claude Code `.mcp.json` adapter.
 
 use super::{
-    AgentAdapter, Bypass, BypassContext, CLAUDE_CODE_AGENT, ConnectRequest, Format, RestoreRequest,
-    ScrubbedServer, absolute_path_string, btreemap_to_json, connect_impl, detect_bypasses_impl,
-    is_kalari_command, map_strings_to_btree, restore_impl, scrub_env_map, scrub_launch_spec,
-    scrub_server_name, vector_strings,
+    AgentAdapter, BypassContext, BypassReport, CLAUDE_CODE_AGENT, ConnectRequest, Format,
+    RestoreRequest, ScrubbedServer, absolute_path_string, btreemap_to_json, connect_impl,
+    detect_bypasses_impl, is_kalari_command, map_strings_to_btree, restore_impl, scrub_env_map,
+    scrub_launch_spec, scrub_server_name, vector_strings,
 };
 use jsonc_parser::cst::{CstInputValue, CstObject};
 use kalari_core::ServerLaunchSpec;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -38,7 +37,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
         restore_impl(&ClaudeFormat, request, input, output)
     }
 
-    fn detect_bypasses(&self, context: &BypassContext<'_>) -> Result<Vec<Bypass>, String> {
+    fn detect_bypasses(&self, context: &BypassContext<'_>) -> Result<BypassReport, String> {
         detect_bypasses_impl(&ClaudeFormat, context)
     }
 }
@@ -98,96 +97,60 @@ impl Format for ClaudeFormat {
         is_kalari_entry(value)
     }
 
-    fn validate_server_entry(&self, key: &str, value: &Value) -> Result<(), String> {
-        let Some(entry) = value.as_object() else {
+    fn scrub_server_entry(&self, key: &str, value: &Value) -> Result<ScrubbedServer, String> {
+        let Some(raw_entry) = value.as_object() else {
             return Err(format!("server '{key}' must be an object"));
         };
-        if let Some(kind) = entry.get("type")
+        if let Some(kind) = raw_entry.get("type")
             && kind.as_str() != Some("stdio")
         {
             return Err(format!(
                 "server '{key}' is not a local stdio server; Kalari v1 only routes local stdio servers"
             ));
         }
-        if entry.contains_key("url") {
+        if raw_entry.contains_key("url") {
             return Err(format!(
                 "server '{key}' is a remote server; Kalari v1 only routes local stdio servers"
             ));
         }
-        if entry.get("command").and_then(Value::as_str).is_none() {
+        let Some(command) = raw_entry.get("command").and_then(Value::as_str) else {
             return Err(format!("server '{key}' must have a string 'command'"));
-        }
-        let _ = vector_strings(entry.get("args"), "args", key)?;
-        let _ = map_strings_to_btree(entry.get("env"), "env", key)?;
-        Ok(())
-    }
+        };
+        let args = vector_strings(raw_entry.get("args"), "args", key)?;
+        let env = map_strings_to_btree(raw_entry.get("env"), "env", key)?;
+        let headers = map_strings_to_btree(raw_entry.get("headers"), "headers", key)?;
 
-    fn scrub_server_entry(&self, key: &str, value: &Value) -> ScrubbedServer {
         let mut out = value.clone();
-        let mut secrets = Vec::new();
-        if let Some(entry) = out.as_object_mut() {
-            let server = scrub_server_name(key);
-            let command = entry
-                .get("command")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            let args = entry
-                .get("args")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let env = entry
-                .get("env")
-                .and_then(Value::as_object)
-                .map(|map| {
-                    map.iter()
-                        .filter_map(|(name, val)| {
-                            val.as_str().map(|text| (name.clone(), text.to_string()))
-                        })
-                        .collect::<BTreeMap<_, _>>()
-                })
-                .unwrap_or_default();
-            let spec = ServerLaunchSpec {
-                command,
-                args,
-                env: env.clone(),
-            };
-            let (scrubbed, spec_secrets) = scrub_launch_spec(&server, &spec);
-            secrets.extend(spec_secrets);
-            if entry.contains_key("args") && scrubbed.args != spec.args {
-                entry.insert(
-                    "args".to_string(),
-                    Value::Array(scrubbed.args.iter().cloned().map(Value::String).collect()),
-                );
-            }
-            if entry.contains_key("env") {
-                entry.insert("env".to_string(), btreemap_to_json(&scrubbed.env));
-            }
-            if let Some(headers) = entry.get("headers").and_then(Value::as_object).map(|map| {
-                map.iter()
-                    .filter_map(|(name, val)| {
-                        val.as_str().map(|text| (name.clone(), text.to_string()))
-                    })
-                    .collect::<BTreeMap<_, _>>()
-            }) {
-                let (cleaned, header_secrets) = scrub_env_map(&server, &headers);
-                secrets.extend(header_secrets);
-                if cleaned != headers {
-                    entry.insert("headers".to_string(), btreemap_to_json(&cleaned));
-                }
+        let entry = out
+            .as_object_mut()
+            .ok_or_else(|| format!("server '{key}' must be an object"))?;
+        let server = scrub_server_name(key);
+        let spec = ServerLaunchSpec {
+            command: command.to_string(),
+            args,
+            env: env.clone(),
+        };
+        let (scrubbed, mut secrets) = scrub_launch_spec(&server, &spec);
+        if raw_entry.contains_key("args") && scrubbed.args != spec.args {
+            entry.insert(
+                "args".to_string(),
+                Value::Array(scrubbed.args.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        if raw_entry.contains_key("env") {
+            entry.insert("env".to_string(), btreemap_to_json(&scrubbed.env));
+        }
+        if raw_entry.contains_key("headers") {
+            let (cleaned, header_secrets) = scrub_env_map(&server, &headers);
+            secrets.extend(header_secrets);
+            if cleaned != headers {
+                entry.insert("headers".to_string(), btreemap_to_json(&cleaned));
             }
         }
-        ScrubbedServer {
+        Ok(ScrubbedServer {
             value: out,
             secrets,
-        }
+        })
     }
 }
 

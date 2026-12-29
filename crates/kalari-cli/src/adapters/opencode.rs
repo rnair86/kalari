@@ -1,14 +1,14 @@
 //! Project-local OpenCode (`opencode.json` / `.opencode/opencode.jsonc`) adapter.
 
 use super::{
-    AgentAdapter, Bypass, BypassContext, ConnectRequest, Format, OPENCODE_AGENT, RestoreRequest,
-    ScrubbedServer, absolute_path_string, btreemap_to_json, connect_impl, detect_bypasses_impl,
-    is_kalari_command, map_strings_to_btree, restore_impl, scrub_launch_spec, scrub_server_name,
+    AgentAdapter, BypassContext, BypassReport, ConnectRequest, Format, OPENCODE_AGENT,
+    RestoreRequest, ScrubbedServer, absolute_path_string, btreemap_to_json, connect_impl,
+    detect_bypasses_impl, is_kalari_command, map_strings_to_btree, restore_impl, scrub_launch_spec,
+    scrub_server_name,
 };
 use jsonc_parser::cst::{CstInputValue, CstObject};
 use kalari_core::ServerLaunchSpec;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -37,7 +37,7 @@ impl AgentAdapter for OpenCodeAdapter {
         restore_impl(&OpenCodeFormat, request, input, output)
     }
 
-    fn detect_bypasses(&self, context: &BypassContext<'_>) -> Result<Vec<Bypass>, String> {
+    fn detect_bypasses(&self, context: &BypassContext<'_>) -> Result<BypassReport, String> {
         detect_bypasses_impl(&OpenCodeFormat, context)
     }
 }
@@ -51,13 +51,7 @@ impl Format for OpenCodeFormat {
 
     fn target_path(&self, project_root: &Path) -> PathBuf {
         // `.opencode/` overrides a direct project config in OpenCode.
-        let ordered = [
-            project_root.join(".opencode").join("opencode.jsonc"),
-            project_root.join(".opencode").join("opencode.json"),
-            project_root.join("opencode.jsonc"),
-            project_root.join("opencode.json"),
-        ];
-        ordered
+        self.project_configs(project_root)
             .into_iter()
             .find(|path| path.is_file())
             .unwrap_or_else(|| project_root.join("opencode.json"))
@@ -65,10 +59,10 @@ impl Format for OpenCodeFormat {
 
     fn project_configs(&self, project_root: &Path) -> Vec<PathBuf> {
         vec![
-            project_root.join("opencode.json"),
-            project_root.join("opencode.jsonc"),
-            project_root.join(".opencode").join("opencode.json"),
             project_root.join(".opencode").join("opencode.jsonc"),
+            project_root.join(".opencode").join("opencode.json"),
+            project_root.join("opencode.jsonc"),
+            project_root.join("opencode.json"),
         ]
     }
 
@@ -127,84 +121,69 @@ impl Format for OpenCodeFormat {
         is_kalari_entry(value)
     }
 
-    fn validate_server_entry(&self, key: &str, value: &Value) -> Result<(), String> {
-        let Some(entry) = value.as_object() else {
+    fn scrub_server_entry(&self, key: &str, value: &Value) -> Result<ScrubbedServer, String> {
+        let Some(raw_entry) = value.as_object() else {
             return Err(format!("server '{key}' must be an object"));
         };
-        if entry.get("type").and_then(Value::as_str) != Some("local") {
+        if raw_entry.get("type").and_then(Value::as_str) != Some("local") {
             return Err(format!(
                 "server '{key}' is not a local OpenCode server; Kalari v1 only routes local stdio servers"
             ));
         }
-        let command = entry.get("command").and_then(Value::as_array);
-        if command.is_none_or(|parts| {
-            parts.is_empty() || parts.iter().any(|part| part.as_str().is_none())
-        }) {
+        let Some(parts_value) = raw_entry.get("command").and_then(Value::as_array) else {
+            return Err(format!(
+                "server '{key}': 'command' must be a non-empty list of strings"
+            ));
+        };
+        let mut parts = Vec::with_capacity(parts_value.len());
+        for part in parts_value {
+            let Some(text) = part.as_str() else {
+                return Err(format!(
+                    "server '{key}': 'command' must be a non-empty list of strings"
+                ));
+            };
+            parts.push(text.to_string());
+        }
+        if parts.is_empty() {
             return Err(format!(
                 "server '{key}': 'command' must be a non-empty list of strings"
             ));
         }
-        let _ = map_strings_to_btree(entry.get("environment"), "environment", key)?;
-        Ok(())
-    }
+        let env = map_strings_to_btree(raw_entry.get("environment"), "environment", key)?;
 
-    fn scrub_server_entry(&self, key: &str, value: &Value) -> ScrubbedServer {
         let mut out = value.clone();
-        let mut secrets = Vec::new();
-        if let Some(entry) = out.as_object_mut() {
-            let server = scrub_server_name(key);
-            let parts: Vec<String> = entry
-                .get("command")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut parts = parts.into_iter();
-            let command = parts.next().unwrap_or_default();
-            let args: Vec<String> = parts.collect();
-            let env = entry
-                .get("environment")
-                .and_then(Value::as_object)
-                .map(|map| {
-                    map.iter()
-                        .filter_map(|(name, val)| {
-                            val.as_str().map(|text| (name.clone(), text.to_string()))
-                        })
-                        .collect::<BTreeMap<_, _>>()
-                })
-                .unwrap_or_default();
-            let spec = ServerLaunchSpec {
-                command,
-                args,
-                env: env.clone(),
-            };
-            let (scrubbed, spec_secrets) = scrub_launch_spec(&server, &spec);
-            secrets.extend(spec_secrets);
-            let original_parts = [spec.command.clone()]
-                .into_iter()
-                .chain(spec.args.iter().cloned())
-                .collect::<Vec<_>>();
-            let mut new_parts = vec![scrubbed.command];
-            new_parts.extend(scrubbed.args);
-            if entry.contains_key("command") && new_parts != original_parts {
-                entry.insert(
-                    "command".to_string(),
-                    Value::Array(new_parts.into_iter().map(Value::String).collect()),
-                );
-            }
-            if entry.contains_key("environment") {
-                entry.insert("environment".to_string(), btreemap_to_json(&scrubbed.env));
-            }
+        let entry = out
+            .as_object_mut()
+            .ok_or_else(|| format!("server '{key}' must be an object"))?;
+        let server = scrub_server_name(key);
+        let mut parts = parts.into_iter();
+        let command = parts.next().unwrap_or_default();
+        let args: Vec<String> = parts.collect();
+        let spec = ServerLaunchSpec {
+            command,
+            args,
+            env: env.clone(),
+        };
+        let (scrubbed, secrets) = scrub_launch_spec(&server, &spec);
+        let original_parts = [spec.command.clone()]
+            .into_iter()
+            .chain(spec.args.iter().cloned())
+            .collect::<Vec<_>>();
+        let mut new_parts = vec![scrubbed.command];
+        new_parts.extend(scrubbed.args);
+        if raw_entry.contains_key("command") && new_parts != original_parts {
+            entry.insert(
+                "command".to_string(),
+                Value::Array(new_parts.into_iter().map(Value::String).collect()),
+            );
         }
-        ScrubbedServer {
+        if raw_entry.contains_key("environment") {
+            entry.insert("environment".to_string(), btreemap_to_json(&scrubbed.env));
+        }
+        Ok(ScrubbedServer {
             value: out,
             secrets,
-        }
+        })
     }
 }
 

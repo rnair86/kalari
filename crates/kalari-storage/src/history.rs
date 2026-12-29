@@ -1,14 +1,12 @@
 //! SQLite WAL adapter for `activity_events` audit history.
 
-use crate::db::{Database, map_sqlite_err, now_unix_secs};
+use crate::db::{CachedDatabase, Database, map_sqlite_err, now_unix_secs};
 use kalari_core::{
     ActivityEvent, ActivityOutcome, FinishActivityEvent, HistoryQuery, HistoryStore, KalariError,
     NewActivityEvent, Result, ServerName,
 };
 use rusqlite::{Row, params};
-use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
 
 fn read_activity_event(row: &Row<'_>) -> Result<ActivityEvent> {
     let raw_server: Option<String> = row.get(5).map_err(map_sqlite_err)?;
@@ -134,62 +132,40 @@ impl Database {
 ///
 /// Keeps one lazily opened connection so per-call pre-dispatch and finish
 /// audit writes stay within the proxy latency budget.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct SqliteHistoryStore {
-    db_path: PathBuf,
-    connection: Arc<Mutex<Option<Database>>>,
-}
-
-impl fmt::Debug for SqliteHistoryStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("SqliteHistoryStore")
-            .field("db_path", &self.db_path)
-            .finish()
-    }
+    cache: CachedDatabase,
 }
 
 impl SqliteHistoryStore {
     pub fn new(db_path: PathBuf) -> Self {
         Self {
-            db_path,
-            connection: Arc::new(Mutex::new(None)),
+            cache: CachedDatabase::new(db_path),
         }
     }
 
     pub fn db_path(&self) -> &Path {
-        &self.db_path
-    }
-
-    fn with_db<T>(&self, operation: impl FnOnce(&Database) -> Result<T>) -> Result<T> {
-        let mut guard = self
-            .connection
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if guard.is_none() {
-            *guard = Some(Database::open(&self.db_path)?);
-        }
-        let db = guard
-            .as_ref()
-            .expect("database connection just initialized");
-        operation(db)
+        self.cache.db_path()
     }
 }
 
 impl HistoryStore for SqliteHistoryStore {
     fn insert_started(&self, event: &NewActivityEvent) -> Result<i64> {
-        self.with_db(|db| db.insert_started_event(event))
+        self.cache.with_db(|db| db.insert_started_event(event))
     }
 
     fn finish_event(&self, event_id: i64, finish: &FinishActivityEvent) -> Result<()> {
-        self.with_db(|db| db.finish_activity_event(event_id, finish))
+        self.cache
+            .with_db(|db| db.finish_activity_event(event_id, finish))
     }
 
     fn prune_older_than(&self, retention_days: u32) -> Result<usize> {
-        self.with_db(|db| db.prune_activity_events(retention_days))
+        self.cache
+            .with_db(|db| db.prune_activity_events(retention_days))
     }
 
     fn query_history(&self, query: &HistoryQuery) -> Result<Vec<ActivityEvent>> {
-        self.with_db(|db| db.query_activity_events(query))
+        self.cache.with_db(|db| db.query_activity_events(query))
     }
 }
 

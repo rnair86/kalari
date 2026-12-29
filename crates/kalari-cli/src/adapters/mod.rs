@@ -21,7 +21,7 @@ use scrub::{
     vector_strings,
 };
 use serde_json::{Map, Value};
-use sidecar::{read_sidecar, write_sidecar};
+use sidecar::{backup_path_for, read_sidecar, write_sidecar};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, Write};
@@ -77,6 +77,12 @@ pub struct Bypass {
     pub server_key: String,
 }
 
+#[derive(Debug, Default)]
+pub struct BypassReport {
+    pub bypasses: Vec<Bypass>,
+    pub errors: Vec<String>,
+}
+
 impl Bypass {
     pub fn describe(&self) -> String {
         let scope = match self.scope {
@@ -111,7 +117,7 @@ pub trait AgentAdapter {
         output: &mut dyn Write,
     ) -> Result<(), String>;
 
-    fn detect_bypasses(&self, context: &BypassContext<'_>) -> Result<Vec<Bypass>, String>;
+    fn detect_bypasses(&self, context: &BypassContext<'_>) -> Result<BypassReport, String>;
 }
 
 /// Format-specific hooks used by the shared connect/restore/audit flows.
@@ -123,8 +129,7 @@ pub(super) trait Format: Sync {
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String>;
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value;
     fn is_kalari_entry(&self, value: &Value) -> bool;
-    fn validate_server_entry(&self, key: &str, value: &Value) -> Result<(), String>;
-    fn scrub_server_entry(&self, key: &str, value: &Value) -> ScrubbedServer;
+    fn scrub_server_entry(&self, key: &str, value: &Value) -> Result<ScrubbedServer, String>;
 }
 
 pub(super) struct ScrubbedServer {
@@ -186,11 +191,17 @@ pub fn bypass_warnings(context: &BypassContext<'_>) -> Vec<String> {
     let mut warnings = Vec::new();
     for adapter in all_adapters() {
         match adapter.detect_bypasses(context) {
-            Ok(found) => {
-                for bypass in found {
+            Ok(report) => {
+                for bypass in report.bypasses {
                     warnings.push(format!(
                         "{}; direct entries bypass Kalari's rules and history",
                         bypass.describe()
+                    ));
+                }
+                for error in report.errors {
+                    warnings.push(format!(
+                        "could not check one {} config for bypasses: {error}",
+                        adapter.name()
                     ));
                 }
             }
@@ -269,17 +280,31 @@ pub(super) fn absolute_path_string(path: &Path) -> String {
 }
 
 pub(super) fn is_kalari_command(command: &str, args: &[String]) -> bool {
-    let is_kalari = Path::new(command)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("kalari"));
-    is_kalari && args.first().is_some_and(|arg| arg == "serve")
+    let file_name = Path::new(command)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_ascii_lowercase);
+    let is_kalari = matches!(file_name.as_deref(), Some("kalari" | "kalari.exe"));
+    let valid_args = match args {
+        [serve, project_flag, project] => {
+            serve == "serve" && project_flag == "--project" && !project.is_empty()
+        }
+        [serve, project_flag, project, db_flag, db] => {
+            serve == "serve"
+                && project_flag == "--project"
+                && !project.is_empty()
+                && db_flag == "--db"
+                && !db.is_empty()
+        }
+        _ => false,
+    };
+    is_kalari && valid_args
 }
 
 pub(super) fn detect_bypasses_impl(
     format: &dyn Format,
     context: &BypassContext<'_>,
-) -> Result<Vec<Bypass>, String> {
+) -> Result<BypassReport, String> {
     let project_root = normalize_project_root(context.project_root)?;
     let project_root_str = project_root.to_string_lossy().into_owned();
     let sidecar = read_sidecar(context.state_dir)?;
@@ -296,25 +321,42 @@ pub(super) fn detect_bypasses_impl(
         targets.push((path, BypassScope::Global));
     }
 
-    let mut bypasses = Vec::new();
+    let mut report = BypassReport::default();
     for (path, scope) in targets {
-        let Some(text) = read_optional(&path)? else {
+        let text = match read_optional(&path) {
+            Ok(Some(text)) => text,
+            Ok(None) => continue,
+            Err(err) => {
+                report.errors.push(err);
+                continue;
+            }
+        };
+        let root = match parse_root(&text, &path) {
+            Ok(root) => root,
+            Err(err) => {
+                report.errors.push(err);
+                continue;
+            }
+        };
+        let Some(root_obj) = root.object_value() else {
+            report
+                .errors
+                .push(format!("expected a JSON object in '{}'", path.display()));
             continue;
         };
-        let root = parse_root(&text, &path)?;
-        let root_obj = root
-            .object_value()
-            .ok_or_else(|| format!("expected a JSON object in '{}'", path.display()))?;
         let servers = match format.servers_cst(&root_obj, false) {
             Ok(Some(servers)) => servers,
             Ok(None) => continue,
-            Err(err) => return Err(format!("{}: {err}", path.display())),
+            Err(err) => {
+                report.errors.push(format!("{}: {err}", path.display()));
+                continue;
+            }
         };
-        let managed_keys = match (scope, managed) {
+        let managed_record = match (scope, managed) {
             (BypassScope::Project, Some(record))
                 if Path::new(&record.target_path) == path.as_path() =>
             {
-                Some(record.managed_keys.as_slice())
+                Some(record)
             }
             _ => None,
         };
@@ -323,10 +365,18 @@ pub(super) fn detect_bypasses_impl(
                 continue;
             };
             let value = prop.to_serde_value().unwrap_or(Value::Null);
-            let is_managed_kalari = format.is_kalari_entry(&value)
-                && managed_keys.is_none_or(|keys| keys.iter().any(|managed| managed == &key));
-            if !is_managed_kalari {
-                bypasses.push(Bypass {
+            let allowed = match managed_record {
+                Some(record) if record.managed_keys.iter().any(|managed| managed == &key) => {
+                    format.is_kalari_entry(&value)
+                        && record
+                            .managed_entries
+                            .get(&key)
+                            .is_none_or(|expected| expected == &value)
+                }
+                _ => format.is_kalari_entry(&value),
+            };
+            if !allowed {
+                report.bypasses.push(Bypass {
                     agent: format.name(),
                     scope,
                     path: path.clone(),
@@ -335,7 +385,7 @@ pub(super) fn detect_bypasses_impl(
             }
         }
     }
-    Ok(bypasses)
+    Ok(report)
 }
 
 fn preview(
@@ -381,7 +431,7 @@ fn preview(
 struct KeychainRollback<'a> {
     store: &'a dyn SecretStore,
     output: &'a mut dyn Write,
-    previous: Vec<(SecretRef, Option<String>)>,
+    created: Vec<SecretRef>,
 }
 
 impl<'a> KeychainRollback<'a> {
@@ -389,7 +439,7 @@ impl<'a> KeychainRollback<'a> {
         Self {
             store,
             output,
-            previous: Vec::new(),
+            created: Vec::new(),
         }
     }
 
@@ -404,23 +454,19 @@ impl<'a> KeychainRollback<'a> {
             )));
         }
         self.store.set(reference, value)?;
-        self.previous.push((reference.clone(), previous));
+        self.created.push(reference.clone());
         Ok(())
     }
 
     fn keep(mut self) {
-        self.previous.clear();
+        self.created.clear();
     }
 }
 
 impl Drop for KeychainRollback<'_> {
     fn drop(&mut self) {
-        for (reference, previous) in &self.previous {
-            let restored = match previous {
-                Some(value) => self.store.set(reference, value),
-                None => self.store.delete(reference),
-            };
-            if restored.is_err() {
+        for reference in &self.created {
+            if self.store.delete(reference).is_err() {
                 let _ = say(
                     self.output,
                     &format!("kalari connect: could not roll back keychain entry '{reference}'"),
@@ -455,6 +501,29 @@ pub(super) fn connect_impl(
         ));
     }
 
+    for other in format.project_configs(&project_root) {
+        if other == target {
+            continue;
+        }
+        let Some(text) = read_optional(&other)? else {
+            continue;
+        };
+        let root = parse_root(&text, &other)?;
+        let root_obj = root_object(&root, &other)?;
+        if let Some(servers) = format.servers_cst(&root_obj, false)?
+            && servers
+                .properties()
+                .iter()
+                .any(|prop| prop.decoded_name().is_some())
+        {
+            return Err(format!(
+                "another {} project config '{}' also defines servers; consolidate them before connecting",
+                format.name(),
+                other.display()
+            ));
+        }
+    }
+
     let original_text = read_optional(&target)?;
     let original_doc_text = original_text.as_deref().unwrap_or("{}\n");
     let original_root = parse_root(original_doc_text, &target)?;
@@ -471,30 +540,25 @@ pub(super) fn connect_impl(
     let mut scrubbed_originals = BTreeMap::new();
     let mut pending_secrets: BTreeMap<String, (SecretRef, String)> = BTreeMap::new();
     for (key, value) in &original_servers {
-        format.validate_server_entry(key, value)?;
-        let scrubbed = format.scrub_server_entry(key, value);
+        let scrubbed = format.scrub_server_entry(key, value)?;
         for (reference, secret) in scrubbed.secrets {
-            pending_secrets.insert(reference.account(), (reference, secret));
+            let account = reference.account();
+            if let Some((_, existing)) = pending_secrets.get(&account) {
+                if existing != &secret {
+                    return Err(format!(
+                        "server keys collide on keychain account '{account}' with different secrets; rename one of the servers"
+                    ));
+                }
+            } else {
+                pending_secrets.insert(account, (reference, secret));
+            }
         }
         scrubbed_originals.insert(key.clone(), scrubbed.value);
     }
 
-    let backup_path = original_text.as_ref().map(|_| {
-        let extension = target
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .filter(|ext| *ext == "jsonc")
-            .unwrap_or("json");
-        let target_hash = sha256_hex(target.to_string_lossy().as_bytes());
-        let state_dir = std::path::absolute(request.state_dir)
-            .unwrap_or_else(|_| request.state_dir.to_path_buf());
-        state_dir.join("backups").join(format!(
-            "{}-{}.{}",
-            format.name(),
-            &target_hash[..12],
-            extension
-        ))
-    });
+    let backup_path = original_text
+        .as_ref()
+        .map(|_| backup_path_for(request.state_dir, format.name(), &target));
 
     let secret_refs: Vec<String> = pending_secrets.keys().cloned().collect();
     let kalari_entry = format.kalari_entry(request.exe, &project_root, request.db_path);
@@ -513,6 +577,11 @@ pub(super) fn connect_impl(
         input,
         output,
     )?;
+    if read_optional(&target)? != original_text {
+        return Err(
+            "configuration file changed during confirmation; rerun 'kalari connect'".to_string(),
+        );
+    }
 
     let backup_text = match &original_text {
         Some(original) => {
@@ -575,6 +644,7 @@ pub(super) fn connect_impl(
         agent: format.name().to_string(),
         target_path: target.to_string_lossy().into_owned(),
         managed_keys: vec![KALARI_SERVER_KEY.to_string()],
+        managed_entries: BTreeMap::from([(KALARI_SERVER_KEY.to_string(), kalari_entry.clone())]),
         scrubbed_originals,
         secret_refs,
         backup_path: backup_path

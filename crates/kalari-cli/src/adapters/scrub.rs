@@ -27,6 +27,31 @@ pub(super) fn scrub_server_name(key: &str) -> ServerName {
     ServerName::parse(sanitized).unwrap_or_else(|_| ServerName::parse("server").unwrap())
 }
 
+const SUSPICIOUS_FRAMING: &[&str] = &[
+    "secret",
+    "token",
+    "pass",
+    "key",
+    "auth",
+    "bearer",
+    "basic",
+    "credential",
+    "cookie",
+    "sk-",
+    "ghp_",
+    "github",
+    "glpat",
+    "xox",
+];
+
+fn is_safe_default(text: &str) -> bool {
+    text.chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        && !SUSPICIOUS_FRAMING
+            .iter()
+            .any(|marker| text.to_ascii_lowercase().contains(marker))
+}
+
 fn is_brace_placeholder(value: &str) -> bool {
     let Some(inner) = value
         .strip_prefix("${")
@@ -37,7 +62,15 @@ fn is_brace_placeholder(value: &str) -> bool {
     if inner.contains("${") || inner.contains('}') {
         return false;
     }
-    let name = inner.split_once(":-").map_or(inner, |(name, _)| name);
+    let (name, default) = match inner.split_once(":-") {
+        Some((name, default)) => (name, Some(default)),
+        None => (inner, None),
+    };
+    if let Some(default) = default
+        && !is_safe_default(default)
+    {
+        return false;
+    }
     let mut chars = name.chars();
     let Some(first) = chars.next() else {
         return false;
@@ -57,23 +90,6 @@ fn is_template_placeholder(value: &str) -> bool {
         None => false,
     }
 }
-
-const SUSPICIOUS_FRAMING: &[&str] = &[
-    "secret",
-    "token",
-    "pass",
-    "key",
-    "auth",
-    "bearer",
-    "basic",
-    "credential",
-    "cookie",
-    "sk-",
-    "ghp_",
-    "github",
-    "glpat",
-    "xox",
-];
 
 fn safe_literal_framing(literal: &str) -> bool {
     let lower = literal.to_ascii_lowercase();
@@ -130,6 +146,14 @@ fn is_url_password_template(value: &str) -> bool {
         return false;
     };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let remainder = &rest[authority.len()..];
+    let lower_remainder = remainder.to_ascii_lowercase();
+    if SUSPICIOUS_FRAMING
+        .iter()
+        .any(|marker| lower_remainder.contains(marker))
+    {
+        return false;
+    }
     let Some((userinfo, _)) = authority.rsplit_once('@') else {
         return false;
     };

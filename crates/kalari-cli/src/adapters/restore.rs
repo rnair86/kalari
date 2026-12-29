@@ -1,6 +1,6 @@
 //! `disconnect --restore`: backup restore, hand-edit merge, and keychain refill.
 
-use super::sidecar::{LOCK_FILE, read_sidecar, write_sidecar};
+use super::sidecar::{LOCK_FILE, backup_path_for, read_sidecar, write_sidecar};
 use super::{
     Format, RestoreRequest, normalize_project_root, parse_root, read_optional, root_object, say,
     value_to_input, write_failed,
@@ -155,6 +155,18 @@ fn prompt_refill(
     Ok(replacements)
 }
 
+fn reject_symlink(path: &Path) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "refusing to operate on symlink path '{}'",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("cannot inspect '{}': {err}", path.display())),
+    }
+}
+
 pub(super) fn restore_impl(
     format: &dyn Format,
     request: &RestoreRequest<'_>,
@@ -179,11 +191,33 @@ pub(super) fn restore_impl(
     };
     let entry = sidecar.entries[index].clone();
     let target = PathBuf::from(&entry.target_path);
+    let expected_target = format.target_path(&project_root);
+    if target != expected_target {
+        return Err(format!(
+            "managed-configs.json target_path '{}' does not match expected '{}'; refusing to restore",
+            target.display(),
+            expected_target.display()
+        ));
+    }
+    reject_symlink(&target)?;
+    if let Some(backup_path) = &entry.backup_path {
+        let actual = PathBuf::from(backup_path);
+        let expected = backup_path_for(request.state_dir, format.name(), &target);
+        if actual != expected {
+            return Err(format!(
+                "managed-configs.json backup_path '{}' is not the expected backup path; refusing to restore",
+                actual.display()
+            ));
+        }
+        reject_symlink(&actual)?;
+        reject_symlink(&request.state_dir.join("backups"))?;
+    }
     let current_text = read_optional(&target)?;
     let current_sha = current_text
         .as_ref()
         .map(|text| sha256_hex(text.as_bytes()));
     let untouched = current_sha.as_deref() == Some(entry.synced_sha256.as_str());
+    let mut conflicts: Vec<String> = Vec::new();
 
     let (restored_text, summary) = if untouched {
         match &entry.backup_path {
@@ -222,6 +256,36 @@ pub(super) fn restore_impl(
         let root = parse_root(current, &target)?;
         let root_obj = root_object(&root, &target)?;
         let current_servers = format.servers_cst(&root_obj, false)?;
+        let managed_ours: BTreeSet<String> = current_servers
+            .as_ref()
+            .map(|servers| {
+                entry
+                    .managed_keys
+                    .iter()
+                    .filter(|key| {
+                        servers
+                            .get(key)
+                            .and_then(|prop| prop.to_serde_value())
+                            .is_some_and(|current| match entry.managed_entries.get(*key) {
+                                Some(expected) => *expected == current,
+                                None => format.is_kalari_entry(&current),
+                            })
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        conflicts = entry
+            .managed_keys
+            .iter()
+            .filter(|key| {
+                current_servers
+                    .as_ref()
+                    .is_some_and(|servers| servers.get(key).is_some())
+                    && !managed_ours.contains(*key)
+            })
+            .cloned()
+            .collect();
         let existing_keys: BTreeSet<String> = current_servers
             .as_ref()
             .map(|servers| {
@@ -229,7 +293,7 @@ pub(super) fn restore_impl(
                     .properties()
                     .iter()
                     .filter_map(|prop| prop.decoded_name())
-                    .filter(|key| !entry.managed_keys.contains(key))
+                    .filter(|key| !managed_ours.contains(key))
                     .collect()
             })
             .unwrap_or_default();
@@ -270,7 +334,7 @@ pub(super) fn restore_impl(
                     format!("cannot create server section in '{}'", target.display())
                 })?,
             };
-            for key in &entry.managed_keys {
+            for key in &managed_ours {
                 if let Some(prop) = servers.get(key) {
                     prop.remove();
                 }
@@ -284,6 +348,13 @@ pub(super) fn restore_impl(
             )
         }
     };
+
+    if read_optional(&target)? != current_text {
+        return Err(
+            "configuration file changed during restore prompt; rerun 'kalari disconnect --restore'"
+                .to_string(),
+        );
+    }
 
     match &restored_text {
         Some(text) => {
@@ -317,6 +388,15 @@ pub(super) fn restore_impl(
         say(
             output,
             &format!("Warning: could not remove backup '{}': {err}", backup_path),
+        )?;
+    }
+    for key in &conflicts {
+        say(
+            output,
+            &format!(
+                "Warning: preserved modified managed entry '{key}' in '{}' because it no longer matches Kalari's installed entry",
+                target.display()
+            ),
         )?;
     }
 

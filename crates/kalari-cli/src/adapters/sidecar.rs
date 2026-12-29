@@ -1,5 +1,6 @@
 //! `managed-configs.json` sidecar state persisted beside `kalari.db`.
 
+use kalari_core::sha256_hex;
 use kalari_storage::write_atomic;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -22,6 +23,9 @@ pub struct ManagedConfig {
     pub agent: String,
     pub target_path: String,
     pub managed_keys: Vec<String>,
+    /// Exact server entries Kalari installed, keyed by managed server key.
+    #[serde(default)]
+    pub managed_entries: BTreeMap<String, Value>,
     pub scrubbed_originals: BTreeMap<String, Value>,
     /// `keychain:<server>/<var>` accounts created while scrubbing this config.
     #[serde(default)]
@@ -49,6 +53,20 @@ impl Default for SidecarFile {
 /// Path of the sidecar file under the Kalari state directory.
 pub fn sidecar_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SIDECAR_FILE)
+}
+
+/// Expected backup path for an agent target under `state_dir/backups`.
+pub(super) fn backup_path_for(state_dir: &Path, agent: &str, target: &Path) -> PathBuf {
+    let extension = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| *ext == "jsonc")
+        .unwrap_or("json");
+    let target_hash = sha256_hex(target.to_string_lossy().as_bytes());
+    let state_dir = std::path::absolute(state_dir).unwrap_or_else(|_| state_dir.to_path_buf());
+    state_dir
+        .join("backups")
+        .join(format!("{}-{}.{}", agent, &target_hash[..12], extension))
 }
 
 pub(super) fn read_sidecar(state_dir: &Path) -> Result<SidecarFile, String> {
