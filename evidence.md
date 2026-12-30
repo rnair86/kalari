@@ -16,4 +16,4 @@
 | AC3 | --db with legacy present | Override used, legacy byte-identical | As expected | 2026-12-30T193540Z/verify.log | pass |
 | AC3 | KALARI_DB_PATH with legacy present | Override used, legacy byte-identical | As expected | 2026-12-30T193540Z/verify.log | pass |
 | To-Do | Legacy-only, no override | Legacy selected, doctor trusts it | As expected | 2026-12-30T193540Z/verify.log | pass |
-| All | macOS and Linux branches | Same rules on those paths | No local Rust toolchain for either OS | Covered by CI unit tests on the PR | not run (CI queued) |
+| All | macOS and Linux branches, including Unix-only tests | Same rules on those paths | All three OS jobs passed at this revision | https://github.com/rnair86/kalari/actions/runs/52824899727 | pass |
