@@ -118,7 +118,7 @@ No mutating call was dispatched without an explicit `approve`.
 | `codex exec` with `default_tools_approval_mode = "approve"` on the entry | Kalari returns `input_required`, Codex answers `cancel`, Kalari returns `ERR_APPROVAL_REQUIRED`. |
 | `muse exec` (default) | Muse denies before dispatch: `this action needs approval, but no one is available to answer it`. |
 | `muse exec --approval-mode never --disable-approval` | Kalari returns `ERR_APPROVAL_REQUIRED`: `this client does not support form elicitation`. |
-| `agy -p` (default) | `fake__mutate_item` was not dispatched: Antigravity auto-denied it for lack of the `mcp` permission. `fake__echo` ran with no allow rule. |
+| `agy -p` (default) | `fake__mutate_item` was not dispatched: Antigravity auto-denied it for lack of the `mcp` permission. `fake__echo` ran with no Antigravity `mcp` allow rule. |
 | `agy -p --dangerously-skip-permissions` | Fails in the client: `elicitation result content does not match requested schema: ... missing properties: ["decision"]`. |
 
 ## Blockers
