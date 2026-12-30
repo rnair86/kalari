@@ -172,23 +172,36 @@ async fn run_add_all_skills(
     let mut installed = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
-    let mut installed_this_run = HashSet::new();
+    let mut seen_this_run = HashSet::new();
+
+    let mut record_failure = |out: &mut _, label: &str, err: String| -> Result<(), String> {
+        let safe_label = escape_control_chars(label);
+        let safe_err = escape_control_chars(&err);
+        say(out, &format!("failed '{safe_label}': {safe_err}"))?;
+        failed.push(format!("{safe_label}: {safe_err}"));
+        Ok(())
+    };
 
     for entry in entries {
         let staged = match entry {
             Ok(staged) => staged,
             Err(failure) => {
-                let err = failure.error.to_string();
-                say(output, &format!("failed '{}': {err}", failure.name))?;
-                failed.push(format!("{}: {err}", failure.name));
+                let label = if failure.path.is_empty() {
+                    failure.name
+                } else {
+                    format!("{} ({})", failure.name, failure.path)
+                };
+                record_failure(output, &label, failure.error.to_string())?;
                 continue;
             }
         };
         let name = staged.skill.skill_name.clone();
-        if installed_this_run.contains(&name) {
-            let err = "duplicate skill name in repository".to_string();
-            say(output, &format!("failed '{name}': {err}"))?;
-            failed.push(format!("{name}: {err}"));
+        if !seen_this_run.insert(name.clone()) {
+            record_failure(
+                output,
+                &name,
+                "duplicate skill name in repository".to_string(),
+            )?;
             continue;
         }
         if db
@@ -213,21 +226,18 @@ async fn run_add_all_skills(
         let skill = match apply(&store, staged).map_err(message) {
             Ok(skill) => skill,
             Err(err) => {
-                say(output, &format!("failed '{name}': {err}"))?;
-                failed.push(format!("{name}: {err}"));
+                record_failure(output, &name, err)?;
                 continue;
             }
         };
         if let Err(err) = db.insert_skill(&skill).map_err(|err| err.to_string()) {
-            say(output, &format!("failed '{name}': {err}"))?;
-            failed.push(format!("{name}: {err}"));
+            record_failure(output, &name, err)?;
             continue;
         }
         say(
             output,
             &format!("installed '{name}' at {}", short(&skill.active_commit)),
         )?;
-        installed_this_run.insert(name.clone());
         installed.push(name);
     }
 
@@ -240,7 +250,10 @@ async fn run_add_all_skills(
     }
     if !failed.is_empty() {
         say(output, &format!("  failed: {}", failed.join("; ")))?;
-        return Err(format!("failed to install: {}", failed.join("; ")));
+        return Err(escape_control_chars(&format!(
+            "failed to install: {}",
+            failed.join("; ")
+        )));
     }
     Ok(())
 }

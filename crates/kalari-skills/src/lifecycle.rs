@@ -71,7 +71,7 @@ pub async fn stage_install(
     };
     let commit = resolve(fetcher, spec).await?;
     let package = fetch(fetcher, spec, &commit, &selector).await?;
-    build_staged(spec, commit, package, alias)
+    build_staged(spec, commit, package, alias, true)
 }
 
 fn source_repo_for(spec: &SkillSourceSpec) -> String {
@@ -87,11 +87,17 @@ fn build_staged(
     commit: String,
     package: SkillPackage,
     alias: Option<&str>,
+    suggest_alias: bool,
 ) -> Result<Staged, SkillError> {
     let name = alias.unwrap_or(&package.name);
     if !is_valid_skill_name(name) {
+        let hint = if suggest_alias {
+            "; pass --as <alias>"
+        } else {
+            ""
+        };
         return Err(SkillError::Invalid(format!(
-            "skill name '{}' must use a-z, 0-9, '.', '_' or '-'; pass --as <alias>",
+            "skill name '{}' must use a-z, 0-9, '.', '_' or '-'{hint}",
             name.escape_default()
         )));
     }
@@ -124,7 +130,7 @@ pub async fn stage_install_all(
             Ok(package) => {
                 let path = package.path.clone();
                 let name = package.name.clone();
-                match build_staged(spec, commit.clone(), package, None) {
+                match build_staged(spec, commit.clone(), package, None, false) {
                     Ok(item) => staged.push(Ok(item)),
                     Err(error) => staged.push(Err(SkillFailure { path, name, error })),
                 }

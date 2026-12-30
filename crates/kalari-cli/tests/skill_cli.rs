@@ -383,7 +383,7 @@ async fn add_all_continues_past_invalid_skill_and_returns_err() {
     let mut entries = multi_entries();
     entries.push(Entry::file(
         "skills/bad/SKILL.md",
-        "---\nname: Bad Name!\n---\nInvalid\n",
+        "---\nname: Bad\u{1b}[2JName!\n---\nInvalid\n",
     ));
     let repo = MultiFakeRepo::new('a', entries);
     let mut output = Vec::new();
@@ -403,10 +403,11 @@ async fn add_all_continues_past_invalid_skill_and_returns_err() {
     assert!(database.get_skill("pdf").unwrap().is_some());
     assert!(database.get_skill("docx").unwrap().is_some());
     assert!(
-        shown.contains("failed:") && shown.contains("Bad Name!"),
+        shown.contains("failed:") && shown.contains("Bad") && shown.contains("skills/bad"),
         "{shown}"
     );
-    assert!(err.contains("Bad Name!"), "{err}");
+    assert!(!shown.contains('\u{1b}'), "{shown}");
+    assert!(err.contains("Bad") && !err.contains('\u{1b}'), "{err}");
 }
 
 #[tokio::test]

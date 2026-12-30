@@ -403,6 +403,15 @@ fn reads_all_matching_skills_and_isolates_invalid_ones() {
     assert_eq!(root_results.len(), 1);
     assert_eq!(root_results[0].as_ref().unwrap().name, "root");
 
+    // Nested skills under an already-matched skill folder are excluded.
+    let nested = tarball(&[
+        Entry::file("skills/a/SKILL.md", "---\nname: parent\n---\nParent\n"),
+        Entry::file("skills/a/b/SKILL.md", "---\nname: child\n---\nChild\n"),
+    ]);
+    let nested_results = read_all_skills(&nested, &scoped).unwrap();
+    assert_eq!(nested_results.len(), 1);
+    assert_eq!(nested_results[0].as_ref().unwrap().name, "parent");
+
     // Empty match is an error.
     let none = read_all_skills(
         &archive,
@@ -463,6 +472,11 @@ async fn stage_install_all_resolves_and_downloads_once() {
     assert!(
         failed.error.to_string().contains("must use"),
         "{}",
+        failed.error
+    );
+    assert!(
+        !failed.error.to_string().contains("--as"),
+        "stage_install_all should not suggest --as: {}",
         failed.error
     );
 }
