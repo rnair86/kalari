@@ -89,11 +89,22 @@ kalari serve --project .
 `kalari connect` updates `.mcp.json` for Claude Code and `opencode.json` /
 `.opencode/opencode.jsonc` for OpenCode, keeps the original server definitions
 in a secret-scrubbed backup, and records the managed entry and file hash in
-`managed-configs.json` under the OS application data directory beside
-`kalari.db` (Windows: `%LOCALAPPDATA%\kalari`; macOS:
+`managed-configs.json` beside `kalari.db`. Plaintext secrets are never written
+to backups or `managed-configs.json`.
+
+### Where Kalari keeps its data
+
+New installations use `~/.kalari/kalari.db` on every OS (Windows:
+`%USERPROFILE%\.kalari\kalari.db`). Config, skills, and backups sit in the same
+directory. An installation made by an earlier release stays where it is
+(Windows: `%LOCALAPPDATA%\kalari`; macOS:
 `~/Library/Application Support/kalari`; Linux: `$XDG_DATA_HOME/kalari` or
-`~/.local/share/kalari`). Plaintext secrets are never written to backups or
-`managed-configs.json`.
+`~/.local/share/kalari`).
+
+`--db <path>` overrides the default, then `KALARI_DB_PATH`. Without an override,
+Kalari stops before creating anything if both locations hold an installation, if
+either one is incomplete or unreadable, or if the profile variables needed to
+check them are missing.
 
 ### Restoring an agent config
 
@@ -108,7 +119,7 @@ keychain as plaintext (default: no).
 
 ### Manual restore (if the `kalari` binary cannot run)
 
-1. Open `managed-configs.json` in the Kalari application data directory and
+1. Open `managed-configs.json` in the Kalari data directory and
    find the entry for your `project_root` and agent. Note `target_path`,
    `backup_path`, and `managed_keys`.
 2. Edit the target file directly:

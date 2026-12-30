@@ -15,7 +15,7 @@ use crate::cmd_review::escape_control_chars;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
 use kalari_core::{KalariError, SecretRef, SecretStore, sha256_hex};
-use kalari_storage::AdvisoryLock;
+use kalari_storage::{AdvisoryLock, Database};
 use restore::restore_impl;
 use safe_fs::{read_optional_beneath, remove_file_beneath, write_atomic_beneath};
 use scrub::{
@@ -745,6 +745,11 @@ pub(super) fn connect_impl(
         servers.append(KALARI_SERVER_KEY, value_to_input(&kalari_entry));
         root.to_string()
     };
+
+    // Default selection rejects companion files without a catalog, so the
+    // catalog must exist before the backup and sidecar are written.
+    Database::open(request.db_path)
+        .map_err(|err| format!("cannot open '{}': {err}", request.db_path.display()))?;
 
     let mut stored_secrets = KeychainRollback::new(request.store, output);
     for (reference, secret) in pending_secrets.values() {
