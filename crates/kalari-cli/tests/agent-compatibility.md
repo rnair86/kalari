@@ -52,7 +52,8 @@ The scripted endpoint replies to `POST /v1/responses` with one `function_call` p
 (`fake__echo`, then `fake__mutate_item`) and then a text message. Codex takes the call as namespace
 `mcp__kalari` plus the tool name. Muse takes the flat name `mcp__kalari.<tool>`. Codex also needs a
 `[model_providers.<id>]` entry with `base_url` and `wire_api = "responses"`. The probe scripts and
-sanitized frame logs are attached to the pull request for issue 33.
+sanitized frame logs are not committed. They are published as proof with the pull request for
+issue 33.
 
 ## Entry shapes
 
@@ -90,7 +91,8 @@ Muse also accepts the Claude Code form with `"type": "stdio"`.
 - Codex trust: `[projects.'<project>'] trust_level = "trusted"` in the fixture `CODEX_HOME`.
 - Muse trust: `--trust-workspace` (this run only).
 - Antigravity: a fresh home with no trust record still loaded the workspace file from the root and a
-  nested directory in print mode. Restricted mode was not reproduced, so no trust claim is made.
+  nested directory in print mode. Restricted mode was not reproduced, because declining workspace trust
+  is an interactive prompt that a person must answer. No trust claim is made.
 - An earlier Muse project lookup had failed in a temporary repository. It did not recur in these
   runs. The earlier cause is unknown.
 
