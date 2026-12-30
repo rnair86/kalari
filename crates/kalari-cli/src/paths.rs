@@ -90,29 +90,32 @@ fn has_installation(root: &Path) -> Result<bool, String> {
         }
         Some(_) => {}
     }
-    // Another process creates the database before its companions, so probing in
-    // the opposite order cannot mistake a first run in progress for partial state.
-    let mut companion = None;
+    if has_database(root)? {
+        return Ok(true);
+    }
     for name in COMPANIONS {
         if entry_metadata(&root.join(name))?.is_some() {
-            companion = Some(name);
-            break;
+            // Another process may have started a first run since the check
+            // above, and it creates the database before any companion.
+            return if has_database(root)? {
+                Ok(true)
+            } else {
+                Err(format!(
+                    "'{}' contains {name} but no {DB_FILE}",
+                    root.display()
+                ))
+            };
         }
     }
+    Ok(false)
+}
+
+fn has_database(root: &Path) -> Result<bool, String> {
     let db_path = root.join(DB_FILE);
-    if let Some(metadata) = entry_metadata(&db_path)? {
-        return if metadata.is_file() {
-            Ok(true)
-        } else {
-            Err(format!("'{}' is not a file", db_path.display()))
-        };
-    }
-    match companion {
-        Some(name) => Err(format!(
-            "'{}' contains {name} but no {DB_FILE}",
-            root.display()
-        )),
+    match entry_metadata(&db_path)? {
         None => Ok(false),
+        Some(metadata) if metadata.is_file() => Ok(true),
+        Some(_) => Err(format!("'{}' is not a file", db_path.display())),
     }
 }
 
