@@ -403,14 +403,38 @@ fn reads_all_matching_skills_and_isolates_invalid_ones() {
     assert_eq!(root_results.len(), 1);
     assert_eq!(root_results[0].as_ref().unwrap().name, "root");
 
-    // Nested skills under an already-matched skill folder are excluded.
+    // Nested non-root skills are staged independently, with each file assigned
+    // to its nearest matching skill folder.
     let nested = tarball(&[
         Entry::file("skills/a/SKILL.md", "---\nname: parent\n---\nParent\n"),
+        Entry::file("skills/a/readme.md", "Parent file\n"),
         Entry::file("skills/a/b/SKILL.md", "---\nname: child\n---\nChild\n"),
+        Entry::file("skills/a/b/extra.md", "Child file\n"),
     ]);
     let nested_results = read_all_skills(&nested, &scoped).unwrap();
-    assert_eq!(nested_results.len(), 1);
-    assert_eq!(nested_results[0].as_ref().unwrap().name, "parent");
+    assert_eq!(nested_results.len(), 2);
+    let parent = nested_results[0].as_ref().unwrap();
+    let child = nested_results[1].as_ref().unwrap();
+    assert_eq!(parent.name, "parent");
+    assert_eq!(
+        parent.files.keys().collect::<Vec<_>>(),
+        ["SKILL.md", "readme.md"]
+    );
+    assert_eq!(child.name, "child");
+    assert_eq!(
+        child.files.keys().collect::<Vec<_>>(),
+        ["SKILL.md", "extra.md"]
+    );
+
+    // Repeated SKILL.md paths in the same folder fail both entries cleanly.
+    let dup_paths = tarball(&[
+        Entry::file("skills/dup/SKILL.md", "---\nname: one\n---\nOne\n"),
+        Entry::file("skills/dup/SKILL.md", "---\nname: two\n---\nTwo\n"),
+    ]);
+    let dup_results = read_all_skills(&dup_paths, &scoped).unwrap();
+    assert_eq!(dup_results.len(), 2);
+    assert!(dup_results[0].is_err());
+    assert!(dup_results[1].is_err());
 
     // Empty match is an error.
     let none = read_all_skills(

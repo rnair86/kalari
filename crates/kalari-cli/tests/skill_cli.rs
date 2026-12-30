@@ -500,3 +500,55 @@ async fn add_all_rejects_skill_and_alias_combinations() {
     }
     assert_eq!(repo.downloads.get(), 0);
 }
+
+#[tokio::test]
+async fn add_all_reports_collision_from_different_source_repo() {
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("kalari.db");
+    let first_repo = MultiFakeRepo::new('a', multi_entries());
+    let install_pdf = AddSkillRequest {
+        source: "anthropics/skills",
+        alias: None,
+        skill: Some("pdf"),
+        all: false,
+        assume_yes: true,
+        db_path: &db,
+    };
+    run_add_skill(
+        &install_pdf,
+        &first_repo,
+        &mut "".as_bytes(),
+        &mut Vec::new(),
+    )
+    .await
+    .unwrap();
+
+    let other_repo = MultiFakeRepo::new('b', multi_entries());
+    let mut output = Vec::new();
+    let install_all = AddSkillRequest {
+        source: "other-org/skills",
+        alias: None,
+        skill: None,
+        all: true,
+        assume_yes: true,
+        db_path: &db,
+    };
+    let err = run_add_skill(&install_all, &other_repo, &mut "".as_bytes(), &mut output)
+        .await
+        .unwrap_err();
+    let shown = String::from_utf8(output).unwrap();
+    let database = Database::open(&db).unwrap();
+    assert_eq!(
+        database.get_skill("pdf").unwrap().unwrap().source_repo,
+        "anthropics/skills"
+    );
+    assert!(database.get_skill("docx").unwrap().is_some());
+    assert!(
+        shown.contains("failed 'pdf'") && shown.contains("--as"),
+        "{shown}"
+    );
+    assert!(
+        err.contains("pdf") && err.contains("anthropics/skills"),
+        "{err}"
+    );
+}

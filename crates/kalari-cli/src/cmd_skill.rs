@@ -204,14 +204,30 @@ async fn run_add_all_skills(
             )?;
             continue;
         }
-        if db
-            .get_skill(&name)
-            .map_err(|err| err.to_string())?
-            .is_some()
-        {
-            say(output, &format!("skipped '{name}' (already installed)"))?;
-            skipped.push(name);
-            continue;
+        match db.get_skill(&name) {
+            Ok(Some(existing)) => {
+                if existing.source_repo == staged.skill.source_repo
+                    && existing.source_path == staged.skill.source_path
+                {
+                    say(output, &format!("skipped '{name}' (already installed)"))?;
+                    skipped.push(name);
+                } else {
+                    record_failure(
+                        output,
+                        &name,
+                        format!(
+                            "already installed from {}; install individually with --as <alias>",
+                            existing.source_repo
+                        ),
+                    )?;
+                }
+                continue;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                record_failure(output, &name, err.to_string())?;
+                continue;
+            }
         }
         show_new(&staged, output)?;
         match confirm("Install this skill?", assume_yes, input, output) {

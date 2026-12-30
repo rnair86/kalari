@@ -13,6 +13,7 @@ const MAX_ARCHIVE_BYTES: u64 = 200 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SKILL_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_SKILL_FILES: usize = 1000;
+const MAX_BATCH_SKILLS: usize = 500;
 /// Per-path work grows with the square of the depth, so both are capped.
 const MAX_PATH_BYTES: usize = 1024;
 const MAX_PATH_DEPTH: usize = 32;
@@ -84,70 +85,58 @@ fn read_all_skills_within(
     selector: &Selector<'_>,
     max_bytes: u64,
 ) -> Result<Vec<Result<SkillPackage, SkillFailure>>, SkillError> {
-    let (mut found, available) = filter_skills(find_skills(tarball, max_bytes)?, selector);
+    let (found, available) = filter_skills(find_skills(tarball, max_bytes)?, selector);
     if found.is_empty() {
         return Err(missing_skill_error(&available));
     }
-    // Exclude skills nested under an already-matched skill folder so no file is
-    // duplicated across packages in memory.
-    let all_paths: Vec<String> = found.iter().map(|f| f.path.clone()).collect();
-    found.retain(|f| {
-        !all_paths.iter().any(|ancestor| {
-            ancestor != &f.path
-                && (ancestor.is_empty()
-                    || f.path
-                        .strip_prefix(ancestor)
-                        .is_some_and(|rest| rest.starts_with('/')))
-        })
-    });
-
-    struct FolderState {
-        files: BTreeMap<String, Vec<u8>>,
-        lowercase: HashSet<String>,
-        spellings: HashMap<String, String>,
-        total: u64,
-        error: Option<SkillError>,
+    if found.len() > MAX_BATCH_SKILLS {
+        return Err(SkillError::Unsafe(format!(
+            "the repository has too many skills ({} > {MAX_BATCH_SKILLS})",
+            found.len()
+        )));
     }
 
-    let mut states: Vec<FolderState> = found
-        .iter()
-        .map(|_| FolderState {
-            files: BTreeMap::new(),
-            lowercase: HashSet::new(),
-            spellings: HashMap::new(),
-            total: 0,
-            error: None,
-        })
-        .collect();
+    let mut path_counts: HashMap<String, usize> = HashMap::with_capacity(found.len());
+    for skill in &found {
+        *path_counts.entry(skill.path.clone()).or_insert(0) += 1;
+    }
+
+    // Index unique skill folders by path so each entry routes to its nearest
+    // matching skill in O(depth) time without duplicating files across packages.
+    let mut index: HashMap<String, usize> = HashMap::with_capacity(found.len());
+    let mut states: Vec<FolderState> = Vec::with_capacity(found.len());
+    for (idx, skill) in found.iter().enumerate() {
+        let mut state = FolderState::new();
+        if path_counts.get(&skill.path).copied().unwrap_or(0) > 1 {
+            state.error = Some(SkillError::Unsafe(format!(
+                "skill folder '{}' appears more than once",
+                skill.path.escape_default()
+            )));
+        } else {
+            index.insert(skill.path.clone(), idx);
+        }
+        states.push(state);
+    }
 
     walk(tarball, max_bytes, |path, entry| {
-        for (skill, state) in found.iter().zip(states.iter_mut()) {
-            if state.error.is_some() {
-                continue;
+        let Some((idx, folder)) = nearest_skill_folder(path, &index) else {
+            return Ok(());
+        };
+        let state = &mut states[idx];
+        if state.error.is_some() {
+            return Ok(());
+        }
+        let relative = if folder.is_empty() {
+            path
+        } else {
+            match path.strip_prefix(folder).and_then(|r| r.strip_prefix('/')) {
+                Some(relative) => relative,
+                None => return Ok(()),
             }
-            let relative = if skill.path.is_empty() {
-                path
-            } else {
-                match path
-                    .strip_prefix(&skill.path)
-                    .and_then(|r| r.strip_prefix('/'))
-                {
-                    Some(relative) => relative,
-                    None => continue,
-                }
-            };
-            if let Err(err) = insert_folder_entry(
-                relative,
-                entry,
-                &mut state.files,
-                &mut state.lowercase,
-                &mut state.spellings,
-                &mut state.total,
-            ) {
-                state.error = Some(err);
-                state.files.clear();
-            }
-            break;
+        };
+        if let Err(err) = state.insert(relative, entry) {
+            state.error = Some(err);
+            state.files.clear();
         }
         Ok(())
     })?;
@@ -169,6 +158,20 @@ fn read_all_skills_within(
             }),
         })
         .collect())
+}
+
+fn nearest_skill_folder<'a>(
+    path: &'a str,
+    index: &HashMap<String, usize>,
+) -> Option<(usize, &'a str)> {
+    let mut dir = path;
+    while let Some((parent, _)) = dir.rsplit_once('/') {
+        if let Some(&idx) = index.get(parent) {
+            return Some((idx, parent));
+        }
+        dir = parent;
+    }
+    index.get("").map(|&idx| (idx, ""))
 }
 
 /// Run `visit` for every entry with its path below the archive's top folder.
@@ -322,48 +325,67 @@ fn is_portable(part: &str) -> bool {
         && !part.contains(|c: char| c.is_control() || ":*?\"<>|".contains(c))
 }
 
-fn insert_folder_entry(
-    relative: &str,
-    entry: &mut Entry<'_, &mut dyn Read>,
-    files: &mut BTreeMap<String, Vec<u8>>,
-    lowercase: &mut HashSet<String>,
-    spellings: &mut HashMap<String, String>,
-    total: &mut u64,
-) -> Result<(), SkillError> {
-    let kind = entry.header().entry_type();
-    if kind.is_dir() {
-        return Ok(());
-    }
-    if !kind.is_file() {
-        return Err(SkillError::Unsafe(format!(
-            "'{}' is a link or special file",
-            relative.escape_default()
-        )));
-    }
-    if !relative.split('/').all(is_portable) || !lowercase.insert(relative.to_lowercase()) {
-        return Err(SkillError::Unsafe(format!(
-            "file name '{}' is not portable or is used twice",
-            relative.escape_default()
-        )));
-    }
-    for (end, _) in relative.match_indices('/') {
-        let folder = &relative[..end];
-        if spellings
-            .insert(folder.to_lowercase(), folder.to_string())
-            .is_some_and(|other| other != folder)
-        {
-            return Err(SkillError::Unsafe(format!(
-                "folder '{folder}' is spelled two ways"
-            )));
+struct FolderState {
+    files: BTreeMap<String, Vec<u8>>,
+    lowercase: HashSet<String>,
+    spellings: HashMap<String, String>,
+    total: u64,
+    error: Option<SkillError>,
+}
+
+impl FolderState {
+    fn new() -> Self {
+        Self {
+            files: BTreeMap::new(),
+            lowercase: HashSet::new(),
+            spellings: HashMap::new(),
+            total: 0,
+            error: None,
         }
     }
-    let data = read_file(entry, relative)?;
-    *total += data.len() as u64;
-    if *total > MAX_SKILL_BYTES || files.len() >= MAX_SKILL_FILES {
-        return Err(SkillError::Unsafe("the skill is too large".to_string()));
+
+    fn insert(
+        &mut self,
+        relative: &str,
+        entry: &mut Entry<'_, &mut dyn Read>,
+    ) -> Result<(), SkillError> {
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            return Ok(());
+        }
+        if !kind.is_file() {
+            return Err(SkillError::Unsafe(format!(
+                "'{}' is a link or special file",
+                relative.escape_default()
+            )));
+        }
+        if !relative.split('/').all(is_portable) || !self.lowercase.insert(relative.to_lowercase())
+        {
+            return Err(SkillError::Unsafe(format!(
+                "file name '{}' is not portable or is used twice",
+                relative.escape_default()
+            )));
+        }
+        for (end, _) in relative.match_indices('/') {
+            let folder = &relative[..end];
+            if self
+                .spellings
+                .insert(folder.to_lowercase(), folder.to_string())
+                .is_some_and(|other| other != folder)
+            {
+                return Err(SkillError::Unsafe(format!(
+                    "folder '{folder}' is spelled two ways"
+                )));
+            }
+        }
+        let data = read_file(entry, relative)?;
+        self.total += data.len() as u64;
+        if self.total > MAX_SKILL_BYTES || self.files.len() >= MAX_SKILL_FILES {
+            return Err(SkillError::Unsafe("the skill is too large".to_string()));
+        }
+        self.files.insert(relative.to_string(), data);
+        Ok(())
     }
-    files.insert(relative.to_string(), data);
-    Ok(())
 }
 
 fn read_folder(
@@ -371,11 +393,7 @@ fn read_folder(
     folder: &str,
     max_bytes: u64,
 ) -> Result<BTreeMap<String, Vec<u8>>, SkillError> {
-    let mut files = BTreeMap::new();
-    let mut lowercase = HashSet::new();
-    // Every folder, by its case-folded name.
-    let mut spellings = HashMap::new();
-    let mut total = 0u64;
+    let mut state = FolderState::new();
     walk(tarball, max_bytes, |path, entry| {
         let relative = if folder.is_empty() {
             path
@@ -385,16 +403,9 @@ fn read_folder(
                 None => return Ok(()),
             }
         };
-        insert_folder_entry(
-            relative,
-            entry,
-            &mut files,
-            &mut lowercase,
-            &mut spellings,
-            &mut total,
-        )
+        state.insert(relative, entry)
     })?;
-    Ok(files)
+    Ok(state.files)
 }
 
 #[cfg(test)]
