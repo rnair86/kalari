@@ -39,6 +39,13 @@ pub struct SkillPackage {
     pub files: BTreeMap<String, Vec<u8>>,
 }
 
+#[derive(Debug)]
+pub struct SkillFailure {
+    pub path: String,
+    pub name: String,
+    pub error: SkillError,
+}
+
 struct Found {
     path: String,
     name: String,
@@ -47,6 +54,14 @@ struct Found {
 
 pub fn read_skill(tarball: &[u8], selector: &Selector<'_>) -> Result<SkillPackage, SkillError> {
     read_skill_within(tarball, selector, MAX_ARCHIVE_BYTES)
+}
+
+/// Read every skill matching `selector`, keeping per-skill read failures isolated.
+pub fn read_all_skills(
+    tarball: &[u8],
+    selector: &Selector<'_>,
+) -> Result<Vec<Result<SkillPackage, SkillFailure>>, SkillError> {
+    read_all_skills_within(tarball, selector, MAX_ARCHIVE_BYTES)
 }
 
 fn read_skill_within(
@@ -62,6 +77,34 @@ fn read_skill_within(
         description: found.description,
         files,
     })
+}
+
+fn read_all_skills_within(
+    tarball: &[u8],
+    selector: &Selector<'_>,
+    max_bytes: u64,
+) -> Result<Vec<Result<SkillPackage, SkillFailure>>, SkillError> {
+    let (found, available) = filter_skills(find_skills(tarball, max_bytes)?, selector);
+    if found.is_empty() {
+        return Err(missing_skill_error(&available));
+    }
+    let mut results = Vec::with_capacity(found.len());
+    for skill in found {
+        match read_folder(tarball, &skill.path, max_bytes) {
+            Ok(files) => results.push(Ok(SkillPackage {
+                path: skill.path,
+                name: skill.name,
+                description: skill.description,
+                files,
+            })),
+            Err(error) => results.push(Err(SkillFailure {
+                path: skill.path,
+                name: skill.name,
+                error,
+            })),
+        }
+    }
+    Ok(results)
 }
 
 /// Run `visit` for every entry with its path below the archive's top folder.
@@ -155,7 +198,7 @@ fn folder_name(folder: &str) -> &str {
     folder.rsplit('/').next().unwrap_or(folder)
 }
 
-fn select(mut found: Vec<Found>, selector: &Selector<'_>) -> Result<Found, SkillError> {
+fn filter_skills(mut found: Vec<Found>, selector: &Selector<'_>) -> (Vec<Found>, String) {
     let available = found
         .iter()
         .map(|f| f.name.escape_default().to_string())
@@ -181,18 +224,25 @@ fn select(mut found: Vec<Found>, selector: &Selector<'_>) -> Result<Found, Skill
     } else if found.len() > 1 && found.iter().any(|f| f.path.is_empty()) {
         found.retain(|f| f.path.is_empty());
     }
+    (found, available)
+}
+
+fn missing_skill_error(available: &str) -> SkillError {
+    SkillError::Invalid(if available.is_empty() {
+        "the repository has no SKILL.md".to_string()
+    } else {
+        format!("no matching skill; available: {available}")
+    })
+}
+
+fn select(found: Vec<Found>, selector: &Selector<'_>) -> Result<Found, SkillError> {
+    let (mut found, available) = filter_skills(found, selector);
     if found.len() > 1 {
         return Err(SkillError::Invalid(format!(
-            "several skills match; pick one with --skill: {available}"
+            "several skills match; pick one with --skill or install every skill with --all: {available}"
         )));
     }
-    found.pop().ok_or_else(|| {
-        SkillError::Invalid(if available.is_empty() {
-            "the repository has no SKILL.md".to_string()
-        } else {
-            format!("no matching skill; available: {available}")
-        })
-    })
+    found.pop().ok_or_else(|| missing_skill_error(&available))
 }
 
 /// A name that means the same file on Windows, macOS and Linux.

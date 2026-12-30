@@ -45,6 +45,10 @@ enum Commands {
         #[arg(long)]
         skill: Option<String>,
 
+        /// Install every matching skill in a repository.
+        #[arg(long, conflicts_with_all = ["skill", "alias"])]
+        all: bool,
+
         /// Accept the command and proposed rules without asking.
         #[arg(long)]
         yes: bool,
@@ -197,6 +201,7 @@ async fn main() -> ExitCode {
             source,
             alias,
             skill,
+            all,
             yes,
             db,
         }) => {
@@ -214,6 +219,7 @@ async fn main() -> ExitCode {
                     source: &source,
                     alias: alias.as_deref(),
                     skill: skill.as_deref(),
+                    all,
                     assume_yes: yes,
                     db_path: &db_path,
                 };
@@ -229,6 +235,10 @@ async fn main() -> ExitCode {
             }
             if skill.is_some() {
                 eprintln!("kalari add: --skill applies only to skill sources");
+                return ExitCode::FAILURE;
+            }
+            if all {
+                eprintln!("kalari add: --all applies only to skill sources");
                 return ExitCode::FAILURE;
             }
             let request = AddRequest {

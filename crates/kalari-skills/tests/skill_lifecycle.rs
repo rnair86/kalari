@@ -3,9 +3,11 @@ mod common;
 use common::{Entry, tarball};
 use kalari_core::KalariError;
 use kalari_skills::SkillError;
-use kalari_skills::archive::{Selector, read_skill};
+use kalari_skills::archive::{Selector, read_all_skills, read_skill};
 use kalari_skills::diff::describe_changes;
-use kalari_skills::lifecycle::{SkillFetcher, apply, stage_install, stage_update};
+use kalari_skills::lifecycle::{
+    SkillFetcher, apply, stage_install, stage_install_all, stage_update,
+};
 use kalari_skills::parser::{SkillSourceSpec, parse_skill_source};
 use kalari_skills::store::SkillStore;
 use kalari_storage::Database;
@@ -118,7 +120,10 @@ fn reads_the_selected_skill_folder_only() {
     );
 
     let err = read_skill(&archive, &any()).unwrap_err().to_string();
-    assert!(err.contains("docx") && err.contains("pdf"), "{err}");
+    assert!(
+        err.contains("docx") && err.contains("pdf") && err.contains("--all"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -361,4 +366,103 @@ fn update_diffs_never_hide_changes() {
         let empty = describe_changes(&old, &new);
         assert_eq!(empty, format!("{status}: SKILL.md\n  (empty file)\n"));
     }
+}
+
+#[test]
+fn reads_all_matching_skills_and_isolates_invalid_ones() {
+    let archive = tarball(&[
+        Entry::file("skills/pdf/SKILL.md", PDF),
+        Entry::file("skills/docx/SKILL.md", "---\nname: docx\n---\nDocx body\n"),
+        Entry::file("skills/bad/SKILL.md", "---\nname: bad\n---\nBad body\n"),
+        Entry::symlink("skills/bad/link", "../pdf/SKILL.md"),
+        Entry::file("other/extra/SKILL.md", "---\nname: extra\n---\nOther\n"),
+    ]);
+    let scoped = Selector {
+        path: Some("skills"),
+        nested: true,
+        skill: None,
+    };
+    let results = read_all_skills(&archive, &scoped).unwrap();
+    let ok_names: Vec<_> = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok().map(|p| p.name.as_str()))
+        .collect();
+    let err_names: Vec<_> = results
+        .iter()
+        .filter_map(|r| r.as_ref().err().map(|f| f.name.as_str()))
+        .collect();
+    assert_eq!(ok_names, ["pdf", "docx"]);
+    assert_eq!(err_names, ["bad"]);
+
+    // When a root SKILL.md exists alongside subfolders, keep only the root skill.
+    let with_root = tarball(&[
+        Entry::file("SKILL.md", "---\nname: root\n---\nRoot\n"),
+        Entry::file("skills/pdf/SKILL.md", PDF),
+    ]);
+    let root_results = read_all_skills(&with_root, &any()).unwrap();
+    assert_eq!(root_results.len(), 1);
+    assert_eq!(root_results[0].as_ref().unwrap().name, "root");
+
+    // Empty match is an error.
+    let none = read_all_skills(
+        &archive,
+        &Selector {
+            path: Some("missing"),
+            nested: true,
+            skill: None,
+        },
+    );
+    assert!(none.is_err());
+}
+
+struct CountingMultiRepo {
+    resolves: Cell<usize>,
+    downloads: Cell<usize>,
+}
+
+impl SkillFetcher for CountingMultiRepo {
+    async fn resolve_commit(&self, _: &str, _: &str, _: &str) -> Result<String, SkillError> {
+        self.resolves.set(self.resolves.get() + 1);
+        Ok(SHA_A.to_string())
+    }
+
+    async fn tarball(&self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, SkillError> {
+        self.downloads.set(self.downloads.get() + 1);
+        Ok(tarball(&[
+            Entry::file("skills/pdf/SKILL.md", PDF),
+            Entry::file("skills/docx/SKILL.md", "---\nname: docx\n---\nDocx\n"),
+            Entry::file(
+                "skills/badname/SKILL.md",
+                "---\nname: Bad Name!\n---\nInvalid\n",
+            ),
+        ]))
+    }
+}
+
+#[tokio::test]
+async fn stage_install_all_resolves_and_downloads_once() {
+    let repo = CountingMultiRepo {
+        resolves: Cell::new(0),
+        downloads: Cell::new(0),
+    };
+    let spec = parse_skill_source("anthropics/skills").unwrap();
+    let results = stage_install_all(&repo, &spec).await.unwrap();
+    assert_eq!(repo.resolves.get(), 1);
+    assert_eq!(repo.downloads.get(), 1);
+    assert_eq!(results.len(), 3);
+
+    let staged: Vec<_> = results.iter().filter_map(|r| r.as_ref().ok()).collect();
+    assert_eq!(staged.len(), 2);
+    assert_eq!(staged[0].skill.skill_name, "pdf");
+    assert_eq!(staged[0].skill.active_commit, SHA_A);
+    assert_eq!(staged[1].skill.skill_name, "docx");
+    assert_eq!(staged[1].skill.active_commit, SHA_A);
+
+    let failed = results[2].as_ref().err().unwrap();
+    assert_eq!(failed.name, "Bad Name!");
+    assert!(
+        failed.error.to_string().contains("must use"),
+        "{}",
+        failed.error
+    );
 }
