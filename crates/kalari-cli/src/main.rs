@@ -53,7 +53,7 @@ enum Commands {
         #[arg(long)]
         yes: bool,
 
-        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and the default location).
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -64,7 +64,7 @@ enum Commands {
         #[arg(long)]
         project: Option<PathBuf>,
 
-        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and the default location).
         /// Permission rules are read from `config.toml` in the same directory.
         #[arg(long)]
         db: Option<PathBuf>,
@@ -75,7 +75,7 @@ enum Commands {
         /// Optional server name filter.
         server: Option<String>,
 
-        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and the default location).
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -85,7 +85,7 @@ enum Commands {
         #[command(subcommand)]
         command: SkillCommand,
 
-        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and the default location).
         #[arg(long, global = true)]
         db: Option<PathBuf>,
     },
@@ -100,7 +100,7 @@ enum Commands {
         #[arg(long)]
         server: Option<String>,
 
-        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and the default location).
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -115,7 +115,7 @@ enum Commands {
         /// Apply the previewed change without asking.
         #[arg(long)]
         yes: bool,
-        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and the default location).
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -130,7 +130,7 @@ enum Commands {
         /// Project root directory (defaults to enclosing git root or cwd).
         #[arg(long)]
         project: Option<PathBuf>,
-        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and the default location).
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -140,7 +140,7 @@ enum Commands {
         /// Project root directory (defaults to enclosing git root or cwd).
         #[arg(long)]
         project: Option<PathBuf>,
-        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default).
+        /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and the default location).
         #[arg(long)]
         db: Option<PathBuf>,
     },
@@ -429,7 +429,7 @@ async fn main() -> ExitCode {
                 eprintln!("kalari disconnect: pass --restore to restore the saved configuration");
                 return ExitCode::FAILURE;
             }
-            let db_path = match resolve_db_path(db) {
+            let db_path = match resolve_db_path(db).and_then(create_parent_dir) {
                 Ok(path) => path,
                 Err(msg) => {
                     eprintln!("kalari disconnect: {msg}");

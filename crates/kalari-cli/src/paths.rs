@@ -90,6 +90,15 @@ fn has_installation(root: &Path) -> Result<bool, String> {
         }
         Some(_) => {}
     }
+    // Another process creates the database before its companions, so probing in
+    // the opposite order cannot mistake a first run in progress for partial state.
+    let mut companion = None;
+    for name in COMPANIONS {
+        if entry_metadata(&root.join(name))?.is_some() {
+            companion = Some(name);
+            break;
+        }
+    }
     let db_path = root.join(DB_FILE);
     if let Some(metadata) = entry_metadata(&db_path)? {
         return if metadata.is_file() {
@@ -98,15 +107,13 @@ fn has_installation(root: &Path) -> Result<bool, String> {
             Err(format!("'{}' is not a file", db_path.display()))
         };
     }
-    for name in COMPANIONS {
-        if entry_metadata(&root.join(name))?.is_some() {
-            return Err(format!(
-                "'{}' contains {name} but no {DB_FILE}",
-                root.display()
-            ));
-        }
+    match companion {
+        Some(name) => Err(format!(
+            "'{}' contains {name} but no {DB_FILE}",
+            root.display()
+        )),
+        None => Ok(false),
     }
-    Ok(false)
 }
 
 /// Follow links to an entry's metadata. A dangling link is an error, since its
@@ -139,12 +146,17 @@ pub fn resolve_db_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     }
 }
 
-/// Ensure the parent directory of a database path exists.
+/// Ensure the parent directory of a database path exists. On Unix, directories
+/// created here are private to the user, since they hold history and config.
 pub fn create_parent_dir(db_path: PathBuf) -> Result<PathBuf, String> {
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|err| {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(parent).map_err(|err| {
             format!(
                 "failed to create database directory '{}': {err}",
                 parent.display()
@@ -462,5 +474,22 @@ mod tests {
         let resolved = create_parent_dir(db.clone()).unwrap();
         assert_eq!(resolved, db);
         assert!(db.parent().unwrap().is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn created_directories_are_private_and_existing_ones_are_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        let dir = TempDir::new().unwrap();
+        let existing = dir.path().join("existing");
+        std::fs::create_dir(&existing).unwrap();
+        std::fs::set_permissions(&existing, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        create_parent_dir(existing.join("kalari.db")).unwrap();
+        create_parent_dir(existing.join("new/kalari.db")).unwrap();
+
+        assert_eq!(mode(&existing), 0o755);
+        assert_eq!(mode(&existing.join("new")), 0o700);
     }
 }
