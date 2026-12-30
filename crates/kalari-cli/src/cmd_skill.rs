@@ -5,10 +5,13 @@ use crate::cmd_review::escape_control_chars;
 use kalari_core::{InstalledSkill, KalariError};
 use kalari_skills::SkillError;
 use kalari_skills::diff::describe_changes;
-use kalari_skills::lifecycle::{SkillFetcher, Staged, apply, stage_install, stage_update};
-use kalari_skills::parser::parse_skill_source;
+use kalari_skills::lifecycle::{
+    SkillFetcher, Staged, apply, stage_install, stage_install_all, stage_update,
+};
+use kalari_skills::parser::{SkillSourceSpec, parse_skill_source};
 use kalari_skills::store::SkillStore;
 use kalari_storage::Database;
+use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -17,6 +20,8 @@ pub struct AddSkillRequest<'a> {
     pub alias: Option<&'a str>,
     /// Skill to pick from a repository that holds several.
     pub skill: Option<&'a str>,
+    /// Install every matching skill in the repository.
+    pub all: bool,
     pub assume_yes: bool,
     pub db_path: &'a Path,
 }
@@ -106,6 +111,23 @@ pub async fn run_add_skill(
     output: &mut impl Write,
 ) -> Result<(), String> {
     let mut spec = parse_skill_source(request.source).map_err(|err| err.to_string())?;
+    if request.all {
+        if request.alias.is_some() {
+            return Err("--all cannot be combined with --as".to_string());
+        }
+        if request.skill.is_some() || spec.skill.is_some() {
+            return Err("--all cannot be combined with --skill".to_string());
+        }
+        return run_add_all_skills(
+            &spec,
+            request.assume_yes,
+            request.db_path,
+            fetcher,
+            input,
+            output,
+        )
+        .await;
+    }
     if let Some(skill) = request.skill {
         if spec.skill.as_deref().is_some_and(|other| other != skill) {
             return Err("--skill disagrees with the skill named in the source".to_string());
@@ -135,6 +157,130 @@ pub async fn run_add_skill(
         output,
         &format!("installed '{name}' at {}", short(&skill.active_commit)),
     )
+}
+
+async fn run_add_all_skills(
+    spec: &SkillSourceSpec,
+    assume_yes: bool,
+    db_path: &Path,
+    fetcher: &impl SkillFetcher,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<(), String> {
+    let (db, store) = open(db_path)?;
+    let entries = stage_install_all(fetcher, spec).await.map_err(message)?;
+    let mut installed = Vec::new();
+    let mut skipped = Vec::new();
+    let mut failed = Vec::new();
+    let mut seen_this_run = HashSet::new();
+
+    let mut record_failure = |out: &mut _, label: &str, err: String| -> Result<(), String> {
+        let safe_label = escape_control_chars(label);
+        let safe_err = escape_control_chars(&err);
+        say(out, &format!("failed '{safe_label}': {safe_err}"))?;
+        failed.push(format!("{safe_label}: {safe_err}"));
+        Ok(())
+    };
+
+    for entry in entries {
+        let staged = match entry {
+            Ok(staged) => staged,
+            Err(failure) => {
+                let label = if failure.path.is_empty() {
+                    failure.name
+                } else {
+                    format!("{} ({})", failure.name, failure.path)
+                };
+                record_failure(output, &label, failure.error.to_string())?;
+                continue;
+            }
+        };
+        let name = staged.skill.skill_name.clone();
+        if !seen_this_run.insert(name.clone()) {
+            record_failure(
+                output,
+                &name,
+                "duplicate skill name in repository".to_string(),
+            )?;
+            continue;
+        }
+        match db.get_skill(&name) {
+            Ok(Some(existing)) => {
+                let existing_repo = existing
+                    .source_repo
+                    .split_once('#')
+                    .map_or(existing.source_repo.as_str(), |(repo, _)| repo);
+                let new_repo = staged
+                    .skill
+                    .source_repo
+                    .split_once('#')
+                    .map_or(staged.skill.source_repo.as_str(), |(repo, _)| repo);
+                if existing_repo.eq_ignore_ascii_case(new_repo)
+                    && existing.source_path == staged.skill.source_path
+                {
+                    say(output, &format!("skipped '{name}' (already installed)"))?;
+                    skipped.push(name);
+                } else {
+                    record_failure(
+                        output,
+                        &name,
+                        format!(
+                            "already installed from {}; install individually with --as <alias>",
+                            existing.source_repo
+                        ),
+                    )?;
+                }
+                continue;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                record_failure(output, &name, err.to_string())?;
+                continue;
+            }
+        }
+        show_new(&staged, output)?;
+        match confirm("Install this skill?", assume_yes, input, output) {
+            Ok(()) => {}
+            Err(err) if err == CANCELLED => {
+                say(output, &format!("skipped '{name}'"))?;
+                skipped.push(name);
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+        let skill = match apply(&store, staged).map_err(message) {
+            Ok(skill) => skill,
+            Err(err) => {
+                record_failure(output, &name, err)?;
+                continue;
+            }
+        };
+        if let Err(err) = db.insert_skill(&skill).map_err(|err| err.to_string()) {
+            record_failure(output, &name, err)?;
+            continue;
+        }
+        say(
+            output,
+            &format!("installed '{name}' at {}", short(&skill.active_commit)),
+        )?;
+        installed.push(name);
+    }
+
+    say(output, "summary:")?;
+    if !installed.is_empty() {
+        say(output, &format!("  installed: {}", installed.join(", ")))?;
+    }
+    if !skipped.is_empty() {
+        say(output, &format!("  skipped: {}", skipped.join(", ")))?;
+    }
+    if !failed.is_empty() {
+        say(output, &format!("  failed: {}", failed.join("; ")))?;
+        return Err(escape_control_chars(&format!(
+            "failed to install: {}",
+            failed.join("; ")
+        )));
+    }
+    Ok(())
 }
 
 async fn update_one(

@@ -1,7 +1,7 @@
 //! Fetch, validate and pin a skill. Staging reads only; [`apply`] is the single
 //! step that writes, so the caller can show a review in between.
 
-use crate::archive::{Selector, SkillPackage, read_skill};
+use crate::archive::{Selector, SkillFailure, SkillPackage, read_all_skills, read_skill};
 use crate::error::SkillError;
 use crate::parser::{SkillSourceSpec, parse_skill_source};
 use crate::store::SkillStore;
@@ -71,25 +71,74 @@ pub async fn stage_install(
     };
     let commit = resolve(fetcher, spec).await?;
     let package = fetch(fetcher, spec, &commit, &selector).await?;
-    let name = alias.unwrap_or(&package.name);
-    if !is_valid_skill_name(name) {
-        return Err(SkillError::Invalid(format!(
-            "skill name '{}' must use a-z, 0-9, '.', '_' or '-'; pass --as <alias>",
-            name.escape_default()
-        )));
-    }
+    build_staged(spec, commit, package, alias, true)
+}
+
+fn source_repo_for(spec: &SkillSourceSpec) -> String {
     let mut source_repo = format!("{}/{}", spec.owner, spec.repo);
     if let Some(git_ref) = &spec.git_ref {
         source_repo = format!("{source_repo}#{git_ref}");
     }
+    source_repo
+}
+
+fn build_staged(
+    spec: &SkillSourceSpec,
+    commit: String,
+    package: SkillPackage,
+    alias: Option<&str>,
+    suggest_alias: bool,
+) -> Result<Staged, SkillError> {
+    let name = alias.unwrap_or(&package.name);
+    if !is_valid_skill_name(name) {
+        let hint = if suggest_alias {
+            "; pass --as <alias>"
+        } else {
+            ""
+        };
+        return Err(SkillError::Invalid(format!(
+            "skill name '{}' must use a-z, 0-9, '.', '_' or '-'{hint}",
+            name.escape_default()
+        )));
+    }
     let skill = InstalledSkill {
         skill_name: name.to_string(),
-        source_repo,
+        source_repo: source_repo_for(spec),
         source_path: package.path.clone(),
         active_commit: commit,
         active_digest: String::new(),
     };
     Ok(Staged { skill, package })
+}
+
+/// Resolve and download once, then stage every matching skill, isolating per-skill errors.
+pub async fn stage_install_all(
+    fetcher: &impl SkillFetcher,
+    spec: &SkillSourceSpec,
+) -> Result<Vec<Result<Staged, SkillFailure>>, SkillError> {
+    let selector = Selector {
+        path: spec.path.as_deref(),
+        skill: None,
+        nested: true,
+    };
+    let commit = resolve(fetcher, spec).await?;
+    let tarball = fetcher.tarball(&spec.owner, &spec.repo, &commit).await?;
+    let entries = read_all_skills(&tarball, &selector)?;
+    let mut staged = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match entry {
+            Ok(package) => {
+                let path = package.path.clone();
+                let name = package.name.clone();
+                match build_staged(spec, commit.clone(), package, None, false) {
+                    Ok(item) => staged.push(Ok(item)),
+                    Err(error) => staged.push(Err(SkillFailure { path, name, error })),
+                }
+            }
+            Err(failure) => staged.push(Err(failure)),
+        }
+    }
+    Ok(staged)
 }
 
 /// Fetch the newest commit of an installed skill, or `None` if it is already active.
