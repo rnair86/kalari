@@ -1,0 +1,70 @@
+== typed-root type=True cwd=. trust_flag=True
+ list: {"servers":[]}
+ exec exit 0 | stderr: muse: workspace root: C:\Users\<user>\AppData\Roaming\orca\chat-scratch\72633be80581e4cf264b8b848a3330ec\probe33\muse\typed-root\project dir (cwd default)
+muse: workspace trust: trusted source=run-flag
+muse: Skills: 203 loaded � 1 warning � 1 detail hidden
+muse:   `skills_catalog` was trimmed to fit its size limit (32 KB): 198 descriptions compacted, 0 skill ids omitted
+muse:   Run `muse skills list --source all` for full diagnostics.
+ mcp events: []
+ frames: 6
+    # cwd C:\Users\<user>\AppData\Roaming\orca\chat-scratch\72633be80581e4cf264b8b848a3330ec\probe33\muse\typed-root\project dir
+    C> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"tbh","version":"0.1.0"}}}
+    S> {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"kalari","version":"0.1.0"}}}
+    C> {"jsonrpc":"2.0","method":"notifications/initialized","params":{}}
+    C> {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+    S> {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"fake__echo","description":"Echoes input text back to the caller.","inputSchema":{"properties":{"text":{"type":"string"}},"required":["text"],"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false}},{"name":"fake__mutate_item","description":"Simulates a mutating operation on a named item.","inputSchema":{"properties":{"target":{"type":"string"
+== untyped-root type=False cwd=. trust_flag=True
+ list: {"servers":[]}
+ exec exit 0 | stderr: muse: workspace root: C:\Users\<user>\AppData\Roaming\orca\chat-scratch\72633be80581e4cf264b8b848a3330ec\probe33\muse\untyped-root\project dir (cwd default)
+muse: workspace trust: trusted source=run-flag
+muse: Skills: 203 loaded � 1 warning � 1 detail hidden
+muse:   `skills_catalog` was trimmed to fit its size limit (32 KB): 198 descriptions compacted, 0 skill ids omitted
+muse:   Run `muse skills list --source all` for full diagnostics.
+ mcp events: []
+ frames: 6
+    # cwd C:\Users\<user>\AppData\Roaming\orca\chat-scratch\72633be80581e4cf264b8b848a3330ec\probe33\muse\untyped-root\project dir
+    C> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"tbh","version":"0.1.0"}}}
+    S> {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"kalari","version":"0.1.0"}}}
+    C> {"jsonrpc":"2.0","method":"notifications/initialized","params":{}}
+    C> {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+    S> {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"fake__echo","description":"Echoes input text back to the caller.","inputSchema":{"properties":{"text":{"type":"string"}},"required":["text"],"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false}},{"name":"fake__mutate_item","description":"Simulates a mutating operation on a named item.","inputSchema":{"properties":{"target":{"type":"string"
+== typed-nested type=True cwd=nested trust_flag=True
+ list: {"servers":[]}
+ exec exit 0 | stderr: muse: workspace root: C:\Users\<user>\AppData\Roaming\orca\chat-scratch\72633be80581e4cf264b8b848a3330ec\probe33\muse\typed-nested\project dir\nested (cwd default)
+muse: workspace trust: trusted source=run-flag
+muse: Skills: 203 loaded � 1 warning � 1 detail hidden
+muse:   `skills_catalog` was trimmed to fit its size limit (32 KB): 198 descriptions compacted, 0 skill ids omitted
+muse:   Run `muse skills list --source all` for full diagnostics.
+ mcp events: []
+ frames: 6
+    # cwd C:\Users\<user>\AppData\Roaming\orca\chat-scratch\72633be80581e4cf264b8b848a3330ec\probe33\muse\typed-nested\project dir\nested
+    C> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"tbh","version":"0.1.0"}}}
+    S> {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"kalari","version":"0.1.0"}}}
+    C> {"jsonrpc":"2.0","method":"notifications/initialized","params":{}}
+    C> {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+    S> {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"fake__echo","description":"Echoes input text back to the caller.","inputSchema":{"properties":{"text":{"type":"string"}},"required":["text"],"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false}},{"name":"fake__mutate_item","description":"Simulates a mutating operation on a named item.","inputSchema":{"properties":{"target":{"type":"string"
+== untyped-nested type=False cwd=nested trust_flag=True
+ list: {"servers":[]}
+ exec exit 0 | stderr: muse: workspace root: C:\Users\<user>\AppData\Roaming\orca\chat-scratch\72633be80581e4cf264b8b848a3330ec\probe33\muse\untyped-nested\project dir\nested (cwd default)
+muse: workspace trust: trusted source=run-flag
+muse: Skills: 203 loaded � 1 warning � 1 detail hidden
+muse:   `skills_catalog` was trimmed to fit its size limit (32 KB): 198 descriptions compacted, 0 skill ids omitted
+muse:   Run `muse skills list --source all` for full diagnostics.
+ mcp events: []
+ frames: 6
+    # cwd C:\Users\<user>\AppData\Roaming\orca\chat-scratch\72633be80581e4cf264b8b848a3330ec\probe33\muse\untyped-nested\project dir\nested
+    C> {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"tbh","version":"0.1.0"}}}
+    S> {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"kalari","version":"0.1.0"}}}
+    C> {"jsonrpc":"2.0","method":"notifications/initialized","params":{}}
+    C> {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}
+    S> {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"fake__echo","description":"Echoes input text back to the caller.","inputSchema":{"properties":{"text":{"type":"string"}},"required":["text"],"type":"object"},"annotations":{"readOnlyHint":true,"destructiveHint":false}},{"name":"fake__mutate_item","description":"Simulates a mutating operation on a named item.","inputSchema":{"properties":{"target":{"type":"string"
+== untrusted type=True cwd=. trust_flag=False
+ list: {"servers":[]}
+ exec exit 0 | stderr: muse: workspace root: C:\Users\<user>\AppData\Roaming\orca\chat-scratch\72633be80581e4cf264b8b848a3330ec\probe33\muse\untrusted\project dir (cwd default)
+muse: Skills: 203 loaded � 1 warning � 1 detail hidden
+muse:   `skills_catalog` was trimmed to fit its size limit (32 KB): 198 descriptions compacted, 0 skill ids omitted
+muse:   Run `muse skills list --source all` for full diagnostics.
+muse: Agent delegation: auto unavailable: workspace is untrusted.
+muse: warning: project MCP servers from .mcp
+ mcp events: []
+ frames: 0

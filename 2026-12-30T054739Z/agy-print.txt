@@ -1,0 +1,17 @@
+== root-echo exit 0
+Called `fake__echo` on the `kalari` MCP server with `text: "hi"`.
+
+Result:
+```
+hi
+```
+== nested-echo exit 0
+Called `fake__echo` on the `kalari` MCP server with `text: "hi"`. It returned:
+
+`hi`
+== mutate-default exit 0
+agy: no output produced � a tool required the "mcp" permission that headless mode cannot prompt for, so it was auto-denied. Add an allow-rule under permissions.allow in settings.json (e.g. mcp(<server>/<tool>)). Alternatively, re-run with --dangerously-skip-permissions to auto-approve all tools.
+== mutate-skip-permissions exit 0
+```
+Encountered error in tool execution: multi round-trip: fulfilling input request "kalari_approval": elicitation result content does not match requested schema: validating root: required: missing properties: ["decision"]
+```

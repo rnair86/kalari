@@ -1,0 +1,6 @@
+== muse exec on-request: exit 0
+  client approval gate: OFF
+  model saw: {"offered": true, "outputs": ["hi", "tool failed: kalari: MCP `tools/call` failed with code -32600: ERR_APPROVAL_REQUIRED: 'fake__mutate_item' needs approval, but this client does not support form elicitation; ask the user to review its rule in config.toml, and do not change Kalari's config yourself"]}
+   C> {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fake__echo","arguments":{"text":"hi"},"_meta":{"callId":"call0","idempotencyKey":"tool:call0","taskId":"01a2c582-43fc-7ee0-ba03-3abcfcabff1d","traceparent":"00-01a2c58241b375339ce90426537278c9-431059a344e36104-01"}}}
+   C> {"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"fake__mutate_item","arguments":{"target":"x"},"_meta":{"callId":"call1","idempotencyKey":"tool:call1","taskId":"01a2c582-45d3-7230-bbc0-ffa340a1dd7a","traceparent":"00-01a2c58241b375339ce90426537278c9-43105aa344e362b7-01"}}}
+   S> {"jsonrpc":"2.0","id":4,"error":{"code":-32600,"message":"ERR_APPROVAL_REQUIRED: 'fake__mutate_item' needs approval, but this client does not support form elicitation; ask the user to review its rule in config.toml, and do not change Kalari's config yourself","data":{"code":"ERR_APPROVAL_REQUIRED

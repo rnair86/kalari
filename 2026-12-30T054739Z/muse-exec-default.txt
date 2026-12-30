@@ -1,0 +1,3 @@
+== muse exec on-request: exit 0
+  model saw: {"offered": true, "outputs": ["hi", "tool denied: this action needs approval, but no one is available to answer it in this headless run. To run it, allow it with a permission rule or profile, or use an interactive session."]}
+   C> {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"fake__echo","arguments":{"text":"hi"},"_meta":{"callId":"call0","idempotencyKey":"tool:call0","taskId":"01a2c57e-916d-7e73-a08a-18ebef5c61dc","traceparent":"00-01a2c57e8f2b7271955a44ca22132c69-c9b20c3684ddaaab-01"}}}

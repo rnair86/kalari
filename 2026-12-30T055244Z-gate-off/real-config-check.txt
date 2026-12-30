@@ -1,0 +1,2 @@
+$ rg -c probe33 ~/.codex/config.toml ~/.config/muse/settings.json ~/.config/muse/trust.json ~/.gemini/config ~/.gemini/antigravity-cli/settings.json
+exit 1 (1 = no match in any file)

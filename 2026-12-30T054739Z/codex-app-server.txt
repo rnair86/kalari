@@ -1,0 +1,21 @@
+== trusted trusted=True cwd=.
+ servers: {'kalari': ['fake__echo', 'fake__mutate_item', 'load_skill']}
+ call fake__echo: {"content": [{"type": "text", "text": "hi"}]}
+  elicitation: {"threadId": "01a2c57d-6c29-7973-9007-accbe89d7784", "turnId": null, "serverName": "kalari", "environmentId": null, "mode": "form", "_meta": null, "message": "Kalari approval required\nServer: fake\nTool: mutate_item\nArguments: {}\nChoose 'approve' to run this tool or 'deny' to block it.", "requestedSchema": {"type": "object", "properties": {"decision": {"type": "string", "title": "Decision", "description": "Select 'approve' to run the tool, or 'deny' to block it.", "enum": ["approve", "deny"]}}, "required": ["decision"]}}
+  reply: {'action': 'accept', 'content': {'decision': 'approve'}}
+ call fake__mutate_item: {"content": [{"type": "text", "text": "mutated:"}]}
+  elicitation: {"threadId": "01a2c57d-6c29-7973-9007-accbe89d7784", "turnId": null, "serverName": "kalari", "environmentId": null, "mode": "form", "_meta": null, "message": "Kalari approval required\nServer: fake\nTool: mutate_item\nArguments: {}\nChoose 'approve' to run this tool or 'deny' to block it.", "requestedSchema": {"type": "object", "properties": {"decision": {"type": "string", "title": "Decision", "description": "Select 'approve' to run the tool, or 'deny' to block it.", "enum": ["approve", "deny"]}}, "required": ["decision"]}}
+  reply: {'action': 'accept', 'content': {'decision': 'deny'}}
+ call fake__mutate_item: {"code": -32600, "data": {"code": "ERR_APPROVAL_REQUIRED"}, "message": "ERR_APPROVAL_REQUIRED: 'fake__mutate_item' approval denied: approval requires explicit decision == \"approve\""}
+  elicitation: {"threadId": "01a2c57d-6c29-7973-9007-accbe89d7784", "turnId": null, "serverName": "kalari", "environmentId": null, "mode": "form", "_meta": null, "message": "Kalari approval required\nServer: fake\nTool: mutate_item\nArguments: {}\nChoose 'approve' to run this tool or 'deny' to block it.", "requestedSchema": {"type": "object", "properties": {"decision": {"type": "string", "title": "Decision", "description": "Select 'approve' to run the tool, or 'deny' to block it.", "enum": ["approve", "deny"]}}, "required": ["decision"]}}
+  reply: {'action': 'decline'}
+ call fake__mutate_item: {"code": -32600, "data": {"code": "ERR_APPROVAL_REQUIRED"}, "message": "ERR_APPROVAL_REQUIRED: 'fake__mutate_item' approval denied: approval was not accepted"}
+  elicitation: {"threadId": "01a2c57d-6c29-7973-9007-accbe89d7784", "turnId": null, "serverName": "kalari", "environmentId": null, "mode": "form", "_meta": null, "message": "Kalari approval required\nServer: fake\nTool: mutate_item\nArguments: {}\nChoose 'approve' to run this tool or 'deny' to block it.", "requestedSchema": {"type": "object", "properties": {"decision": {"type": "string", "title": "Decision", "description": "Select 'approve' to run the tool, or 'deny' to block it.", "enum": ["approve", "deny"]}}, "required": ["decision"]}}
+  reply: {'action': 'cancel'}
+ call fake__mutate_item: {"code": -32600, "data": {"code": "ERR_APPROVAL_REQUIRED"}, "message": "ERR_APPROVAL_REQUIRED: 'fake__mutate_item' approval denied: approval was not accepted"}
+== untrusted trusted=False cwd=.
+ servers: {}
+ call fake__echo: {"code": -32603, "message": "unknown MCP server 'kalari'"}
+== nested trusted=True cwd=nested
+ servers: {'kalari': ['fake__echo', 'fake__mutate_item', 'load_skill']}
+ call fake__echo: {"content": [{"type": "text", "text": "hi"}]}
