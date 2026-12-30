@@ -1,0 +1,40 @@
+=== kalari add --help ===
+Review and add an MCP server or a skill
+
+Usage: kalari.exe add [OPTIONS] <SOURCE>
+
+Arguments:
+  <SOURCE>  Server JSON or its file path; or a skill as `owner/repo`, a GitHub URL, or an `npx skills add` command (parsed, never run)
+
+Options:
+      --as <ALIAS>     Name to add the server under
+      --skill <SKILL>  Skill to install from a repository that holds several
+      --all            Install every matching skill in a repository (up to 500 per run)
+      --yes            Accept the command and proposed rules without asking
+      --db <DB>        Path to the Kalari SQLite database (overrides KALARI_DB_PATH and OS default)
+  -h, --help           Print help
+exit=0
+
+=== kalari add anthropics/skills --all --skill pdf ===
+error: the argument '--all' cannot be used with '--skill <SKILL>'
+
+Usage: kalari.exe add --all <SOURCE>
+
+For more information, try '--help'.
+exit=2
+
+=== kalari add anthropics/skills --all --as foo ===
+error: the argument '--all' cannot be used with '--as <ALIAS>'
+
+Usage: kalari.exe add --all <SOURCE>
+
+For more information, try '--help'.
+exit=2
+
+=== kalari add servers.json --all ===
+kalari add: --all applies only to skill sources
+exit=1
+
+=== kalari add "npx skills add anthropics/skills --skill pdf" --all ===
+kalari add: --all cannot be combined with --skill
+exit=1

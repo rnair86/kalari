@@ -1,0 +1,20 @@
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.86s
+     Running tests\skill_cli.rs (.worktrees\28-add-all-skills\target\debug\build\kalari-cli/2382d2989322462e\out\skill_cli-2382d2989322462e.exe)
+
+running 13 tests
+test tells_skill_sources_apart_from_server_input ... ok
+test add_all_rejects_skill_and_alias_combinations ... ok
+test no_server_may_take_the_built_in_name ... ok
+test add_all_fails_duplicate_name_without_overwriting_first ... ok
+test add_all_declining_one_skips_it_and_offers_the_rest ... ok
+test add_all_continues_past_invalid_skill_and_returns_err ... ok
+test add_all_respects_tree_folder_url ... ok
+test add_without_all_fails_and_names_all ... ok
+test add_all_reports_collision_from_different_source_repo ... ok
+test add_all_yes_installs_all_at_same_commit_from_one_download ... ok
+test add_all_skips_already_installed_skills ... ok
+test declining_one_update_still_offers_the_rest ... ok
+test add_review_update_rollback_remove ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+

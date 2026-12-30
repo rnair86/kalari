@@ -1,0 +1,22 @@
+   Compiling kalari-skills v0.1.0 (D:\Projects\Kalari\.worktrees\28-add-all-skills\crates\kalari-skills)
+    Finished `test` profile [optimized + debuginfo] target(s) in 9.62s
+     Running tests\skill_lifecycle.rs (.worktrees\28-add-all-skills\target\debug\build\kalari-skills/fdded4eadc120a90\out\skill_lifecycle-fdded4eadc120a90.exe)
+
+running 14 tests
+test parses_supported_sources ... ok
+test rejects_anything_else ... ok
+test pins_only_a_full_commit_sha ... ok
+test rejects_folders_that_merge_on_case_insensitive_disks ... ok
+test reads_the_selected_skill_folder_only ... ok
+test stage_install_all_resolves_and_downloads_once ... ok
+test rejects_very_long_or_deep_paths ... ok
+test update_diffs_never_hide_changes ... ok
+test reads_all_matching_skills_and_isolates_invalid_ones ... ok
+test rejects_hostile_archives ... ok
+test an_oversized_neighbour_does_not_block_another_skill ... ok
+test stores_identical_content_once_under_its_digest ... ok
+test install_update_and_rollback_move_the_active_version ... ok
+test limits_the_number_and_total_size_of_files ... ok
+
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
