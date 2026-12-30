@@ -215,7 +215,9 @@ async fn run_add_all_skills(
                     .source_repo
                     .split_once('#')
                     .map_or(staged.skill.source_repo.as_str(), |(repo, _)| repo);
-                if existing_repo == new_repo && existing.source_path == staged.skill.source_path {
+                if existing_repo.eq_ignore_ascii_case(new_repo)
+                    && existing.source_path == staged.skill.source_path
+                {
                     say(output, &format!("skipped '{name}' (already installed)"))?;
                     skipped.push(name);
                 } else {

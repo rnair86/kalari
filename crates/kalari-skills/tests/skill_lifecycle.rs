@@ -394,14 +394,24 @@ fn reads_all_matching_skills_and_isolates_invalid_ones() {
     assert_eq!(ok_names, ["pdf", "docx"]);
     assert_eq!(err_names, ["bad"]);
 
-    // When a root SKILL.md exists alongside subfolders, keep only the root skill.
+    // When a root SKILL.md exists alongside subfolders, --all installs every
+    // skill with each file assigned to its nearest skill folder.
     let with_root = tarball(&[
         Entry::file("SKILL.md", "---\nname: root\n---\nRoot\n"),
+        Entry::file("root.md", "Root file\n"),
         Entry::file("skills/pdf/SKILL.md", PDF),
     ]);
     let root_results = read_all_skills(&with_root, &any()).unwrap();
-    assert_eq!(root_results.len(), 1);
-    assert_eq!(root_results[0].as_ref().unwrap().name, "root");
+    assert_eq!(root_results.len(), 2);
+    let root_pkg = root_results[0].as_ref().unwrap();
+    let pdf_pkg = root_results[1].as_ref().unwrap();
+    assert_eq!(root_pkg.name, "root");
+    assert_eq!(
+        root_pkg.files.keys().collect::<Vec<_>>(),
+        ["SKILL.md", "root.md"]
+    );
+    assert_eq!(pdf_pkg.name, "pdf");
+    assert_eq!(pdf_pkg.files.keys().collect::<Vec<_>>(), ["SKILL.md"]);
 
     // Nested non-root skills are staged independently, with each file assigned
     // to its nearest matching skill folder.
@@ -455,7 +465,7 @@ fn reads_all_matching_skills_and_isolates_invalid_ones() {
     assert!(p_results[2].is_err());
 
     // Targeting the parent folder directly still returns nested skills for --all,
-    // and single-skill reading produces identical parent files.
+    // while single-skill reading keeps full-subtree reads unchanged.
     let target_parent = Selector {
         path: Some("skills/a"),
         nested: true,
@@ -464,7 +474,10 @@ fn reads_all_matching_skills_and_isolates_invalid_ones() {
     let targeted = read_all_skills(&nested, &target_parent).unwrap();
     assert_eq!(targeted.len(), 2);
     let single_parent = read_skill(&nested, &target_parent).unwrap();
-    assert_eq!(single_parent.files, targeted[0].as_ref().unwrap().files);
+    assert_eq!(
+        single_parent.files.keys().collect::<Vec<_>>(),
+        ["SKILL.md", "b/SKILL.md", "b/extra.md", "readme.md"]
+    );
 
     // Empty match is an error.
     let none = read_all_skills(

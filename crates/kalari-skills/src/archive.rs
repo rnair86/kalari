@@ -70,14 +70,8 @@ fn read_skill_within(
     selector: &Selector<'_>,
     max_bytes: u64,
 ) -> Result<SkillPackage, SkillError> {
-    let all_found = find_skills(tarball, max_bytes)?;
-    let skill_folders: HashMap<String, usize> = all_found
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (f.path.clone(), i))
-        .collect();
-    let found = select(all_found, selector)?;
-    let files = read_folder(tarball, &found.path, &skill_folders, max_bytes)?;
+    let found = select(find_skills(tarball, max_bytes)?, selector)?;
+    let files = read_folder(tarball, &found.path, max_bytes)?;
     Ok(SkillPackage {
         path: found.path,
         name: found.name,
@@ -91,7 +85,7 @@ fn read_all_skills_within(
     selector: &Selector<'_>,
     max_bytes: u64,
 ) -> Result<Vec<Result<SkillPackage, SkillFailure>>, SkillError> {
-    let (found, available) = filter_batch(find_skills(tarball, max_bytes)?, selector);
+    let (found, available) = filter_by_path(find_skills(tarball, max_bytes)?, selector);
     if found.is_empty() {
         return Err(missing_skill_error(&available));
     }
@@ -283,14 +277,6 @@ fn filter_by_path(mut found: Vec<Found>, selector: &Selector<'_>) -> (Vec<Found>
     (found, available)
 }
 
-fn filter_batch(found: Vec<Found>, selector: &Selector<'_>) -> (Vec<Found>, String) {
-    let (mut found, available) = filter_by_path(found, selector);
-    if selector.path.is_none() && found.len() > 1 && found.iter().any(|f| f.path.is_empty()) {
-        found.retain(|f| f.path.is_empty());
-    }
-    (found, available)
-}
-
 fn filter_skills(found: Vec<Found>, selector: &Selector<'_>) -> (Vec<Found>, String) {
     let (mut found, available) = filter_by_path(found, selector);
     if selector.skill.is_none()
@@ -404,19 +390,19 @@ impl FolderState {
 fn read_folder(
     tarball: &[u8],
     folder: &str,
-    skill_folders: &HashMap<String, usize>,
     max_bytes: u64,
 ) -> Result<BTreeMap<String, Vec<u8>>, SkillError> {
-    let target_idx = skill_folders.get(folder).copied();
     let mut state = FolderState::new();
     walk(tarball, max_bytes, |path, entry| {
-        let Some((idx, relative)) = nearest_skill_folder(path, skill_folders) else {
-            return Ok(());
+        let relative = if folder.is_empty() {
+            path
+        } else {
+            match path.strip_prefix(folder).and_then(|r| r.strip_prefix('/')) {
+                Some(relative) => relative,
+                None => return Ok(()),
+            }
         };
-        if Some(idx) == target_idx {
-            state.insert(relative, entry)?;
-        }
-        Ok(())
+        state.insert(relative, entry)
     })?;
     Ok(state.files)
 }

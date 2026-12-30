@@ -344,7 +344,7 @@ async fn add_all_skips_already_installed_skills() {
     let second_repo = MultiFakeRepo::new('b', multi_entries());
     let mut output = Vec::new();
     let install_all = AddSkillRequest {
-        source: "https://github.com/anthropics/skills/tree/main/skills",
+        source: "https://github.com/Anthropics/skills/tree/main/skills",
         alias: None,
         skill: None,
         all: true,
