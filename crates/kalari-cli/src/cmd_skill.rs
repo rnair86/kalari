@@ -206,9 +206,16 @@ async fn run_add_all_skills(
         }
         match db.get_skill(&name) {
             Ok(Some(existing)) => {
-                if existing.source_repo == staged.skill.source_repo
-                    && existing.source_path == staged.skill.source_path
-                {
+                let existing_repo = existing
+                    .source_repo
+                    .split_once('#')
+                    .map_or(existing.source_repo.as_str(), |(repo, _)| repo);
+                let new_repo = staged
+                    .skill
+                    .source_repo
+                    .split_once('#')
+                    .map_or(staged.skill.source_repo.as_str(), |(repo, _)| repo);
+                if existing_repo == new_repo && existing.source_path == staged.skill.source_path {
                     say(output, &format!("skipped '{name}' (already installed)"))?;
                     skipped.push(name);
                 } else {

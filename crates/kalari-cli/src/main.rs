@@ -45,7 +45,7 @@ enum Commands {
         #[arg(long)]
         skill: Option<String>,
 
-        /// Install every matching skill in a repository.
+        /// Install every matching skill in a repository (up to 500 per run).
         #[arg(long, conflicts_with_all = ["skill", "alias"])]
         all: bool,
 

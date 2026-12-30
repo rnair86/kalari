@@ -70,8 +70,14 @@ fn read_skill_within(
     selector: &Selector<'_>,
     max_bytes: u64,
 ) -> Result<SkillPackage, SkillError> {
-    let found = select(find_skills(tarball, max_bytes)?, selector)?;
-    let files = read_folder(tarball, &found.path, max_bytes)?;
+    let all_found = find_skills(tarball, max_bytes)?;
+    let skill_folders: HashMap<String, usize> = all_found
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.path.clone(), i))
+        .collect();
+    let found = select(all_found, selector)?;
+    let files = read_folder(tarball, &found.path, &skill_folders, max_bytes)?;
     Ok(SkillPackage {
         path: found.path,
         name: found.name,
@@ -85,13 +91,13 @@ fn read_all_skills_within(
     selector: &Selector<'_>,
     max_bytes: u64,
 ) -> Result<Vec<Result<SkillPackage, SkillFailure>>, SkillError> {
-    let (found, available) = filter_skills(find_skills(tarball, max_bytes)?, selector);
+    let (found, available) = filter_batch(find_skills(tarball, max_bytes)?, selector);
     if found.is_empty() {
         return Err(missing_skill_error(&available));
     }
     if found.len() > MAX_BATCH_SKILLS {
         return Err(SkillError::Unsafe(format!(
-            "the repository has too many skills ({} > {MAX_BATCH_SKILLS})",
+            "the repository has too many skills ({} > {MAX_BATCH_SKILLS}); narrow with a /tree/<ref>/<folder> URL",
             found.len()
         )));
     }
@@ -101,8 +107,9 @@ fn read_all_skills_within(
         *path_counts.entry(skill.path.clone()).or_insert(0) += 1;
     }
 
-    // Index unique skill folders by path so each entry routes to its nearest
-    // matching skill in O(depth) time without duplicating files across packages.
+    // Index every matched skill folder (including duplicate/rejected ones) so
+    // files route to their nearest skill boundary in O(depth) time and a failed
+    // child never leaks into its parent.
     let mut index: HashMap<String, usize> = HashMap::with_capacity(found.len());
     let mut states: Vec<FolderState> = Vec::with_capacity(found.len());
     for (idx, skill) in found.iter().enumerate() {
@@ -112,28 +119,19 @@ fn read_all_skills_within(
                 "skill folder '{}' appears more than once",
                 skill.path.escape_default()
             )));
-        } else {
-            index.insert(skill.path.clone(), idx);
         }
+        index.entry(skill.path.clone()).or_insert(idx);
         states.push(state);
     }
 
     walk(tarball, max_bytes, |path, entry| {
-        let Some((idx, folder)) = nearest_skill_folder(path, &index) else {
+        let Some((idx, relative)) = nearest_skill_folder(path, &index) else {
             return Ok(());
         };
         let state = &mut states[idx];
         if state.error.is_some() {
             return Ok(());
         }
-        let relative = if folder.is_empty() {
-            path
-        } else {
-            match path.strip_prefix(folder).and_then(|r| r.strip_prefix('/')) {
-                Some(relative) => relative,
-                None => return Ok(()),
-            }
-        };
         if let Err(err) = state.insert(relative, entry) {
             state.error = Some(err);
             state.files.clear();
@@ -160,6 +158,7 @@ fn read_all_skills_within(
         .collect())
 }
 
+/// Return `(index, relative_path)` for the nearest skill folder containing `path`.
 fn nearest_skill_folder<'a>(
     path: &'a str,
     index: &HashMap<String, usize>,
@@ -167,11 +166,12 @@ fn nearest_skill_folder<'a>(
     let mut dir = path;
     while let Some((parent, _)) = dir.rsplit_once('/') {
         if let Some(&idx) = index.get(parent) {
-            return Some((idx, parent));
+            let relative = &path[parent.len() + 1..];
+            return Some((idx, relative));
         }
         dir = parent;
     }
-    index.get("").map(|&idx| (idx, ""))
+    index.get("").map(|&idx| (idx, path))
 }
 
 /// Run `visit` for every entry with its path below the archive's top folder.
@@ -265,7 +265,7 @@ fn folder_name(folder: &str) -> &str {
     folder.rsplit('/').next().unwrap_or(folder)
 }
 
-fn filter_skills(mut found: Vec<Found>, selector: &Selector<'_>) -> (Vec<Found>, String) {
+fn filter_by_path(mut found: Vec<Found>, selector: &Selector<'_>) -> (Vec<Found>, String) {
     let available = found
         .iter()
         .map(|f| f.name.escape_default().to_string())
@@ -280,6 +280,19 @@ fn filter_skills(mut found: Vec<Found>, selector: &Selector<'_>) -> (Vec<Found>,
                         .is_some_and(|rest| rest.starts_with('/')))
         });
     }
+    (found, available)
+}
+
+fn filter_batch(found: Vec<Found>, selector: &Selector<'_>) -> (Vec<Found>, String) {
+    let (mut found, available) = filter_by_path(found, selector);
+    if selector.path.is_none() && found.len() > 1 && found.iter().any(|f| f.path.is_empty()) {
+        found.retain(|f| f.path.is_empty());
+    }
+    (found, available)
+}
+
+fn filter_skills(found: Vec<Found>, selector: &Selector<'_>) -> (Vec<Found>, String) {
+    let (mut found, available) = filter_by_path(found, selector);
     if selector.skill.is_none()
         && let Some(path) = selector.path
         && found.iter().any(|f| f.path == path)
@@ -391,19 +404,19 @@ impl FolderState {
 fn read_folder(
     tarball: &[u8],
     folder: &str,
+    skill_folders: &HashMap<String, usize>,
     max_bytes: u64,
 ) -> Result<BTreeMap<String, Vec<u8>>, SkillError> {
+    let target_idx = skill_folders.get(folder).copied();
     let mut state = FolderState::new();
     walk(tarball, max_bytes, |path, entry| {
-        let relative = if folder.is_empty() {
-            path
-        } else {
-            match path.strip_prefix(folder).and_then(|r| r.strip_prefix('/')) {
-                Some(relative) => relative,
-                None => return Ok(()),
-            }
+        let Some((idx, relative)) = nearest_skill_folder(path, skill_folders) else {
+            return Ok(());
         };
-        state.insert(relative, entry)
+        if Some(idx) == target_idx {
+            state.insert(relative, entry)?;
+        }
+        Ok(())
     })?;
     Ok(state.files)
 }

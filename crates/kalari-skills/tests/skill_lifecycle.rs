@@ -436,6 +436,36 @@ fn reads_all_matching_skills_and_isolates_invalid_ones() {
     assert!(dup_results[0].is_err());
     assert!(dup_results[1].is_err());
 
+    // A duplicate child folder does not leak into its valid parent.
+    let parent_with_dup_child = tarball(&[
+        Entry::file("skills/a/SKILL.md", "---\nname: parent\n---\nParent\n"),
+        Entry::file("skills/a/readme.md", "Parent file\n"),
+        Entry::file("skills/a/b/SKILL.md", "---\nname: one\n---\nOne\n"),
+        Entry::file("skills/a/b/SKILL.md", "---\nname: two\n---\nTwo\n"),
+    ]);
+    let p_results = read_all_skills(&parent_with_dup_child, &scoped).unwrap();
+    assert_eq!(p_results.len(), 3);
+    let p_ok = p_results[0].as_ref().unwrap();
+    assert_eq!(p_ok.name, "parent");
+    assert_eq!(
+        p_ok.files.keys().collect::<Vec<_>>(),
+        ["SKILL.md", "readme.md"]
+    );
+    assert!(p_results[1].is_err());
+    assert!(p_results[2].is_err());
+
+    // Targeting the parent folder directly still returns nested skills for --all,
+    // and single-skill reading produces identical parent files.
+    let target_parent = Selector {
+        path: Some("skills/a"),
+        nested: true,
+        skill: None,
+    };
+    let targeted = read_all_skills(&nested, &target_parent).unwrap();
+    assert_eq!(targeted.len(), 2);
+    let single_parent = read_skill(&nested, &target_parent).unwrap();
+    assert_eq!(single_parent.files, targeted[0].as_ref().unwrap().files);
+
     // Empty match is an error.
     let none = read_all_skills(
         &archive,
