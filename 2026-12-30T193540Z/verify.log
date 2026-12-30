@@ -1,0 +1,128 @@
+
+=== AC1 fresh profile
+$ kalari connect claude-code --project . --yes
+Connect claude-code: <fixture>\project\.mcp.json
+--- existing servers (secrets scrubbed)
+  (none)
++++ proposed
++ kalari: {
+  "args": [
+    "serve",
+    "--project",
+    "<fixture>\\project",
+    "--db",
+    "<fixture>\\home\\.kalari\\kalari.db"
+  ],
+  "command": "<worktree>\\target\\debug\\kalari.exe",
+  "type": "stdio"
+}
+Connected claude-code: <fixture>\project\.mcp.json now starts 'kalari serve --project <fixture>\project'.
+exit=0
+PASS catalog created in home/.kalari
+PASS no legacy directory created
+$ kalari history
+No activity history recorded yet.
+exit=0
+PASS next command reuses it
+
+=== Legacy-only profile keeps its installation
+$ kalari connect claude-code --project . --yes --db <fixture>\data\kalari\kalari.db
+Connect claude-code: <fixture>\project\.mcp.json
+--- existing servers (secrets scrubbed)
+  (none)
++++ proposed
++ kalari: {
+  "args": [
+    "serve",
+    "--project",
+    "<fixture>\\project",
+    "--db",
+    "<fixture>\\data\\kalari\\kalari.db"
+  ],
+  "command": "<worktree>\\target\\debug\\kalari.exe",
+  "type": "stdio"
+}
+Connected claude-code: <fixture>\project\.mcp.json now starts 'kalari serve --project <fixture>\project'.
+exit=0
+$ kalari doctor --project .
+Keychain: ok
+config.toml: ok
+Bypass check: ok
+exit=0
+PASS doctor trusts the managed legacy entry
+$ kalari skill list
+No skills installed.
+exit=0
+PASS legacy used, no home catalog
+
+=== AC2 two installations
+$ kalari connect claude-code --project . --yes --db <fixture>\data\kalari\kalari.db
+Connect claude-code: <fixture>\project\.mcp.json
+--- existing servers (secrets scrubbed)
+  (none)
++++ proposed
++ kalari: {
+  "args": [
+    "serve",
+    "--project",
+    "<fixture>\\project",
+    "--db",
+    "<fixture>\\data\\kalari\\kalari.db"
+  ],
+  "command": "<worktree>\\target\\debug\\kalari.exe",
+  "type": "stdio"
+}
+Connected claude-code: <fixture>\project\.mcp.json now starts 'kalari serve --project <fixture>\project'.
+exit=0
+$ kalari skill list
+kalari skill: cannot choose a Kalari database: both '<fixture>\home\.kalari\kalari.db' and '<fixture>\data\kalari\kalari.db' exist; pass --db <path> or set KALARI_DB_PATH to choose one
+exit=1
+PASS refused with both paths and --db advice
+
+=== AC2 partial legacy state
+$ kalari connect claude-code --project . --yes
+kalari connect: cannot choose a Kalari database: '<fixture>\data\kalari' contains config.toml but no kalari.db; pass --db <path> or set KALARI_DB_PATH to choose one
+exit=1
+PASS refused
+PASS nothing created
+
+=== AC2 unreadable legacy root (ACL deny)
+$ kalari skill list
+kalari skill: cannot choose a Kalari database: cannot inspect '<fixture>\data\kalari\kalari.db': Access is denied. (os error 5); pass --db <path> or set KALARI_DB_PATH to choose one
+exit=1
+PASS refused, no home catalog
+
+=== AC2 unresolved home
+kalari skill: cannot choose a Kalari database: USERPROFILE is not set to an absolute path; pass --db <path> or set KALARI_DB_PATH to choose one
+PASS refused naming USERPROFILE
+
+=== AC3 overrides beat legacy
+$ kalari connect claude-code --project . --yes --db <fixture>\data\kalari\kalari.db
+Connect claude-code: <fixture>\project\.mcp.json
+--- existing servers (secrets scrubbed)
+  (none)
++++ proposed
++ kalari: {
+  "args": [
+    "serve",
+    "--project",
+    "<fixture>\\project",
+    "--db",
+    "<fixture>\\data\\kalari\\kalari.db"
+  ],
+  "command": "<worktree>\\target\\debug\\kalari.exe",
+  "type": "stdio"
+}
+Connected claude-code: <fixture>\project\.mcp.json now starts 'kalari serve --project <fixture>\project'.
+exit=0
+$ kalari skill list --db <fixture>\flag\kalari.db
+No skills installed.
+exit=0
+PASS --db used
+$ kalari skill list
+No skills installed.
+exit=0
+PASS KALARI_DB_PATH used
+PASS legacy files byte-identical, no home catalog
+
+failures=0
