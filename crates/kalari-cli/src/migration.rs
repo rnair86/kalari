@@ -1,15 +1,22 @@
-//! `kalari migrate-data --dry-run`: preview moving a legacy installation to
-//! `~/.kalari`. Nothing here writes, locks, launches or reads the keychain.
+//! `kalari migrate-data`: move a legacy installation to `~/.kalari`.
+//!
+//! The preview never writes, locks, launches or reads the keychain. Moving
+//! stops after locking both installations, since copying is not built yet.
 
 use crate::adapters::{
-    BypassContext, LOCK_FILE, ManagedTarget, RouteInventory, SIDECAR_FILE, TargetStatus,
-    inspect_routes, locations_match, resolve_location, say, sidecar_path,
+    BypassContext, ManagedTarget, RouteInventory, SIDECAR_FILE, TargetStatus, inspect_routes,
+    locations_match, resolve_location, say, sidecar_path,
 };
 use crate::cmd_review::escape_control_chars;
-use crate::paths::{entry_metadata, has_installation, home_db_path, legacy_db_path, non_empty_var};
+use crate::paths::{
+    create_parent_dir, entry_metadata, has_installation, home_db_path, legacy_db_path,
+    non_empty_var,
+};
 use kalari_core::sha256_hex;
 use kalari_skills::store::SkillStore;
-use kalari_storage::{CatalogInventory, ConfigSource, inspect_catalog};
+use kalari_storage::{
+    CatalogInventory, ConfigSource, LEASE_FILE, LOCK_FILE, MigrationLease, inspect_catalog,
+};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -63,8 +70,36 @@ impl MigrationPlan {
 
 /// Print the plan, failing when anything blocks the move.
 pub fn run_preview(request: &PreviewRequest<'_>, output: &mut dyn Write) -> Result<(), String> {
-    let plan = plan_migration(request).map_err(|err| one_line(&escape_control_chars(&err)))?;
+    let plan = plan_migration(request).map_err(|err| printable(&err))?;
     report_plan(&plan, output)?;
+    require_unblocked(&plan)
+}
+
+/// Take exclusive use of both installations, as moving one requires, then stop.
+pub fn run_migration(request: &PreviewRequest<'_>) -> Result<(), String> {
+    let plan = plan_migration(request).map_err(|err| printable(&err))?;
+    require_unblocked(&plan).map_err(|err| format!("{err}; pass --dry-run to list them"))?;
+    create_parent_dir(plan.destination.clone())
+        .and_then(|_| lock_plan(request, &plan))
+        .map_err(|err| printable(&err))?;
+    Err("this release cannot move data yet, and nothing was moved; pass --dry-run to preview the move".to_string())
+}
+
+/// Lock both folders of `plan`, then check that it still describes them. The
+/// destination folder must exist.
+pub fn lock_plan(
+    request: &PreviewRequest<'_>,
+    plan: &MigrationPlan,
+) -> Result<MigrationLease, String> {
+    let lease =
+        MigrationLease::acquire(&plan.source, &plan.destination).map_err(|err| err.to_string())?;
+    if plan_migration(request)? != *plan {
+        return Err("the installation changed while preparing to move it; retry".to_string());
+    }
+    Ok(lease)
+}
+
+fn require_unblocked(plan: &MigrationPlan) -> Result<(), String> {
     match plan.blocker_count() {
         0 => Ok(()),
         count => Err(format!(
@@ -74,6 +109,10 @@ pub fn run_preview(request: &PreviewRequest<'_>, output: &mut dyn Write) -> Resu
     }
 }
 
+fn printable(err: &str) -> String {
+    one_line(&escape_control_chars(err))
+}
+
 /// Paths and keys come from editable files, so they must not forge lines.
 fn one_line(text: &str) -> String {
     text.replace('\n', "\\n")
@@ -81,7 +120,7 @@ fn one_line(text: &str) -> String {
 
 /// Inventory a legacy installation. An error means the source or destination
 /// is unusable; problems inside a usable source are blockers in the plan.
-fn plan_migration(request: &PreviewRequest<'_>) -> Result<MigrationPlan, String> {
+pub fn plan_migration(request: &PreviewRequest<'_>) -> Result<MigrationPlan, String> {
     let source = select_source(request.from.as_deref())?;
     let destination = home_db_path()?;
     let (source, destination) = resolve_roots(&source, &destination)?;
@@ -240,8 +279,8 @@ fn require_unused(root: &Path) -> Result<(), String> {
     }
     for entry in std::fs::read_dir(root).map_err(inspect_error)? {
         let entry = entry.map_err(inspect_error)?;
-        // Refused commands can leave a lock behind, and it holds no data.
-        if entry.file_name() != LOCK_FILE {
+        // Refused commands can leave these behind, and they hold no data.
+        if entry.file_name() != LOCK_FILE && entry.file_name() != LEASE_FILE {
             return Err(format!(
                 "the destination is already in use: '{}' exists",
                 entry.path().display()

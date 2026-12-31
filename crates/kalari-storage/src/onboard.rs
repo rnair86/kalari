@@ -2,7 +2,7 @@
 
 use crate::config::parse;
 use crate::db::{Database, map_sqlite_err, now_unix_secs};
-use crate::lock::{AdvisoryLock, write_atomic};
+use crate::lock::{AdvisoryLock, LOCK_FILE, write_atomic};
 use kalari_core::{
     Config, KalariError, Result, Rule, ServerLaunchSpec, ServerName, ToolDefinition,
     launch_command_hash,
@@ -43,7 +43,7 @@ pub fn add_server<G>(
     server: &NewServer<'_>,
     before_save: impl FnOnce() -> Result<G>,
 ) -> Result<G> {
-    let _lock = AdvisoryLock::acquire(config_path.with_file_name("kalari.lock"))?;
+    let _lock = AdvisoryLock::acquire(config_path.with_file_name(LOCK_FILE))?;
     if server_exists(db, config_path, server.name)? {
         return Err(KalariError::Storage(format!(
             "server '{}' already exists",

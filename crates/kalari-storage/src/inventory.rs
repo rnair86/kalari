@@ -199,7 +199,7 @@ mod tests {
         let path = dir.path().join("odd name %41#.db");
         drop(seed(&path));
         let before = snapshot(dir.path());
-        assert_eq!(before.len(), 1);
+        assert!(!beside(&path, "-wal").exists() && !beside(&path, "-shm").exists());
 
         assert_eq!(inspect_catalog(&path).unwrap(), expected());
         assert_eq!(snapshot(dir.path()), before);
@@ -211,7 +211,7 @@ mod tests {
         let path = dir.path().join("kalari.db");
         let session = seed(&path);
         let before = names(dir.path());
-        assert_eq!(before.len(), 3, "{before:?}");
+        assert!(beside(&path, "-wal").exists() && beside(&path, "-shm").exists());
 
         assert_eq!(inspect_catalog(&path).unwrap(), expected());
         assert_eq!(names(dir.path()), before);

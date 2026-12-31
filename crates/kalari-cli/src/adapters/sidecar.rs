@@ -11,9 +11,6 @@ use std::path::{Path, PathBuf};
 /// File holding the sidecar state beside `kalari.db`.
 pub const SIDECAR_FILE: &str = "managed-configs.json";
 
-/// Lock file guarding `config.toml` and `managed-configs.json` writes.
-pub const LOCK_FILE: &str = "kalari.lock";
-
 const SIDECAR_VERSION: u32 = 1;
 
 /// One connected project/agent target recorded in `managed-configs.json`.

@@ -16,7 +16,7 @@ use crate::cmd_review::escape_control_chars;
 use jsonc_parser::ParseOptions;
 use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
 use kalari_core::{KalariError, SecretRef, SecretStore, sha256_hex};
-use kalari_storage::{AdvisoryLock, Database};
+use kalari_storage::{AdvisoryLock, Database, LOCK_FILE};
 use restore::restore_impl;
 use safe_fs::{read_optional_beneath, remove_file_beneath, write_atomic_beneath};
 use scrub::{
@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 pub use claude_code::ClaudeCodeAdapter;
 pub use inventory::{Backup, ManagedTarget, RouteInventory, TargetStatus, inspect_routes};
 pub use opencode::OpenCodeAdapter;
-pub use sidecar::{LOCK_FILE, ManagedConfig, SIDECAR_FILE, sidecar_path};
+pub use sidecar::{ManagedConfig, SIDECAR_FILE, sidecar_path};
 
 /// Server key Kalari inserts into project-local agent configs.
 pub const KALARI_SERVER_KEY: &str = "kalari";
