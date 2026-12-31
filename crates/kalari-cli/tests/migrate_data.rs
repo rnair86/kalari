@@ -1510,3 +1510,47 @@ fn only_the_database_argument_of_a_managed_entry_changes() {
         assert!(!format!("{patch:?}").contains(CANARY));
     }
 }
+
+/// Another spelling of the project folder that leads to the same files.
+fn project_alias(profile: &Profile) -> PathBuf {
+    #[cfg(windows)]
+    let alias = profile.root.join("PROJECT");
+    #[cfg(unix)]
+    let alias = {
+        let alias = profile.root.join("alias");
+        std::os::unix::fs::symlink(profile.root.join("project"), &alias).unwrap();
+        alias
+    };
+    alias
+}
+
+/// Record a second owner of the Claude Code entry through `project`.
+fn add_owner(profile: &Profile, project: &Path) {
+    edit_json(
+        &profile.legacy_db().with_file_name("managed-configs.json"),
+        |sidecar| {
+            let entries = sidecar["entries"].as_array_mut().unwrap();
+            let mut owner = entries[0].clone();
+            assert_eq!(owner["agent"], "claude-code");
+            owner["project_root"] = json!(project);
+            owner["target_path"] = json!(project.join(".mcp.json"));
+            owner["backup_path"] = Value::Null;
+            entries.push(owner);
+        },
+    );
+}
+
+#[test]
+fn two_owners_of_an_identical_route_share_one_patch() {
+    let profile = Profile::with_legacy();
+    let alias = project_alias(&profile);
+    add_owner(&profile, &profile.root.join("project"));
+    add_owner(&profile, &alias);
+
+    let plan = planned_routes(&profile);
+    assert_eq!(plan.targets.len(), 4);
+    let rebind = prepare(&profile, &plan).unwrap();
+    assert_eq!(rebind.patches.len(), 2, "one per file");
+    let patch = patch_for(&rebind, &profile.claude_config());
+    assert_eq!(patch.edits.len(), 1);
+}

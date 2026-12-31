@@ -6,10 +6,11 @@
 use super::inventory::{ManagedTarget, TargetStatus, inspect_record};
 use super::safe_fs::read_optional_beneath;
 use super::sidecar::parse_sidecar;
-use super::{Format, format_for, parse_root, root_object};
-use jsonc_parser::cst::CstStringLit;
+use super::{Format, format_for, parse_root, resolve_location, root_object};
+use jsonc_parser::cst::{CstObject, CstStringLit};
 use kalari_core::sha256_hex;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 const BYTE_ORDER_MARK: char = '\u{feff}';
@@ -81,10 +82,7 @@ impl TargetPatch {
             let (from, to) = change(edit);
             let format = format_for(&edit.agent)
                 .ok_or_else(|| "this release does not support the agent".to_string())?;
-            let servers = format.servers_cst(&root_object(&root, &self.path)?, false)?;
-            let argument = servers
-                .and_then(|servers| servers.get(&edit.key))
-                .and_then(|entry| database_argument(format, &entry.value()?.as_object()?))
+            let argument = find_argument(format, &root_object(&root, &self.path)?, &edit.key)?
                 .filter(|argument| argument.raw_value() == *from)
                 .ok_or_else(|| drifted(edit.section, &edit.key, &self.path))?;
             argument.set_raw_value(to.clone());
@@ -108,16 +106,17 @@ fn drifted(section: &str, key: &str, path: &Path) -> String {
 
 /// The database path of an entry already known to be a plain Kalari launch,
 /// which always ends with it.
-fn database_argument(
+fn find_argument(
     format: &dyn Format,
-    entry: &jsonc_parser::cst::CstObject,
-) -> Option<CstStringLit> {
-    entry
-        .get(format.arguments_field())?
-        .array_value()?
-        .elements()
-        .last()?
-        .as_string_lit()
+    root: &CstObject,
+    key: &str,
+) -> Result<Option<CstStringLit>, String> {
+    let entry = format
+        .servers_cst(root, false)?
+        .and_then(|servers| servers.object_value(key));
+    Ok(entry
+        .and_then(|entry| entry.array_value(format.arguments_field()))
+        .and_then(|arguments| arguments.elements().last()?.as_string_lit()))
 }
 
 /// Prepare the edits for every recorded entry that starts `source_db`.
@@ -130,58 +129,74 @@ pub(crate) fn plan_rebind(
     expected: &[ManagedTarget],
 ) -> Result<Rebind, String> {
     let sidecar = parse_sidecar(sidecar_text, state_dir)?;
-    let mut patches = Vec::new();
     let mut found = Vec::new();
+    // Several records can own one file, even through different spellings.
+    let mut files: BTreeMap<PathBuf, (&Path, Vec<ManagedTarget>)> = BTreeMap::new();
     for record in &sidecar.entries {
-        let inspected = inspect_record(record, state_dir, source_db);
-        for target in &inspected.targets {
-            if target.status == TargetStatus::Ready {
-                let project_root = Path::new(&record.project_root);
-                patches.push(plan_patch(project_root, target, destination_db)?);
+        for target in inspect_record(record, state_dir, source_db).targets {
+            found.push(target.clone());
+            if target.status != TargetStatus::Ready {
+                continue;
+            }
+            let (_, targets) = files
+                .entry(physical_file(&target.path)?)
+                .or_insert_with(|| (Path::new(&record.project_root), Vec::new()));
+            let same_entry = |other: &ManagedTarget| {
+                (other.section, &other.key) == (target.section, &target.key)
+            };
+            if !targets.iter().any(same_entry) {
+                targets.push(target);
             }
         }
-        found.extend(inspected.targets);
     }
     if found != expected {
         return Err("the agent entries changed since the preview; retry".to_string());
     }
+    let patches = files
+        .values()
+        .map(|(project_root, targets)| plan_patch(project_root, targets, destination_db))
+        .collect::<Result<_, _>>()?;
     Ok(Rebind { patches })
 }
 
+fn physical_file(path: &Path) -> Result<PathBuf, String> {
+    resolve_location(path).ok_or_else(|| format!("cannot resolve '{}'", path.display()))
+}
+
+/// Prepare every edit to one file. `targets` is never empty.
 fn plan_patch(
     project_root: &Path,
-    target: &ManagedTarget,
+    targets: &[ManagedTarget],
     destination_db: &str,
 ) -> Result<TargetPatch, String> {
-    let path = &target.path;
-    let format = format_for(&target.agent)
-        .ok_or_else(|| "this release does not support the agent".to_string())?;
+    let path = &targets[0].path;
     let text = read_optional_beneath(project_root, path)?
         .ok_or_else(|| format!("'{}' no longer exists", path.display()))?;
-    let section = format.servers_section();
-    let before = format
-        .servers_cst(&root_object(&parse_root(&text, path)?, path)?, false)?
-        .and_then(|servers| servers.get(&target.key))
-        .and_then(|entry| database_argument(format, &entry.value()?.as_object()?))
-        .ok_or_else(|| drifted(section, &target.key, path))?
-        .raw_value();
+    let root = root_object(&parse_root(&text, path)?, path)?;
+    let mut edits = Vec::new();
+    for target in targets {
+        let format = format_for(&target.agent)
+            .ok_or_else(|| "this release does not support the agent".to_string())?;
+        let section = format.servers_section();
+        edits.push(DatabaseEdit {
+            agent: target.agent.clone(),
+            section,
+            key: target.key.clone(),
+            before: find_argument(format, &root, &target.key)?
+                .ok_or_else(|| drifted(section, &target.key, path))?
+                .raw_value(),
+            after: Value::from(destination_db).to_string(),
+        });
+    }
     let mut patch = TargetPatch {
         project_root: project_root.to_path_buf(),
         path: path.clone(),
         before_revision: sha256_hex(text.as_bytes()),
         after_revision: String::new(),
-        edits: vec![DatabaseEdit {
-            agent: target.agent.clone(),
-            section,
-            key: target.key.clone(),
-            before,
-            after: Value::from(destination_db).to_string(),
-        }],
+        edits,
     };
     let after = patch.replace(&text, |edit| (&edit.before, &edit.after))?;
     patch.after_revision = sha256_hex(after.as_bytes());
-    if patch.revert(&after)? != text {
-        return Err(format!("'{}' cannot be edited reversibly", path.display()));
-    }
+    patch.revert(&after)?;
     Ok(patch)
 }
