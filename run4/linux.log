@@ -1,0 +1,222 @@
+   Compiling kalari-storage v0.1.0 (/src/crates/kalari-storage)
+   Compiling kalari-cli v0.1.0 (/src/crates/kalari-cli)
+    Finished `test` profile [optimized + debuginfo] target(s) in 1m 07s
+     Running unittests src/lib.rs (/tmp/target/debug/deps/kalari_cli-5d9cc8ae00efd8f0)
+
+running 18 tests
+test paths::tests::create_parent_dir_creates_missing_parents ... ok
+test paths::tests::created_directories_are_private_and_existing_ones_are_unchanged ... ok
+test paths::tests::explicit_db_path_wins ... ok
+test paths::tests::empty_environment_override_is_ignored ... ok
+test paths::tests::directories_without_kalari_state_do_not_count_as_installations ... ok
+test paths::tests::fresh_profile_selects_the_home_directory ... ok
+test paths::tests::existing_home_installation_is_selected ... ok
+test paths::tests::resolve_in_child ... ok
+test paths::tests::partial_home_state_is_not_hidden_by_a_legacy_installation ... ok
+test paths::tests::dangling_links_are_not_treated_as_missing_state ... ok
+test cmd_history::tests::run_history_respects_tail_and_server_filters_and_never_prints_secrets ... ok
+test paths::tests::sole_legacy_installation_stays_selected ... ok
+test paths::tests::roots_that_cannot_be_inspected_are_rejected ... ok
+test paths::tests::two_installations_are_ambiguous ... ok
+test paths::tests::overrides_win_without_inspecting_either_root ... ok
+test paths::tests::unresolved_home_is_rejected ... ok
+test paths::tests::unset_xdg_data_home_falls_back_to_the_home_data_directory ... ok
+test paths::tests::partial_state_in_either_root_is_rejected ... ok
+
+successes:
+
+successes:
+    cmd_history::tests::run_history_respects_tail_and_server_filters_and_never_prints_secrets
+    paths::tests::create_parent_dir_creates_missing_parents
+    paths::tests::created_directories_are_private_and_existing_ones_are_unchanged
+    paths::tests::dangling_links_are_not_treated_as_missing_state
+    paths::tests::directories_without_kalari_state_do_not_count_as_installations
+    paths::tests::empty_environment_override_is_ignored
+    paths::tests::existing_home_installation_is_selected
+    paths::tests::explicit_db_path_wins
+    paths::tests::fresh_profile_selects_the_home_directory
+    paths::tests::overrides_win_without_inspecting_either_root
+    paths::tests::partial_home_state_is_not_hidden_by_a_legacy_installation
+    paths::tests::partial_state_in_either_root_is_rejected
+    paths::tests::resolve_in_child
+    paths::tests::roots_that_cannot_be_inspected_are_rejected
+    paths::tests::sole_legacy_installation_stays_selected
+    paths::tests::two_installations_are_ambiguous
+    paths::tests::unresolved_home_is_rejected
+    paths::tests::unset_xdg_data_home_falls_back_to_the_home_data_directory
+
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.32s
+
+     Running tests/migrate_data.rs (/tmp/target/debug/deps/migrate_data-3db68e62df43f9bd)
+
+running 35 tests
+test a_folder_left_by_another_operation_is_never_touched ... ok
+test a_destination_that_cannot_hold_the_copy_leaves_the_source_in_charge ... ok
+kalari connect: cancelled
+test a_command_waiting_for_an_answer_keeps_a_migration_out ... ok
+test a_destination_in_use_leaves_the_source_free ... ok
+test a_legacy_installation_is_listed_with_every_file_and_agent_route ... ok
+test a_missing_or_partial_source_is_rejected ... ok
+test a_damaged_source_is_not_staged ... ok
+test a_missing_source_is_reported_and_not_created ... ok
+test a_relative_source_is_rejected ... ok
+test a_sidecar_cannot_point_the_preview_outside_its_folders ... ok
+test a_running_session_does_not_hide_its_latest_changes ... ok
+test a_source_that_changed_since_the_preview_is_not_migrated ... ok
+test an_entry_edited_without_changing_its_database_blocks_the_move ... ok
+test a_staged_catalog_is_private ... ok
+test change_the_source_before_locking_in_child ... ok
+test an_entry_that_starts_another_database_is_left_alone ... ok
+test a_destination_that_is_in_use_is_rejected ... ok
+test an_environment_override_makes_the_source_ambiguous ... ok
+test an_explicit_source_works_without_a_legacy_location ... ok
+test an_operation_id_cannot_name_a_folder_elsewhere ... ok
+test hand_written_entries_are_found_when_no_agent_was_ever_connected ... ok
+test entries_added_for_one_project_in_the_global_claude_config_are_listed ... ok
+test entries_that_no_longer_match_their_record_block_the_move ... ok
+test errors_cannot_control_the_terminal ... ok
+test only_databases_held_by_the_migration_are_staged ... ok
+test migrating_an_idle_installation_stops_before_moving_anything ... ok
+test other_settings_in_an_agent_config_do_not_block_the_move ... ok
+test stage_without_space_in_child ... ok
+test overlapping_roots_are_rejected ... ok
+test ordinary_commands_are_refused_during_a_migration ... ok
+test staging_keeps_changes_that_are_only_in_the_write_ahead_log ... ok
+test sessions_share_a_catalog_and_keep_a_migration_out ... ok
+test unmanaged_entries_that_start_the_source_are_listed_for_manual_update ... ok
+test linked_companions_block_the_move ... ok
+test damaged_companions_block_the_move ... ok
+
+successes:
+
+successes:
+    a_command_waiting_for_an_answer_keeps_a_migration_out
+    a_damaged_source_is_not_staged
+    a_destination_in_use_leaves_the_source_free
+    a_destination_that_cannot_hold_the_copy_leaves_the_source_in_charge
+    a_destination_that_is_in_use_is_rejected
+    a_folder_left_by_another_operation_is_never_touched
+    a_legacy_installation_is_listed_with_every_file_and_agent_route
+    a_missing_or_partial_source_is_rejected
+    a_missing_source_is_reported_and_not_created
+    a_relative_source_is_rejected
+    a_running_session_does_not_hide_its_latest_changes
+    a_sidecar_cannot_point_the_preview_outside_its_folders
+    a_source_that_changed_since_the_preview_is_not_migrated
+    a_staged_catalog_is_private
+    an_entry_edited_without_changing_its_database_blocks_the_move
+    an_entry_that_starts_another_database_is_left_alone
+    an_environment_override_makes_the_source_ambiguous
+    an_explicit_source_works_without_a_legacy_location
+    an_operation_id_cannot_name_a_folder_elsewhere
+    change_the_source_before_locking_in_child
+    damaged_companions_block_the_move
+    entries_added_for_one_project_in_the_global_claude_config_are_listed
+    entries_that_no_longer_match_their_record_block_the_move
+    errors_cannot_control_the_terminal
+    hand_written_entries_are_found_when_no_agent_was_ever_connected
+    linked_companions_block_the_move
+    migrating_an_idle_installation_stops_before_moving_anything
+    only_databases_held_by_the_migration_are_staged
+    ordinary_commands_are_refused_during_a_migration
+    other_settings_in_an_agent_config_do_not_block_the_move
+    overlapping_roots_are_rejected
+    sessions_share_a_catalog_and_keep_a_migration_out
+    stage_without_space_in_child
+    staging_keeps_changes_that_are_only_in_the_write_ahead_log
+    unmanaged_entries_that_start_the_source_are_listed_for_manual_update
+
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.56s
+
+     Running unittests src/lib.rs (/tmp/target/debug/deps/kalari_storage-33d6b665a8e28c4e)
+
+running 41 tests
+test config::tests::missing_file_defaults_to_ask ... ok
+test config::tests::unreadable_config_is_an_error_not_a_default ... ok
+test config::tests::accepts_utf8_bom_written_by_windows_editors ... ok
+test config::tests::parses_servers_and_permission_rules ... ok
+test config::tests::reloads_every_change_and_fails_closed_until_a_broken_file_is_fixed ... ok
+test db::tests::a_migration_opens_only_the_databases_it_holds ... ok
+test config::tests::errors_never_echo_values_that_may_be_secrets ... ok
+test config::tests::rejects_invalid_configs_naming_the_problem_and_line ... ok
+test db::tests::list_approved_tools_filters_to_approved_servers_and_tools_in_order ... ok
+test db::tests::get_approved_server_command_returns_spec_or_none_or_json_error ... ok
+test db::tests::server_command_hold_approve_and_reject_transitions ... ok
+test db::tests::tool_hold_approve_and_reject_transitions ... ok
+test history::tests::activity_events_record_started_finish_filter_tail_and_prune ... ok
+test db::tests::migrations_are_idempotent_and_enable_wal ... ok
+test history::tests::sqlite_store_reuses_its_connection_and_sees_external_commits ... ok
+test inventory::tests::a_closed_catalog_is_counted_without_creating_files ... ok
+test inventory::tests::changes_left_by_an_interrupted_session_are_counted_and_left_in_place ... ok
+test keychain::tests::missing_entry_is_none_and_every_other_failure_is_unavailable ... ok
+test keychain::tests::os_keychain_round_trip ... ignored, needs an unlocked OS keychain
+test keychain::tests::undecodable_secret_bytes_never_reach_the_error_text ... ok
+test inventory::tests::files_that_are_not_a_readable_catalog_are_rejected_unchanged ... ok
+test lock::tests::a_failed_migration_lease_releases_the_root_it_already_held ... ok
+test lock::tests::a_linked_database_is_leased_where_it_really_lives ... ok
+test lock::tests::argument_order_does_not_decide_which_root_is_locked_first ... ok
+test lock::tests::one_folder_cannot_be_both_roots ... ok
+test inventory::tests::changes_still_in_the_wal_of_an_open_session_are_counted ... ok
+test db::tests::an_open_database_keeps_a_migration_out_until_it_closes ... ok
+test lock::tests::ordinary_sessions_share_a_root_and_keep_a_migration_out ... ok
+test lock::tests::opposite_migrations_never_wait_for_each_other ... ok
+test db::tests::wal_handles_concurrent_multi_connection_writes ... ok
+test inventory::tests::changes_that_need_recovery_are_reported_instead_of_missed ... ok
+test migration::tests::a_copy_that_fails_midway_is_removed ... ok
+test onboard::tests::a_failed_insert_leaves_neither_file_changed ... ok
+test migration::tests::a_truncated_copy_is_rejected ... ok
+test onboard::tests::an_unusable_config_is_an_error_that_never_echoes_its_contents ... ok
+test onboard::tests::prepares_under_the_lock_and_only_for_a_free_name ... ok
+test onboard::tests::refuses_a_name_that_is_configured_or_approved ... ok
+test lock::tests::advisory_lock_serializes_concurrent_writers ... ok
+test onboard::tests::saves_the_server_tools_and_rules_keeping_comments_in_both_rule_styles ... ok
+test migration::tests::a_copy_that_differs_from_the_source_is_rejected ... ok
+test onboard::tests::concurrent_add_server_writes_preserve_all_four_servers ... ok
+
+successes:
+
+successes:
+    config::tests::accepts_utf8_bom_written_by_windows_editors
+    config::tests::errors_never_echo_values_that_may_be_secrets
+    config::tests::missing_file_defaults_to_ask
+    config::tests::parses_servers_and_permission_rules
+    config::tests::rejects_invalid_configs_naming_the_problem_and_line
+    config::tests::reloads_every_change_and_fails_closed_until_a_broken_file_is_fixed
+    config::tests::unreadable_config_is_an_error_not_a_default
+    db::tests::a_migration_opens_only_the_databases_it_holds
+    db::tests::an_open_database_keeps_a_migration_out_until_it_closes
+    db::tests::get_approved_server_command_returns_spec_or_none_or_json_error
+    db::tests::list_approved_tools_filters_to_approved_servers_and_tools_in_order
+    db::tests::migrations_are_idempotent_and_enable_wal
+    db::tests::server_command_hold_approve_and_reject_transitions
+    db::tests::tool_hold_approve_and_reject_transitions
+    db::tests::wal_handles_concurrent_multi_connection_writes
+    history::tests::activity_events_record_started_finish_filter_tail_and_prune
+    history::tests::sqlite_store_reuses_its_connection_and_sees_external_commits
+    inventory::tests::a_closed_catalog_is_counted_without_creating_files
+    inventory::tests::changes_left_by_an_interrupted_session_are_counted_and_left_in_place
+    inventory::tests::changes_still_in_the_wal_of_an_open_session_are_counted
+    inventory::tests::changes_that_need_recovery_are_reported_instead_of_missed
+    inventory::tests::files_that_are_not_a_readable_catalog_are_rejected_unchanged
+    keychain::tests::missing_entry_is_none_and_every_other_failure_is_unavailable
+    keychain::tests::undecodable_secret_bytes_never_reach_the_error_text
+    lock::tests::a_failed_migration_lease_releases_the_root_it_already_held
+    lock::tests::a_linked_database_is_leased_where_it_really_lives
+    lock::tests::advisory_lock_serializes_concurrent_writers
+    lock::tests::argument_order_does_not_decide_which_root_is_locked_first
+    lock::tests::one_folder_cannot_be_both_roots
+    lock::tests::opposite_migrations_never_wait_for_each_other
+    lock::tests::ordinary_sessions_share_a_root_and_keep_a_migration_out
+    migration::tests::a_copy_that_differs_from_the_source_is_rejected
+    migration::tests::a_copy_that_fails_midway_is_removed
+    migration::tests::a_truncated_copy_is_rejected
+    onboard::tests::a_failed_insert_leaves_neither_file_changed
+    onboard::tests::an_unusable_config_is_an_error_that_never_echoes_its_contents
+    onboard::tests::concurrent_add_server_writes_preserve_all_four_servers
+    onboard::tests::prepares_under_the_lock_and_only_for_a_free_name
+    onboard::tests::refuses_a_name_that_is_configured_or_approved
+    onboard::tests::saves_the_server_tools_and_rules_keeping_comments_in_both_rule_styles
+
+test result: ok. 40 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.11s
+
+exit 0

@@ -1,0 +1,6 @@
+    Checking kalari-storage v0.1.0 (D:\Projects\Kalari\.worktrees\39-stage-database-backup\crates\kalari-storage)
+    Checking kalari-cli v0.1.0 (D:\Projects\Kalari\.worktrees\39-stage-database-backup\crates\kalari-cli)
+    Checking kalari-mcp v0.1.0 (D:\Projects\Kalari\.worktrees\39-stage-database-backup\crates\kalari-mcp)
+    Checking kalari-skills v0.1.0 (D:\Projects\Kalari\.worktrees\39-stage-database-backup\crates\kalari-skills)
+    Finished `dev` profile [optimized + debuginfo] target(s) in 5.79s
+exit 0
