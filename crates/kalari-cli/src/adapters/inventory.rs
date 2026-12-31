@@ -1,11 +1,13 @@
 //! Read-only inventory of the agent entries a migration would have to update.
 
+use super::rebind::find_argument;
 use super::safe_fs::{read_optional_beneath, validate_beneath};
 use super::sidecar::{ManagedConfig, backup_path_for, read_sidecar};
 use super::{
     ADAPTER_NAMES, BypassContext, Format, KalariInvocation, format_for, locations_match,
-    parse_kalari_invocation, parse_root, read_optional, root_object,
+    parse_kalari_invocation, parse_root, read_optional, require_format, root_object,
 };
+use jsonc_parser::cst::CstObject;
 use kalari_core::sha256_hex;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -81,15 +83,19 @@ pub(super) fn inspect_record(
     let mut inventory = RouteInventory::default();
     let format = format_for(&record.agent);
     let backup = inspect_backup(record, state_dir);
-    let config = match format {
-        Some(format) => read_target(format, record),
-        None => Err("this release does not support the agent".to_string()),
-    };
+    let config = require_format(&record.agent).and_then(|format| read_target(format, record));
     for key in &record.managed_keys {
         let status = match (&backup, format, &config) {
             (Err(reason), _, _) | (_, _, Err(reason)) => TargetStatus::Blocked(reason.clone()),
-            (_, Some(format), Ok((_, servers))) => {
-                entry_status(format, record, key, servers.get(key), source_db)
+            (_, Some(format), Ok((_, root, servers))) => {
+                match entry_status(format, record, key, servers.get(key), source_db) {
+                    TargetStatus::Blocked(reason) => TargetStatus::Blocked(reason),
+                    // Agents may start the copy that was not looked at.
+                    _ if find_argument(format, root, key).is_none() => {
+                        TargetStatus::Blocked("it is defined more than once".to_string())
+                    }
+                    status => status,
+                }
             }
             // An unknown agent never has a readable config.
             (_, None, Ok(_)) => continue,
@@ -99,7 +105,7 @@ pub(super) fn inspect_record(
             path: PathBuf::from(&record.target_path),
             section: format.map(Format::servers_section),
             key: key.clone(),
-            expected_revision: config.as_ref().ok().map(|(revision, _)| revision.clone()),
+            expected_revision: config.as_ref().ok().map(|(revision, ..)| revision.clone()),
             status,
         });
     }
@@ -129,8 +135,11 @@ fn inspect_backup(record: &ManagedConfig, state_dir: &Path) -> Result<Option<Bac
 
 type Servers = serde_json::Map<String, Value>;
 
-/// Read a recorded agent config, returning its revision and server list.
-fn read_target(format: &dyn Format, record: &ManagedConfig) -> Result<(String, Servers), String> {
+/// Read a recorded agent config, returning its revision, root and server list.
+fn read_target(
+    format: &dyn Format,
+    record: &ManagedConfig,
+) -> Result<(String, CstObject, Servers), String> {
     let project_root = Path::new(&record.project_root);
     let target = Path::new(&record.target_path);
     if !project_root.is_absolute()
@@ -144,7 +153,8 @@ fn read_target(format: &dyn Format, record: &ManagedConfig) -> Result<(String, S
     let text = read_optional_beneath(project_root, target)?
         .ok_or_else(|| "the file or its project folder no longer exists".to_string())?;
     let servers = parse_servers(format, &text, target)?;
-    Ok((sha256_hex(text.as_bytes()), servers))
+    let root = root_object(&parse_root(&text, target)?, target)?;
+    Ok((sha256_hex(text.as_bytes()), root, servers))
 }
 
 fn parse_servers(format: &dyn Format, text: &str, path: &Path) -> Result<Servers, String> {

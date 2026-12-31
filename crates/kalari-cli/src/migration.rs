@@ -153,6 +153,7 @@ pub fn stage_companions(
 pub fn prepare_rebind(lease: &MigrationLease, plan: &MigrationPlan) -> Result<Rebind, String> {
     lease
         .require_held(&plan.source)
+        .and_then(|()| lease.require_held(&plan.destination))
         .map_err(|err| err.to_string())?;
     let source_root = parent_of(&plan.source)?;
     let destination = plan.destination.to_str().ok_or_else(|| {

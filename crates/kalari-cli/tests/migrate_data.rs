@@ -1733,12 +1733,14 @@ fn an_entry_defined_twice_is_refused() {
     std::fs::write(&claude, twice).unwrap();
     let plan = planned_routes(&profile);
     refused_to_prepare(&profile, &plan, &["mcpServers.kalari"]);
+    assert!(line_for(&profile.blocked(), &claude).contains("more than once"));
 
     let servers = &config["mcpServers"];
     let twice = format!(r#"{{"mcpServers":{servers},"mcpServers":{servers}}}"#);
     std::fs::write(&claude, twice).unwrap();
     let plan = planned_routes(&profile);
     refused_to_prepare(&profile, &plan, &["mcpServers.kalari"]);
+    assert!(line_for(&profile.blocked(), &claude).contains("more than once"));
 }
 
 #[test]
@@ -1789,13 +1791,16 @@ fn edits_are_not_prepared_without_the_migration_lease() {
     let elsewhere = profile.root.join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
     let plan = planned_routes(&profile);
-    std::fs::create_dir_all(profile.root.join("other")).unwrap();
-    let lease = MigrationLease::acquire(
-        &elsewhere.join("kalari.db"),
-        &profile.root.join("other").join("kalari.db"),
-    )
-    .unwrap();
-    assert!(prepare_rebind(&lease, &plan).is_err());
+    let elsewhere = elsewhere.join("kalari.db");
+    std::fs::create_dir_all(profile.new_root()).unwrap();
+    // Both the folder that is read and the one the edits lead to.
+    for (source, destination) in [
+        (&elsewhere, &profile.new_db()),
+        (&profile.legacy_db(), &elsewhere),
+    ] {
+        let lease = MigrationLease::acquire(source, destination).unwrap();
+        assert!(prepare_rebind(&lease, &plan).is_err());
+    }
 }
 
 #[test]

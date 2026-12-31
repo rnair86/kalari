@@ -6,14 +6,15 @@
 use super::inventory::{ManagedTarget, RouteInventory, TargetStatus, inspect_record};
 use super::safe_fs::read_optional_beneath;
 use super::sidecar::{ManagedConfig, backup_path_for, parse_sidecar, sidecar_text_for};
-use super::{Format, format_for, parse_root, resolve_location, root_object, state_dir_for};
+use super::{
+    BYTE_ORDER_MARK, Format, parse_root, require_format, resolve_location, root_object,
+    state_dir_for,
+};
 use jsonc_parser::cst::{CstObject, CstObjectProp, CstStringLit};
 use kalari_core::sha256_hex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-const BYTE_ORDER_MARK: char = '\u{feff}';
 
 /// The `--db` argument of one managed entry, before and after the move.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,8 +84,7 @@ impl TargetPatch {
         let root = parse_root(text, &self.path)?;
         for edit in &self.edits {
             let (from, to) = change(edit);
-            let format = format_for(&edit.agent)
-                .ok_or_else(|| "this release does not support the agent".to_string())?;
+            let format = require_format(&edit.agent)?;
             let argument = find_argument(format, &root_object(&root, &self.path)?, &edit.key)
                 .filter(|argument| argument.raw_value() == *from)
                 .ok_or_else(|| not_unique(edit.section, &edit.key, &self.path))?;
@@ -92,7 +92,7 @@ impl TargetPatch {
         }
         // The parser drops the mark, which would make undoing inexact.
         let mark = if text.starts_with(BYTE_ORDER_MARK) {
-            "\u{feff}"
+            BYTE_ORDER_MARK
         } else {
             ""
         };
@@ -110,7 +110,11 @@ fn not_unique(section: &str, key: &str, path: &Path) -> String {
 /// The database path of an entry already known to be a plain Kalari launch,
 /// which always ends with it. A name used twice on the way is refused, since
 /// agents may read the copy that an edit leaves alone.
-fn find_argument(format: &dyn Format, root: &CstObject, key: &str) -> Option<CstStringLit> {
+pub(super) fn find_argument(
+    format: &dyn Format,
+    root: &CstObject,
+    key: &str,
+) -> Option<CstStringLit> {
     let mut object = root.clone();
     for name in format.servers_section().split('.').chain([key]) {
         object = only_property(&object, name)?.object_value()?;
@@ -150,7 +154,7 @@ pub(crate) fn plan_rebind(
     for (record, routes) in sidecar.entries.iter().zip(&inspected) {
         for target in &routes.targets {
             if let TargetStatus::Blocked(reason) = &target.status {
-                let section = format_for(&target.agent).map_or("", Format::servers_section);
+                let section = target.section.unwrap_or("unknown");
                 return Err(format!(
                     "{section}.{} in '{}' cannot be updated: {reason}",
                     target.key,
@@ -216,12 +220,13 @@ fn rebind_record(
         if target.status != TargetStatus::Ready {
             continue;
         }
-        if let (Some(format), Some(entry)) = (
-            format_for(&target.agent),
-            record.managed_entries.get_mut(&target.key),
-        ) {
-            set_database(format, entry, destination_db);
-        }
+        let field = require_format(&target.agent)?.arguments_field();
+        let argument = record
+            .managed_entries
+            .get_mut(&target.key)
+            .and_then(|entry| entry.get_mut(field)?.as_array_mut()?.last_mut())
+            .ok_or_else(|| format!("the record of '{}' is incomplete", record.target_path))?;
+        *argument = Value::from(destination_db);
     }
     // A file edited after the last sync must stay out of sync, or a restore
     // would replace those edits with the backup.
@@ -231,17 +236,6 @@ fn rebind_record(
         record.synced_sha256 = after.clone();
     }
     Ok(())
-}
-
-/// Change the database of a parsed entry, as `find_argument` does in text.
-fn set_database(format: &dyn Format, entry: &mut Value, database: &str) {
-    if let Some(argument) = entry
-        .get_mut(format.arguments_field())
-        .and_then(Value::as_array_mut)
-        .and_then(|arguments| arguments.last_mut())
-    {
-        *argument = Value::from(database);
-    }
 }
 
 fn physical_file(path: &Path) -> Result<PathBuf, String> {
@@ -268,8 +262,7 @@ fn plan_patch(
     let root = root_object(&parse_root(&text, path)?, path)?;
     let mut edits = Vec::new();
     for target in targets {
-        let format = format_for(&target.agent)
-            .ok_or_else(|| "this release does not support the agent".to_string())?;
+        let format = require_format(&target.agent)?;
         let section = format.servers_section();
         edits.push(DatabaseEdit {
             agent: target.agent.clone(),

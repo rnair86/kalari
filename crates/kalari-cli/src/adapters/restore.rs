@@ -208,7 +208,7 @@ pub(super) fn restore_impl(
         let expected = backup_path_for(request.state_dir, format.name(), &target);
         // A migration records the resolved folder, while the default database
         // can lead to it through a link. Only the expected path is ever used.
-        if !locations_match(&actual, &expected) {
+        if actual != expected && !locations_match(&actual, &expected) {
             return Err(format!(
                 "managed-configs.json backup_path '{}' is not the expected backup path; refusing to restore",
                 actual.display()

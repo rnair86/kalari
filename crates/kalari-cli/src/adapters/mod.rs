@@ -181,6 +181,10 @@ fn format_for(name: &str) -> Option<&'static dyn Format> {
     }
 }
 
+fn require_format(name: &str) -> Result<&'static dyn Format, String> {
+    format_for(name).ok_or_else(|| "this release does not support the agent".to_string())
+}
+
 /// Look up an adapter by the CLI name (`claude-code` or `opencode`).
 pub fn adapter_for(name: &str) -> Result<Box<dyn AgentAdapter>, String> {
     new_adapter(name).ok_or_else(|| {
@@ -262,8 +266,11 @@ pub fn normalize_project_root(path: &Path) -> Result<PathBuf, String> {
         .map_err(|err| format!("cannot resolve project root '{}': {err}", path.display()))
 }
 
+/// `parse_root` drops this, so edits that must be exact put it back.
+const BYTE_ORDER_MARK: &str = "\u{feff}";
+
 fn parse_root(text: &str, path: &Path) -> Result<CstRootNode, String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
     CstRootNode::parse(text, &ParseOptions::default())
         .map_err(|err| format!("invalid JSON in '{}': {err}", path.display()))
 }
