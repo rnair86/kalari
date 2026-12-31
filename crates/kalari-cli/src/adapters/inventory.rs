@@ -151,14 +151,13 @@ fn read_target(
     }
     let text = read_optional_beneath(project_root, target)?
         .ok_or_else(|| "the file or its project folder no longer exists".to_string())?;
-    let servers = parse_servers(format, &text, target)?;
     let root = root_object(&parse_root(&text, target)?, target)?;
+    let servers = parse_servers(format, &root, target)?;
     Ok((sha256_hex(text.as_bytes()), root, servers))
 }
 
-fn parse_servers(format: &dyn Format, text: &str, path: &Path) -> Result<Servers, String> {
-    let root = parse_root(text, path)?;
-    let Some(servers) = format.servers_cst(&root_object(&root, path)?, false)? else {
+fn parse_servers(format: &dyn Format, root: &CstObject, path: &Path) -> Result<Servers, String> {
+    let Some(servers) = format.servers_cst(root, false)? else {
         return Ok(Servers::new());
     };
     match servers.to_serde_value() {
@@ -248,8 +247,9 @@ fn find_manual_references(
             Err(err) => Err(err),
         };
         let found = text.and_then(|text| {
-            let servers = parse_servers(format, &text, &path)?;
-            let config = parse_root(&text, &path)?.to_serde_value();
+            let root = parse_root(&text, &path)?;
+            let servers = parse_servers(format, &root_object(&root, &path)?, &path)?;
+            let config = root.to_serde_value();
             let unmanaged = servers
                 .iter()
                 .filter(|(key, _)| !record.is_some_and(|r| r.managed_keys.contains(key)))

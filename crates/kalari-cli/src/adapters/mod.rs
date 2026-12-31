@@ -141,7 +141,8 @@ pub(super) trait Format: Sync {
     fn target_path(&self, project_root: &Path) -> PathBuf;
     fn project_configs(&self, project_root: &Path) -> Vec<PathBuf>;
     fn global_configs(&self, context: &BypassContext<'_>) -> Vec<PathBuf>;
-    /// Dotted location of the server list, for reports.
+    /// Location of the server list, as property names separated by dots. Used
+    /// in reports and to find an entry, so no name may contain a dot.
     fn servers_section(&self) -> &'static str;
     /// Further server lists in a parsed config that apply to one project each,
     /// as `(location, servers)`.
