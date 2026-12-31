@@ -179,19 +179,19 @@ impl From<SkillCommand> for SkillAction {
     }
 }
 
-fn resolve_project_root(explicit: Option<PathBuf>) -> String {
+fn resolve_project_root(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(path) = explicit {
-        return path.to_string_lossy().into_owned();
+        return path;
     }
     let Ok(cwd) = std::env::current_dir() else {
-        return String::new();
+        return PathBuf::new();
     };
     for ancestor in cwd.ancestors() {
         if ancestor.join(".git").exists() {
-            return ancestor.to_string_lossy().into_owned();
+            return ancestor.to_path_buf();
         }
     }
-    cwd.to_string_lossy().into_owned()
+    cwd
 }
 
 #[tokio::main]
@@ -283,8 +283,8 @@ async fn main() -> ExitCode {
             if had_database {
                 let _ = history.prune_older_than(retention_days);
             }
-            let project_root = resolve_project_root(project);
-            let project_path = PathBuf::from(&project_root);
+            let project_path = resolve_project_root(project);
+            let project_root = project_path.to_string_lossy().into_owned();
             let home = adapters::home_dir_from_env();
             let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
             let bypass_warnings = {
@@ -392,7 +392,7 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let project_root = PathBuf::from(resolve_project_root(project));
+            let project_root = resolve_project_root(project);
             let state_dir = state_dir_for(&db_path);
             let exe = match std::env::current_exe() {
                 Ok(path) => path,
@@ -437,7 +437,7 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let project_root = PathBuf::from(resolve_project_root(project));
+            let project_root = resolve_project_root(project);
             let state_dir = state_dir_for(&db_path);
             let store = OsKeychainStore;
             let request = RestoreRequest {
@@ -463,7 +463,7 @@ async fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
-            let project_root = PathBuf::from(resolve_project_root(project));
+            let project_root = resolve_project_root(project);
             let home = adapters::home_dir_from_env();
             let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
             let request = DoctorRequest {

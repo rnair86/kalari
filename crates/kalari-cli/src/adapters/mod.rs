@@ -638,9 +638,15 @@ pub(super) fn connect_impl(
     output: &mut dyn Write,
 ) -> Result<(), String> {
     let project_root = normalize_project_root(request.project_root)?;
+    let db_path = std::path::absolute(request.db_path).map_err(|err| {
+        format!(
+            "cannot resolve database path '{}': {err}",
+            request.db_path.display()
+        )
+    })?;
     // JSON holds Unicode only. Replacing the invalid parts would make the agent
     // launch a different executable, project or database.
-    for path in [request.exe, &project_root, request.db_path] {
+    for path in [request.exe, &project_root, &db_path] {
         if path.to_str().is_none() {
             return Err(format!(
                 "'{}' is not valid Unicode, so an agent config cannot launch it; use another path",
@@ -726,7 +732,7 @@ pub(super) fn connect_impl(
         .map(|_| backup_path_for(request.state_dir, format.name(), &target));
 
     let secret_refs: Vec<String> = pending_secrets.keys().cloned().collect();
-    let kalari_entry = format.kalari_entry(request.exe, &project_root, request.db_path);
+    let kalari_entry = format.kalari_entry(request.exe, &project_root, &db_path);
     preview(
         format,
         &target,
