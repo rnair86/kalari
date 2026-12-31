@@ -150,7 +150,7 @@ fn lease_root(db_path: &Path) -> Result<PathBuf> {
 /// [`lease_root`] with every alias resolved, for ordering and comparing.
 fn canonical_root(db_path: &Path) -> Result<PathBuf> {
     let root = lease_root(db_path)?;
-    fs::canonicalize(&root).map_err(|err| cannot_resolve(&root, err))
+    fs::canonicalize(&root).map_err(|err| cannot_resolve(&root, &err))
 }
 
 fn cannot_resolve(path: &Path, err: &std::io::Error) -> KalariError {
@@ -200,7 +200,7 @@ impl Drop for AdvisoryLock {
 /// to disk, and renaming into place.
 pub fn write_atomic(target: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
     let target = target.as_ref();
-    let parent = target.parent().unwrap_or_else(|| Path::from("."));
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
 
     let file_name = target
