@@ -5,8 +5,8 @@
 
 use super::inventory::{ManagedTarget, TargetStatus, inspect_record};
 use super::safe_fs::read_optional_beneath;
-use super::sidecar::parse_sidecar;
-use super::{Format, format_for, parse_root, resolve_location, root_object};
+use super::sidecar::{ManagedConfig, backup_path_for, parse_sidecar, sidecar_text_for};
+use super::{Format, format_for, parse_root, resolve_location, root_object, state_dir_for};
 use jsonc_parser::cst::{CstObject, CstStringLit};
 use kalari_core::sha256_hex;
 use serde_json::Value;
@@ -40,7 +40,10 @@ pub struct TargetPatch {
 }
 
 /// The agent edits of one migration.
+#[derive(Default)]
 pub struct Rebind {
+    /// Text of the records file for the destination, if the source has one.
+    pub sidecar: Option<String>,
     pub patches: Vec<TargetPatch>,
 }
 
@@ -128,7 +131,7 @@ pub(crate) fn plan_rebind(
     destination_db: &str,
     expected: &[ManagedTarget],
 ) -> Result<Rebind, String> {
-    let sidecar = parse_sidecar(sidecar_text, state_dir)?;
+    let mut sidecar = parse_sidecar(sidecar_text, state_dir)?;
     let mut found = Vec::new();
     // Several records can own one file, even through different spellings.
     let mut files: BTreeMap<PathBuf, (&Path, Vec<ManagedTarget>)> = BTreeMap::new();
@@ -152,11 +155,72 @@ pub(crate) fn plan_rebind(
     if found != expected {
         return Err("the agent entries changed since the preview; retry".to_string());
     }
-    let patches = files
-        .values()
-        .map(|(project_root, targets)| plan_patch(project_root, targets, destination_db))
-        .collect::<Result<_, _>>()?;
-    Ok(Rebind { patches })
+    let mut rebind = Rebind::default();
+    let mut patched = BTreeMap::new();
+    for (file, (project_root, targets)) in files {
+        let patch = plan_patch(project_root, &targets, destination_db)?;
+        let revisions = (patch.before_revision.clone(), patch.after_revision.clone());
+        patched.insert(file, revisions);
+        rebind.patches.push(patch);
+    }
+    for record in &mut sidecar.entries {
+        rebind_record(record, state_dir, source_db, destination_db, &patched)?;
+    }
+    rebind.sidecar = Some(sidecar_text_for(&sidecar)?);
+    Ok(rebind)
+}
+
+/// Make a record describe the destination and the edited agent config.
+fn rebind_record(
+    record: &mut ManagedConfig,
+    state_dir: &Path,
+    source_db: &Path,
+    destination_db: &str,
+    patched: &BTreeMap<PathBuf, (String, String)>,
+) -> Result<(), String> {
+    let inspected = inspect_record(record, state_dir, source_db);
+    if record.backup_path.is_some() {
+        if inspected.backups.is_empty() {
+            return Err(format!(
+                "the backup of '{}' cannot be verified",
+                record.target_path
+            ));
+        }
+        let destination_root = state_dir_for(Path::new(destination_db));
+        let target = Path::new(&record.target_path);
+        let backup = backup_path_for(destination_root, &record.agent, target);
+        record.backup_path = Some(backup.to_string_lossy().into_owned());
+    }
+    for target in &inspected.targets {
+        if target.status != TargetStatus::Ready {
+            continue;
+        }
+        if let (Some(format), Some(entry)) = (
+            format_for(&target.agent),
+            record.managed_entries.get_mut(&target.key),
+        ) {
+            set_database(format, entry, destination_db);
+        }
+    }
+    // A file edited after the last sync must stay out of sync, or a restore
+    // would replace those edits with the backup.
+    if let Some((before, after)) = patched.get(&physical_file(Path::new(&record.target_path))?)
+        && record.synced_sha256 == *before
+    {
+        record.synced_sha256 = after.clone();
+    }
+    Ok(())
+}
+
+/// Change the database of a parsed entry, as `find_argument` does in text.
+fn set_database(format: &dyn Format, entry: &mut Value, database: &str) {
+    if let Some(argument) = entry
+        .get_mut(format.arguments_field())
+        .and_then(Value::as_array_mut)
+        .and_then(|arguments| arguments.last_mut())
+    {
+        *argument = Value::from(database);
+    }
 }
 
 fn physical_file(path: &Path) -> Result<PathBuf, String> {

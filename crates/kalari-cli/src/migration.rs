@@ -164,9 +164,7 @@ pub fn prepare_rebind(lease: &MigrationLease, plan: &MigrationPlan) -> Result<Re
     })?;
     let sidecar = sidecar_path(source_root);
     let Some(text) = read_optional_beneath(source_root, &sidecar)? else {
-        return Ok(Rebind {
-            patches: Vec::new(),
-        });
+        return Ok(Rebind::default());
     };
     plan_rebind(&text, source_root, &plan.source, destination, &plan.targets)
 }

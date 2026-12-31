@@ -1554,3 +1554,99 @@ fn two_owners_of_an_identical_route_share_one_patch() {
     let patch = patch_for(&rebind, &profile.claude_config());
     assert_eq!(patch.edits.len(), 1);
 }
+
+/// Do by hand what applying a migration will do, for tests of its result.
+fn publish(profile: &Profile) {
+    let plan = planned_routes(profile);
+    let rebind = prepare(profile, &plan).unwrap();
+    let staged_root = staged(profile, &plan);
+    std::fs::write(
+        staged_root.join("managed-configs.json"),
+        rebind.sidecar.unwrap(),
+    )
+    .unwrap();
+    for entry in std::fs::read_dir(&staged_root).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::rename(entry.path(), profile.new_root().join(entry.file_name())).unwrap();
+    }
+    std::fs::remove_dir(&staged_root).unwrap();
+    for patch in &rebind.patches {
+        let text = std::fs::read_to_string(&patch.path).unwrap();
+        std::fs::write(&patch.path, patch.apply(&text).unwrap()).unwrap();
+    }
+    std::fs::rename(
+        profile.legacy_db().parent().unwrap(),
+        profile.root.join("retired"),
+    )
+    .unwrap();
+}
+
+fn restore_claude(profile: &Profile) -> Value {
+    let project = profile.root.join("project");
+    let args = ["disconnect", "claude-code", "--restore", "--project"];
+    let output = profile.kalari(&[&args[..], &[project.to_str().unwrap()]].concat());
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&std::fs::read(profile.claude_config()).unwrap()).unwrap()
+}
+
+#[test]
+fn a_rebound_entry_is_still_in_sync_and_can_be_restored() {
+    let profile = Profile::with_legacy();
+    publish(&profile);
+
+    let sidecar: Value = serde_json::from_slice(
+        &std::fs::read(profile.new_root().join("managed-configs.json")).unwrap(),
+    )
+    .unwrap();
+    for (record, path) in [(0, profile.claude_config()), (1, profile.opencode_config())] {
+        let record = &sidecar["entries"][record];
+        let text = std::fs::read(&path).unwrap();
+        assert_eq!(record["synced_sha256"], sha256_hex(&text));
+        let config: Value = serde_json::from_slice(&text).unwrap();
+        let entry = config
+            .pointer("/mcpServers/kalari")
+            .or(config.pointer("/mcp/servers/kalari"))
+            .unwrap();
+        assert_eq!(&record["managed_entries"]["kalari"], entry);
+    }
+    let backup = sidecar["entries"][0]["backup_path"].as_str().unwrap();
+    assert!(Path::new(backup).starts_with(profile.new_root()));
+    let legacy = json!(profile.legacy_db()).to_string();
+    assert!(!sidecar.to_string().contains(&legacy));
+
+    let restored = restore_claude(&profile);
+    assert_eq!(
+        restored,
+        json!({ "mcpServers": { "demo": { "command": "demo-server" } } })
+    );
+}
+
+#[test]
+fn edits_made_before_the_move_survive_a_later_restore() {
+    let profile = Profile::with_legacy();
+    edit_json(&profile.claude_config(), |config| {
+        config["mcpServers"]["mine"] = json!({ "command": "x" });
+    });
+    publish(&profile);
+    let restored = restore_claude(&profile);
+    assert_eq!(
+        restored,
+        json!({ "mcpServers": {
+            "demo": { "command": "demo-server" },
+            "mine": { "command": "x" }
+        } })
+    );
+}
+
+/// Records name the resolved destination, while the default follows `HOME`.
+#[cfg(unix)]
+#[test]
+fn a_restore_finds_its_backup_when_home_is_a_link() {
+    let mut profile = Profile::with_legacy();
+    publish(&profile);
+    let link = profile.root.join("home-link");
+    std::os::unix::fs::symlink(profile.root.join("home"), &link).unwrap();
+    profile.env.insert("HOME", link);
+    let restored = restore_claude(&profile);
+    assert_eq!(restored["mcpServers"]["demo"]["command"], "demo-server");
+}
