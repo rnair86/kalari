@@ -19,6 +19,9 @@ use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+#[path = "migrate_data/rebind.rs"]
+mod rebind;
+
 const CANARY: &str = "canary-secret-51d0e7";
 
 /// Isolated profile with one project folder and no Kalari state.

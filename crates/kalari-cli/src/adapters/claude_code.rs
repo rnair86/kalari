@@ -82,6 +82,10 @@ impl Format for ClaudeFormat {
             .collect()
     }
 
+    fn arguments_field(&self) -> &'static str {
+        "args"
+    }
+
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String> {
         match root_obj.get("mcpServers") {
             Some(prop) => prop

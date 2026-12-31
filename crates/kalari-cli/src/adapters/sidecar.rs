@@ -75,7 +75,12 @@ pub(super) fn read_sidecar(state_dir: &Path) -> Result<SidecarFile, String> {
         }
         Err(err) => return Err(format!("cannot read '{}': {err}", path.display())),
     };
-    let sidecar: SidecarFile = serde_json::from_str(&text).map_err(|err| {
+    parse_sidecar(&text, state_dir)
+}
+
+pub(super) fn parse_sidecar(text: &str, state_dir: &Path) -> Result<SidecarFile, String> {
+    let path = sidecar_path(state_dir);
+    let sidecar: SidecarFile = serde_json::from_str(text).map_err(|err| {
         format!(
             "invalid '{}': JSON error at line {} column {}",
             path.display(),
@@ -93,11 +98,17 @@ pub(super) fn read_sidecar(state_dir: &Path) -> Result<SidecarFile, String> {
     Ok(sidecar)
 }
 
+/// The text `write_sidecar` stores.
+pub(super) fn sidecar_text_for(sidecar: &SidecarFile) -> Result<String, String> {
+    let mut text = serde_json::to_string_pretty(sidecar)
+        .map_err(|err| format!("cannot serialize '{SIDECAR_FILE}': {err}"))?;
+    text.push('\n');
+    Ok(text)
+}
+
 pub(super) fn write_sidecar(state_dir: &Path, sidecar: &SidecarFile) -> Result<(), String> {
     let path = sidecar_path(state_dir);
-    let mut text = serde_json::to_string_pretty(sidecar)
-        .map_err(|err| format!("cannot serialize '{}': {err}", path.display()))?;
-    text.push('\n');
+    let text = sidecar_text_for(sidecar)?;
     write_atomic(&path, text.as_bytes())
         .map_err(|err| format!("failed to write '{}': {err}", path.display()))
 }

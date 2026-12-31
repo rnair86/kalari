@@ -81,6 +81,10 @@ impl Format for OpenCodeFormat {
         "mcp.servers"
     }
 
+    fn arguments_field(&self) -> &'static str {
+        "command"
+    }
+
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String> {
         let mcp = match root_obj.get("mcp") {
             Some(prop) => prop

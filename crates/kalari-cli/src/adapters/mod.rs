@@ -6,6 +6,7 @@
 pub mod claude_code;
 mod inventory;
 pub mod opencode;
+mod rebind;
 mod restore;
 pub(crate) mod safe_fs;
 mod scrub;
@@ -34,6 +35,8 @@ use std::path::{Path, PathBuf};
 pub use claude_code::ClaudeCodeAdapter;
 pub use inventory::{Backup, ManagedTarget, RouteInventory, TargetStatus, inspect_routes};
 pub use opencode::OpenCodeAdapter;
+pub(crate) use rebind::plan_rebind;
+pub use rebind::{DatabaseEdit, Rebind, TargetPatch};
 pub use sidecar::{ManagedConfig, SIDECAR_FILE, sidecar_path};
 
 /// Server key Kalari inserts into project-local agent configs.
@@ -138,13 +141,16 @@ pub(super) trait Format: Sync {
     fn target_path(&self, project_root: &Path) -> PathBuf;
     fn project_configs(&self, project_root: &Path) -> Vec<PathBuf>;
     fn global_configs(&self, context: &BypassContext<'_>) -> Vec<PathBuf>;
-    /// Dotted location of the server list, for reports.
+    /// Location of the server list, as property names separated by dots. Used
+    /// in reports and to find an entry, so no name may contain a dot.
     fn servers_section(&self) -> &'static str;
     /// Further server lists in a parsed config that apply to one project each,
     /// as `(location, servers)`.
     fn per_project_servers<'a>(&self, _config: &'a Value) -> Vec<(String, &'a Map<String, Value>)> {
         Vec::new()
     }
+    /// Field of a server entry holding the launch arguments.
+    fn arguments_field(&self) -> &'static str;
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String>;
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value;
     /// Extract `(command, args)` from a Kalari-shaped entry, if present.
@@ -174,6 +180,10 @@ fn format_for(name: &str) -> Option<&'static dyn Format> {
         OPENCODE_AGENT => Some(&opencode::OpenCodeFormat),
         _ => None,
     }
+}
+
+fn require_format(name: &str) -> Result<&'static dyn Format, String> {
+    format_for(name).ok_or_else(|| "this release does not support the agent".to_string())
 }
 
 /// Look up an adapter by the CLI name (`claude-code` or `opencode`).
@@ -257,8 +267,11 @@ pub fn normalize_project_root(path: &Path) -> Result<PathBuf, String> {
         .map_err(|err| format!("cannot resolve project root '{}': {err}", path.display()))
 }
 
+/// `parse_root` drops this, so edits that must be exact put it back.
+const BYTE_ORDER_MARK: &str = "\u{feff}";
+
 fn parse_root(text: &str, path: &Path) -> Result<CstRootNode, String> {
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
     CstRootNode::parse(text, &ParseOptions::default())
         .map_err(|err| format!("invalid JSON in '{}': {err}", path.display()))
 }

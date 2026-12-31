@@ -1,13 +1,13 @@
 //! `kalari migrate-data`: move a legacy installation to `~/.kalari`.
 //!
 //! The preview never writes, locks, launches or reads the keychain. Moving
-//! stops after locking both installations, since only the catalog can be staged
-//! so far and nothing publishes it.
+//! stops after locking both installations: the files can be staged and the agent
+//! edits prepared, but nothing publishes them yet.
 
 use crate::adapters::safe_fs::{read_optional_beneath, write_atomic_beneath};
 use crate::adapters::{
-    BypassContext, ManagedTarget, RouteInventory, SIDECAR_FILE, TargetStatus, inspect_routes,
-    locations_match, resolve_location, say, sidecar_path,
+    BypassContext, ManagedTarget, Rebind, RouteInventory, SIDECAR_FILE, TargetStatus,
+    inspect_routes, locations_match, plan_rebind, resolve_location, say, sidecar_path,
 };
 use crate::cmd_review::escape_control_chars;
 use crate::paths::{
@@ -144,6 +144,39 @@ pub fn stage_companions(
         }
     }
     Ok(())
+}
+
+/// Prepare the edits that point the plan's agent entries at the destination.
+///
+/// Call while the migration lease is held. Nothing is written: publishing the
+/// edits needs a journal that can finish or undo them.
+pub fn prepare_rebind(lease: &MigrationLease, plan: &MigrationPlan) -> Result<Rebind, String> {
+    lease
+        .require_held(&plan.source)
+        .and_then(|()| lease.require_held(&plan.destination))
+        .map_err(|err| err.to_string())?;
+    let source_root = parent_of(&plan.source)?;
+    let destination = plan.destination.to_str().ok_or_else(|| {
+        format!(
+            "'{}' is not valid Unicode, so an agent config cannot name it",
+            plan.destination.display()
+        )
+    })?;
+    let records = sidecar_path(source_root);
+    let text = read_optional_beneath(source_root, &records)?;
+    let planned = plan.companions.iter().find(|found| found.path == records);
+    if text.as_ref().map(|text| sha256_hex(text.as_bytes()))
+        != planned.and_then(|found| found.expected_revision.clone())
+    {
+        return Err(format!("'{}' changed since the preview", records.display()));
+    }
+    let rebind = match text {
+        // Names the entry that drifted, so it comes before the general check.
+        Some(text) => plan_rebind(&text, source_root, &plan.source, destination, &plan.targets)?,
+        None => Rebind::default(),
+    };
+    require_unblocked(plan)?;
+    Ok(rebind)
 }
 
 /// The companion's path relative to the source root, refusing escapes.

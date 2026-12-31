@@ -1,5 +1,6 @@
 //! `disconnect --restore`: backup restore, hand-edit merge, and keychain refill.
 
+use super::inventory::same_location;
 use super::safe_fs::{
     read_optional_beneath, remove_file_beneath, validate_beneath, write_atomic_beneath,
 };
@@ -202,10 +203,13 @@ pub(super) fn restore_impl(
             format.name()
         ));
     }
-    if let Some(backup_path) = &entry.backup_path {
-        let actual = PathBuf::from(backup_path);
+    let mut backup_path = None;
+    if let Some(recorded) = &entry.backup_path {
+        let actual = PathBuf::from(recorded);
         let expected = backup_path_for(request.state_dir, format.name(), &target);
-        if actual != expected {
+        // A migration records the resolved folder, while the default database
+        // can lead to it through a link. Only the expected path is ever used.
+        if !same_location(&actual, &expected) {
             return Err(format!(
                 "managed-configs.json backup_path '{}' is not the expected backup path; refusing to restore",
                 actual.display()
@@ -213,7 +217,8 @@ pub(super) fn restore_impl(
         }
         // Validate every component of the backup path before touching the
         // target, even when a hand-edited target will not read the backup.
-        validate_beneath(request.state_dir, &actual)?;
+        validate_beneath(request.state_dir, &expected)?;
+        backup_path = Some(expected);
     }
     let current_text = read_optional_beneath(&project_root, &target)?;
     let current_sha = current_text
@@ -223,18 +228,17 @@ pub(super) fn restore_impl(
     let mut conflicts: Vec<String> = Vec::new();
 
     let (restored_text, summary) = if untouched {
-        match &entry.backup_path {
+        match &backup_path {
             Some(backup_path) => {
-                let backup_path = PathBuf::from(backup_path);
-                let backup_text = read_optional_beneath(request.state_dir, &backup_path)?
+                let backup_text = read_optional_beneath(request.state_dir, backup_path)?
                     .ok_or_else(|| {
                         format!(
                             "backup file '{}' is missing; cannot restore untouched config",
                             backup_path.display()
                         )
                     })?;
-                let root = parse_root(&backup_text, &backup_path)?;
-                let _ = root_object(&root, &backup_path)?;
+                let root = parse_root(&backup_text, backup_path)?;
+                let _ = root_object(&root, backup_path)?;
                 let mut all_refs = BTreeMap::new();
                 if let Some(value) = root.to_serde_value() {
                     collect_refs_value(&value, &mut all_refs);
@@ -368,12 +372,15 @@ pub(super) fn restore_impl(
         restore_previous_target(&project_root, &target, current_text.as_deref());
         return Err(err);
     }
-    if let Some(backup_path) = &entry.backup_path
-        && let Err(err) = remove_file_beneath(request.state_dir, Path::new(backup_path))
+    if let Some(backup_path) = &backup_path
+        && let Err(err) = remove_file_beneath(request.state_dir, backup_path)
     {
         say(
             output,
-            &format!("Warning: could not remove backup '{}': {err}", backup_path),
+            &format!(
+                "Warning: could not remove backup '{}': {err}",
+                backup_path.display()
+            ),
         )?;
     }
     for key in &conflicts {
