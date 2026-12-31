@@ -321,6 +321,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_local_spellings_of_a_local_path_are_resolved() {
+        let known = std::env::current_exe().unwrap();
+        let text = known.to_str().unwrap();
+        assert!(same_location(&known, &known));
+        assert!(same_location(Path::new(&text.to_uppercase()), &known));
+        // Resolves to the same file, so refusing it shows it was not resolved.
+        let device = PathBuf::from(format!(r"\\.\{text}"));
+        assert!(locations_match(&device, &known));
+        assert!(!same_location(&device, &known));
+    }
+
+    #[test]
     fn paths_that_name_a_host_are_recognized() {
         for path in [
             r"\\host\share\kalari.db",
