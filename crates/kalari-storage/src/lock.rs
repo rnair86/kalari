@@ -116,7 +116,10 @@ impl MigrationLease {
         Database::open_leased(db_path, Arc::clone(&self.lease))
     }
 
-    pub(crate) fn require_held(&self, db_path: &Path) -> Result<()> {
+    /// Fail unless `db_path` lives in one of the folders this migration holds.
+    /// Migration steps outside this crate call this before touching the
+    /// source, so an unheld staging call fails instead of racing a session.
+    pub fn require_held(&self, db_path: &Path) -> Result<()> {
         let root = canonical_root(db_path)?;
         if !self.roots.contains(&root) {
             return Err(KalariError::Storage(format!(

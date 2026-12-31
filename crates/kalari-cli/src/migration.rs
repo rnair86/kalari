@@ -4,6 +4,7 @@
 //! stops after locking both installations, since only the catalog can be staged
 //! so far and nothing publishes it.
 
+use crate::adapters::safe_fs::{read_optional_beneath, write_atomic_beneath};
 use crate::adapters::{
     BypassContext, ManagedTarget, RouteInventory, SIDECAR_FILE, TargetStatus, inspect_routes,
     locations_match, resolve_location, say, sidecar_path,
@@ -19,7 +20,7 @@ use kalari_storage::{
     CatalogInventory, ConfigSource, LEASE_FILE, LOCK_FILE, MigrationLease, inspect_catalog,
 };
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 const DB_VAR: &str = "KALARI_DB_PATH";
 
@@ -98,6 +99,214 @@ pub fn lock_plan(
         return Err("the installation changed while preparing to move it; retry".to_string());
     }
     Ok(lease)
+}
+
+/// Copy the plan's companions beneath the staged root and verify them there.
+///
+/// Call after `stage_catalog`, while the migration lease is held: every
+/// companion is re-read, compared with the revision the preview recorded,
+/// then written beneath `staged_root` and read back. Skill packages are
+/// checked with the `SkillStore` digest convention on both sides. The first
+/// drifted, missing, linked or escaping companion aborts staging; the active
+/// installation is only ever read, while the operation-owned staged folder
+/// keeps whatever verified before for the next recovery step.
+pub fn stage_companions(
+    lease: &MigrationLease,
+    plan: &MigrationPlan,
+    staged_root: &Path,
+) -> Result<(), String> {
+    lease
+        .require_held(&plan.source)
+        .map_err(|err| err.to_string())?;
+    require_unblocked(plan)?;
+    if !staged_root.is_dir() {
+        return Err(format!(
+            "'{}' is not a staged folder; stage the catalog first",
+            staged_root.display()
+        ));
+    }
+    let source_root = parent_of(&plan.source)?;
+    for companion in &plan.companions {
+        let relative = relative_path(source_root, &companion.path)?;
+        let staged = staged_root.join(&relative);
+        let result = match &companion.expected_revision {
+            Some(revision) => {
+                stage_file(source_root, &companion.path, staged_root, &staged, revision)
+            }
+            None => stage_package(&companion.path, staged_root, &staged),
+        };
+        if let Err(reason) = result {
+            let leftover = match remove_staged(&staged) {
+                Ok(()) => String::new(),
+                Err(err) => format!("; remove '{}' by hand: {err}", staged.display()),
+            };
+            return Err(format!("{reason}{leftover}"));
+        }
+    }
+    Ok(())
+}
+
+/// The companion's path relative to the source root, refusing escapes.
+fn relative_path(source_root: &Path, companion: &Path) -> Result<PathBuf, String> {
+    let relative = companion.strip_prefix(source_root).map_err(|_| {
+        format!(
+            "'{}' is outside the source folder '{}'",
+            companion.display(),
+            source_root.display()
+        )
+    })?;
+    let escapes = relative.components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        )
+    });
+    if relative.as_os_str().is_empty() || escapes {
+        return Err(format!(
+            "'{}' escapes the source folder '{}'",
+            companion.display(),
+            source_root.display()
+        ));
+    }
+    Ok(relative.to_path_buf())
+}
+
+/// Remove a staged companion that failed verification. Only operation-owned
+/// staged copies are ever removed; the source is never touched.
+fn remove_staged(staged: &Path) -> Result<(), std::io::Error> {
+    let removed = if !is_link(staged) && staged.is_dir() {
+        std::fs::remove_dir_all(staged)
+    } else {
+        std::fs::remove_file(staged)
+    };
+    match removed {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+fn short_revision(sha256: &str) -> &str {
+    sha256.get(..12).unwrap_or(sha256)
+}
+
+/// Copy one revisioned companion file and check what reached the staged copy.
+fn stage_file(
+    source_root: &Path,
+    source: &Path,
+    staged_root: &Path,
+    staged: &Path,
+    revision: &str,
+) -> Result<(), String> {
+    if is_link(source) {
+        return Err(link_blocker(source));
+    }
+    let text = read_optional_beneath(source_root, source)?
+        .ok_or_else(|| format!("'{}' is missing", source.display()))?;
+    if sha256_hex(text.as_bytes()) != revision {
+        return Err(format!(
+            "'{}' changed since the preview (revision {})",
+            source.display(),
+            short_revision(&sha256_hex(text.as_bytes()))
+        ));
+    }
+    write_atomic_beneath(staged_root, staged, text.as_bytes())?;
+    let staged_text = read_optional_beneath(staged_root, staged)?
+        .ok_or_else(|| format!("the staged copy of '{}' is missing", source.display()))?;
+    if sha256_hex(staged_text.as_bytes()) != revision {
+        return Err(format!(
+            "the staged copy of '{}' does not match the preview (revision {})",
+            source.display(),
+            short_revision(revision)
+        ));
+    }
+    Ok(())
+}
+
+/// Copy one skill package and check it with the `SkillStore` digest convention.
+fn stage_package(source: &Path, staged_root: &Path, staged: &Path) -> Result<(), String> {
+    let digest = source
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("skill package digest '{}' is not valid", source.display()))?;
+    if is_link(source) {
+        return Err(link_blocker(source));
+    }
+    if !source.is_dir() {
+        return Err(format!("'{}' is missing", source.display()));
+    }
+    // The source tree must still be the package the catalog names.
+    let skills = source
+        .parent()
+        .ok_or_else(|| format!("'{}' does not name a package", source.display()))?;
+    SkillStore::new(skills.to_path_buf())
+        .verify(digest)
+        .map_err(|err| err.to_string())?;
+    let mut files = Vec::new();
+    collect_package(source, source, &mut files)?;
+    if files.is_empty() {
+        // The staged root is private to this operation, so its folders are ours.
+        std::fs::create_dir_all(staged)
+            .map_err(|err| format!("cannot create '{}': {err}", staged.display()))?;
+    }
+    for (relative, bytes) in &files {
+        write_atomic_beneath(staged_root, &staged.join(relative), bytes)?;
+    }
+    SkillStore::new(staged_skills_root(staged_root, staged)?)
+        .verify(digest)
+        .map_err(|err| format!("the staged copy failed verification: {err}"))?;
+    Ok(())
+}
+
+/// The staged `skills` folder holding a staged package.
+fn staged_skills_root(staged_root: &Path, staged: &Path) -> Result<PathBuf, String> {
+    let relative = relative_path(staged_root, staged)?;
+    let skills = relative.components().next().ok_or_else(|| {
+        format!(
+            "'{}' is not beneath '{}'",
+            staged.display(),
+            staged_root.display()
+        )
+    })?;
+    Ok(staged_root.join(skills))
+}
+
+/// List every regular file in a skill package, refusing links.
+fn collect_package(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<(PathBuf, Vec<u8>)>,
+) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|err| format!("cannot read '{}': {err}", dir.display()))?;
+    for entry in entries {
+        let path = entry
+            .map_err(|err| format!("cannot read '{}': {err}", dir.display()))?
+            .path();
+        let kind = std::fs::symlink_metadata(&path)
+            .map_err(|err| format!("cannot inspect '{}': {err}", path.display()))?
+            .file_type();
+        if kind.is_symlink() {
+            return Err(link_blocker(&path));
+        }
+        if kind.is_dir() {
+            collect_package(root, &path, files)?;
+        } else if kind.is_file() {
+            let relative = path.strip_prefix(root).map_err(|_| {
+                format!(
+                    "'{}' escapes the package '{}'",
+                    path.display(),
+                    root.display()
+                )
+            })?;
+            let bytes = std::fs::read(&path)
+                .map_err(|err| format!("cannot read '{}': {err}", path.display()))?;
+            files.push((relative.to_path_buf(), bytes));
+        } else {
+            return Err(format!("refusing to stage non-file '{}'", path.display()));
+        }
+    }
+    Ok(())
 }
 
 fn require_unblocked(plan: &MigrationPlan) -> Result<(), String> {

@@ -7,7 +7,7 @@ pub mod claude_code;
 mod inventory;
 pub mod opencode;
 mod restore;
-mod safe_fs;
+pub(crate) mod safe_fs;
 mod scrub;
 mod sidecar;
 
