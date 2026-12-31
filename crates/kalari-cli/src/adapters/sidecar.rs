@@ -75,7 +75,12 @@ pub(super) fn read_sidecar(state_dir: &Path) -> Result<SidecarFile, String> {
         }
         Err(err) => return Err(format!("cannot read '{}': {err}", path.display())),
     };
-    let sidecar: SidecarFile = serde_json::from_str(&text).map_err(|err| {
+    parse_sidecar(&text, state_dir)
+}
+
+pub(super) fn parse_sidecar(text: &str, state_dir: &Path) -> Result<SidecarFile, String> {
+    let path = sidecar_path(state_dir);
+    let sidecar: SidecarFile = serde_json::from_str(text).map_err(|err| {
         format!(
             "invalid '{}': JSON error at line {} column {}",
             path.display(),

@@ -6,6 +6,7 @@
 pub mod claude_code;
 mod inventory;
 pub mod opencode;
+mod rebind;
 mod restore;
 pub(crate) mod safe_fs;
 mod scrub;
@@ -34,6 +35,8 @@ use std::path::{Path, PathBuf};
 pub use claude_code::ClaudeCodeAdapter;
 pub use inventory::{Backup, ManagedTarget, RouteInventory, TargetStatus, inspect_routes};
 pub use opencode::OpenCodeAdapter;
+pub(crate) use rebind::plan_rebind;
+pub use rebind::{DatabaseEdit, Rebind, TargetPatch};
 pub use sidecar::{ManagedConfig, SIDECAR_FILE, sidecar_path};
 
 /// Server key Kalari inserts into project-local agent configs.
@@ -145,6 +148,8 @@ pub(super) trait Format: Sync {
     fn per_project_servers<'a>(&self, _config: &'a Value) -> Vec<(String, &'a Map<String, Value>)> {
         Vec::new()
     }
+    /// Field of a server entry holding the launch arguments.
+    fn arguments_field(&self) -> &'static str;
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String>;
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value;
     /// Extract `(command, args)` from a Kalari-shaped entry, if present.

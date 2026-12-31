@@ -60,7 +60,9 @@ pub fn inspect_routes(
     let records = read_sidecar(context.state_dir)?.entries;
     let mut inventory = RouteInventory::default();
     for record in &records {
-        inspect_record(record, context.state_dir, source_db, &mut inventory);
+        let inspected = inspect_record(record, context.state_dir, source_db);
+        inventory.targets.extend(inspected.targets);
+        inventory.backups.extend(inspected.backups);
     }
     for name in ADAPTER_NAMES {
         if let Some(format) = format_for(name) {
@@ -70,12 +72,13 @@ pub fn inspect_routes(
     Ok(inventory)
 }
 
-fn inspect_record(
+/// List the entries and backup of one record.
+pub(super) fn inspect_record(
     record: &ManagedConfig,
     state_dir: &Path,
     source_db: &Path,
-    inventory: &mut RouteInventory,
-) {
+) -> RouteInventory {
+    let mut inventory = RouteInventory::default();
     let format = format_for(&record.agent);
     let backup = inspect_backup(record, state_dir);
     let config = match format {
@@ -101,6 +104,7 @@ fn inspect_record(
         });
     }
     inventory.backups.extend(backup.ok().flatten());
+    inventory
 }
 
 fn inspect_backup(record: &ManagedConfig, state_dir: &Path) -> Result<Option<Backup>, String> {

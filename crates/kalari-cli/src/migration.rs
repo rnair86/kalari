@@ -6,8 +6,8 @@
 
 use crate::adapters::safe_fs::{read_optional_beneath, write_atomic_beneath};
 use crate::adapters::{
-    BypassContext, ManagedTarget, RouteInventory, SIDECAR_FILE, TargetStatus, inspect_routes,
-    locations_match, resolve_location, say, sidecar_path,
+    BypassContext, ManagedTarget, Rebind, RouteInventory, SIDECAR_FILE, TargetStatus,
+    inspect_routes, locations_match, plan_rebind, resolve_location, say, sidecar_path,
 };
 use crate::cmd_review::escape_control_chars;
 use crate::paths::{
@@ -144,6 +144,31 @@ pub fn stage_companions(
         }
     }
     Ok(())
+}
+
+/// Prepare the edits that point the plan's agent entries at the destination.
+///
+/// Call while the migration lease is held. Nothing is written: publishing the
+/// edits needs a journal that can finish or undo them.
+pub fn prepare_rebind(lease: &MigrationLease, plan: &MigrationPlan) -> Result<Rebind, String> {
+    lease
+        .require_held(&plan.source)
+        .map_err(|err| err.to_string())?;
+    require_unblocked(plan)?;
+    let source_root = parent_of(&plan.source)?;
+    let destination = plan.destination.to_str().ok_or_else(|| {
+        format!(
+            "'{}' is not valid Unicode, so an agent config cannot name it",
+            plan.destination.display()
+        )
+    })?;
+    let sidecar = sidecar_path(source_root);
+    let Some(text) = read_optional_beneath(source_root, &sidecar)? else {
+        return Ok(Rebind {
+            patches: Vec::new(),
+        });
+    };
+    plan_rebind(&text, source_root, &plan.source, destination, &plan.targets)
 }
 
 /// The companion's path relative to the source root, refusing escapes.

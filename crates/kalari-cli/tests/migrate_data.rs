@@ -1,8 +1,10 @@
 //! `kalari migrate-data` through the real binary, and the steps it will be
 //! built from through the library.
 
+use kalari_cli::adapters::{BypassContext, Rebind, TargetPatch, inspect_routes};
 use kalari_cli::migration::{
-    Companion, MigrationPlan, PreviewRequest, lock_plan, plan_migration, stage_companions,
+    Companion, MigrationPlan, PreviewRequest, lock_plan, plan_migration, prepare_rebind,
+    stage_companions,
 };
 use kalari_core::{HistoryQuery, sha256_hex};
 use kalari_skills::archive::SkillPackage;
@@ -1438,4 +1440,73 @@ fn a_linked_backup_aborts_staging() {
             .unwrap(),
     );
     assert!(!staged_backup.exists());
+}
+
+/// The plan for a legacy profile, including its agent entries.
+fn planned_routes(profile: &Profile) -> MigrationPlan {
+    let mut plan = planned_companions(profile);
+    let source_root = plan.source.parent().unwrap().to_path_buf();
+    let context = BypassContext {
+        project_root: &source_root,
+        state_dir: &source_root,
+        home: None,
+        opencode_config_dir: None,
+        db_path: None,
+        exe: None,
+    };
+    plan.targets = inspect_routes(&context, &plan.source).unwrap().targets;
+    plan
+}
+
+/// Prepare the agent edits, which must not change anything on disk.
+fn prepare(profile: &Profile, plan: &MigrationPlan) -> Result<Rebind, String> {
+    let lease = lock_both(profile);
+    let before = tree(&profile.root);
+    let rebind = prepare_rebind(&lease, plan);
+    assert_eq!(tree(&profile.root), before, "preparing changed the disk");
+    rebind
+}
+
+fn patch_for<'a>(rebind: &'a Rebind, path: &Path) -> &'a TargetPatch {
+    let found: Vec<_> = rebind.patches.iter().filter(|p| p.path == path).collect();
+    assert_eq!(found.len(), 1, "expected one patch for {path:?}");
+    found[0]
+}
+
+#[test]
+fn only_the_database_argument_of_a_managed_entry_changes() {
+    let profile = Profile::with_legacy();
+    // Comments, a byte order mark and Windows line endings must all survive.
+    let claude = profile.claude_config();
+    let text = std::fs::read_to_string(&claude)
+        .unwrap()
+        .replace("\r\n", "\n");
+    let text = text.replacen(
+        '{',
+        &format!("{{\n  // mine\n  \"token\": \"{CANARY}\","),
+        1,
+    );
+    std::fs::write(&claude, format!("\u{feff}{}", text.replace('\n', "\r\n"))).unwrap();
+
+    let rebind = prepare(&profile, &planned_routes(&profile)).unwrap();
+    assert_eq!(rebind.patches.len(), 2);
+    for path in [claude, profile.opencode_config()] {
+        let before = std::fs::read_to_string(&path).unwrap();
+        let old = json!(profile.legacy_db()).to_string();
+        assert_eq!(before.matches(&old).count(), 1);
+        let expected = before.replace(&old, &json!(profile.new_db()).to_string());
+
+        let patch = patch_for(&rebind, &path);
+        let after = patch.apply(&before).unwrap();
+        assert_eq!(after, expected);
+        assert_eq!(patch.before_revision, sha256_hex(before.as_bytes()));
+        assert_eq!(patch.after_revision, sha256_hex(after.as_bytes()));
+        assert_eq!(patch.revert(&after).unwrap(), before);
+        // A file that anyone changed since is never edited, in either direction.
+        assert!(patch.apply(&after).is_err());
+        assert!(patch.apply(&format!("{before} ")).is_err());
+        assert!(patch.revert(&format!("{after} ")).is_err());
+        // What a journal would keep holds nothing else from the file.
+        assert!(!format!("{patch:?}").contains(CANARY));
+    }
 }
