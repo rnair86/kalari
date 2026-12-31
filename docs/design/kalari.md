@@ -225,6 +225,7 @@ Use `kalari migrate-data --dry-run` for inspection, `kalari migrate-data` to con
 * **`managed-configs.json`:** Maps `(project_root, agent_name, target_file_path)` to managed server keys, scrubbed original server definitions, backup path, and last synced SHA-256 hash.
 * **`skills/<sha256>/`:** Immutable content-addressed skill directories.
 * **`kalari.db`:** SQLite with `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`.
+* **`.staging-<operation id>/`:** Private folder in which a migration builds and verifies its copy before publishing it. Removed when staging fails.
 
 ### 5.2 SQLite Schema
 

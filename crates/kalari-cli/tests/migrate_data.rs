@@ -1,7 +1,11 @@
 //! `kalari migrate-data` through the real binary.
 
 use kalari_cli::migration::{PreviewRequest, lock_plan, plan_migration};
-use kalari_storage::{AdvisoryLock, Database, LEASE_FILE, LOCK_FILE, Lease, MigrationLease};
+use kalari_core::HistoryQuery;
+use kalari_storage::{
+    AdvisoryLock, Database, LEASE_FILE, LOCK_FILE, Lease, MigrationLease, inspect_catalog,
+    stage_catalog,
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
@@ -777,4 +781,189 @@ fn a_source_that_changed_since_the_preview_is_not_migrated() {
     // The child really ran its half.
     let config = std::fs::read_to_string(profile.legacy_db().with_file_name("config.toml"));
     assert!(config.unwrap().contains("edited"));
+}
+
+/// Leave the legacy catalog as a killed session does: its last changes are
+/// committed, but only in the write-ahead log.
+fn interrupt_session(profile: &Profile) {
+    let db_path = profile.legacy_db();
+    let session = Database::open(&db_path).unwrap();
+    session
+        .connection()
+        .execute_batch(
+            "UPDATE approved_servers SET status = 'changed_held', pending_hash = 'p',
+               pending_command_json = '{}';
+             INSERT INTO approved_tools (server_name, tool_name, status, pending_description)
+               VALUES ('demo', 'late', 'new_held', 'held while interrupted');
+             INSERT INTO skill_versions VALUES ('s', 'c0', 'd0', 1);
+             INSERT INTO activity_events (ts, session_id, project_root, event_kind, outcome)
+               VALUES (3, 'late', 'p', 'call', 'started');",
+        )
+        .unwrap();
+    let files = ["kalari.db", "kalari.db-wal", "kalari.db-shm"].map(|name| {
+        let path = db_path.with_file_name(name);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    drop(session);
+    for (path, bytes) in files {
+        std::fs::write(path, bytes).unwrap();
+    }
+}
+
+fn lock_both(profile: &Profile) -> MigrationLease {
+    std::fs::create_dir_all(profile.new_root()).unwrap();
+    MigrationLease::acquire(&profile.legacy_db(), &profile.new_db()).unwrap()
+}
+
+#[test]
+fn staging_keeps_changes_that_are_only_in_the_write_ahead_log() {
+    let profile = Profile::with_legacy();
+    interrupt_session(&profile);
+    let source = profile.legacy_db();
+    // Copying the main file alone would lose them.
+    let naive = profile.root.join("naive.db");
+    std::fs::copy(&source, &naive).unwrap();
+    assert_eq!(inspect_catalog(&naive).unwrap().history_events, 2);
+
+    let lease = lock_both(&profile);
+    let before = tree(source.parent().unwrap());
+    let staged = stage_catalog(&lease, &source, &profile.new_db(), "op1").unwrap();
+
+    assert_eq!(tree(source.parent().unwrap()), before);
+    assert_eq!(staged, profile.new_root().join(".staging-op1/kalari.db"));
+    let files = std::fs::read_dir(staged.parent().unwrap()).unwrap();
+    assert_eq!(files.count(), 1, "a snapshot is one self-contained file");
+    assert!(!profile.new_db().exists());
+
+    let copy = Database::open(&staged).unwrap();
+    let held = copy.list_pending_tools(None).unwrap();
+    let held: Vec<_> = held.iter().map(|tool| tool.tool_name.as_str()).collect();
+    assert_eq!(held, ["b", "late"]);
+    assert_eq!(copy.list_pending_servers(None).unwrap().len(), 1);
+    let events = copy
+        .query_activity_events(&HistoryQuery::default())
+        .unwrap();
+    let mut sessions: Vec<_> = events.iter().map(|e| (e.ts, &*e.session_id)).collect();
+    sessions.sort();
+    assert_eq!(sessions, [(1, "s"), (2, "s"), (3, "late")]);
+    drop(copy);
+    assert_eq!(inspect_catalog(&staged).unwrap().skill_versions, 2);
+}
+
+/// Try to stage and require an error that changes neither folder.
+fn refused_to_stage(profile: &Profile, operation_id: &str) -> String {
+    let lease = lock_both(profile);
+    let before = tree(&profile.root);
+    let result = stage_catalog(
+        &lease,
+        &profile.legacy_db(),
+        &profile.new_db(),
+        operation_id,
+    );
+    let message = result.expect_err("staging succeeded").to_string();
+    assert_eq!(tree(&profile.root), before, "{message}");
+    message
+}
+
+#[test]
+fn a_damaged_source_is_not_staged() {
+    let constraint = Profile::with_legacy();
+    // Readable and countable, so only an integrity check notices.
+    Database::open(constraint.legacy_db())
+        .unwrap()
+        .connection()
+        .execute_batch(
+            "PRAGMA ignore_check_constraints = ON; UPDATE approved_tools SET status = 'bogus';",
+        )
+        .unwrap();
+    let message = refused_to_stage(&constraint, "op1");
+    assert!(message.contains("integrity"), "{message}");
+    assert!(message.contains("kalari.db"), "{message}");
+
+    let truncated = Profile::with_legacy();
+    let bytes = std::fs::read(truncated.legacy_db()).unwrap();
+    std::fs::write(truncated.legacy_db(), &bytes[..bytes.len() / 2]).unwrap();
+    let message = refused_to_stage(&truncated, "op1");
+    assert!(message.contains("kalari.db"), "{message}");
+}
+
+#[test]
+fn a_missing_source_is_reported_and_not_created() {
+    let profile = Profile::with_legacy();
+    std::fs::remove_file(profile.legacy_db()).unwrap();
+    let message = refused_to_stage(&profile, "op1");
+    assert!(message.contains("no database at"), "{message}");
+}
+
+#[test]
+fn a_folder_left_by_another_operation_is_never_touched() {
+    let profile = Profile::with_legacy();
+    let folder = profile.new_root().join(".staging-op1");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("kalari.db"), "someone else's").unwrap();
+    let message = refused_to_stage(&profile, "op1");
+    assert!(message.contains(".staging-op1"), "{message}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staged_catalog_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let profile = Profile::with_legacy();
+    let lease = lock_both(&profile);
+    let staged = stage_catalog(&lease, &profile.legacy_db(), &profile.new_db(), "op1").unwrap();
+    let folder = std::fs::metadata(staged.parent().unwrap()).unwrap();
+    assert_eq!(folder.permissions().mode() & 0o777, 0o700);
+}
+
+/// Child half of the test below, which limits what this process can write.
+#[cfg(unix)]
+#[test]
+fn stage_without_space_in_child() {
+    let paths = ["KALARI_TEST_SOURCE", "KALARI_TEST_DESTINATION"].map(std::env::var_os);
+    let [Some(source), Some(destination)] = paths.map(|path| path.map(PathBuf::from)) else {
+        return;
+    };
+    let lease = MigrationLease::acquire(&source, &destination).unwrap();
+    let message = stage_catalog(&lease, &source, &destination, "op1").unwrap_err();
+    println!("refused: {message}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_destination_that_cannot_hold_the_copy_leaves_the_source_in_charge() {
+    let profile = Profile::with_legacy();
+    interrupt_session(&profile);
+    std::fs::create_dir(profile.new_root()).unwrap();
+    // Taking the leases creates their files, which is not under test.
+    drop(lock_both(&profile));
+    let before = tree(&profile.root);
+    let test = std::env::current_exe().unwrap();
+    let output = profile
+        .command(
+            "sh",
+            &[
+                "-c",
+                // Ignoring the signal turns the limit into a write error.
+                "trap '' XFSZ; ulimit -f 8; exec \"$@\"",
+                "sh",
+                test.to_str().unwrap(),
+                "--exact",
+                "stage_without_space_in_child",
+                "--nocapture",
+            ],
+        )
+        .env("KALARI_TEST_SOURCE", profile.legacy_db())
+        .env("KALARI_TEST_DESTINATION", profile.new_db())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        stdout.contains("refused: ") && stdout.contains("cannot write"),
+        "{stdout}"
+    );
+    assert_eq!(tree(&profile.root), before);
+    assert!(profile.kalari(&["history"]).status.success());
 }

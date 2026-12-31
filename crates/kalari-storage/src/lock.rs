@@ -112,6 +112,11 @@ impl MigrationLease {
     /// refused, because this lease excludes the shared one it needs. The folders
     /// stay held until the database closes too.
     pub fn open_database(&self, db_path: &Path) -> Result<Database> {
+        self.require_held(db_path)?;
+        Database::open_leased(db_path, Arc::clone(&self.lease))
+    }
+
+    pub(crate) fn require_held(&self, db_path: &Path) -> Result<()> {
         let root = canonical_root(db_path)?;
         if !self.roots.contains(&root) {
             return Err(KalariError::Storage(format!(
@@ -119,7 +124,7 @@ impl MigrationLease {
                 root.display()
             )));
         }
-        Database::open_leased(db_path, Arc::clone(&self.lease))
+        Ok(())
     }
 }
 

@@ -8,7 +8,7 @@ rust-version.workspace = true
 [dependencies]
 kalari-core.workspace = true
 keyring.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 serde_json.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
