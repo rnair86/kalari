@@ -1,0 +1,2 @@
+old: median 48.2 ms, slowest 57.5 ms, 40 launches
+new: median 49.4 ms, slowest 74.6 ms, 40 launches

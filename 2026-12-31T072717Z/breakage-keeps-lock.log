@@ -1,0 +1,9 @@
+Deliberate breakage at 16fd395be158c1733cf589d735ca138a1de60495: a failed attempt keeps the locks it took
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.45s
+test a_destination_in_use_leaves_the_source_free ... FAILED
+test result: FAILED. 23 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.08s
+error: test failed, to rerun pass `-p kalari-cli --test migrate_data`
+test lock::tests::a_failed_migration_lease_releases_the_root_it_already_held ... FAILED
+test result: FAILED. 35 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 1.09s
+error: test failed, to rerun pass `-p kalari-storage --lib`
+error: 2 targets failed:

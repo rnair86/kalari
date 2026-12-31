@@ -1,0 +1,31 @@
+Deliberate breakage at 16fd395be158c1733cf589d735ca138a1de60495: sessions take the lease exclusively
+test cmd_history::tests::run_history_respects_tail_and_server_filters_and_never_prints_secrets ... FAILED
+test result: FAILED. 16 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s
+test a_legacy_installation_is_listed_with_every_file_and_agent_route ... FAILED
+test a_relative_source_is_rejected ... FAILED
+test a_command_waiting_for_an_answer_keeps_a_migration_out ... FAILED
+test a_sidecar_cannot_point_the_preview_outside_its_folders ... FAILED
+test a_source_that_changed_since_the_preview_is_not_migrated ... FAILED
+test an_entry_that_starts_another_database_is_left_alone ... FAILED
+test a_destination_in_use_leaves_the_source_free ... FAILED
+test overlapping_roots_are_rejected ... FAILED
+test entries_that_no_longer_match_their_record_block_the_move ... FAILED
+test a_destination_that_is_in_use_is_rejected ... FAILED
+test a_running_session_does_not_hide_its_latest_changes ... FAILED
+test an_environment_override_makes_the_source_ambiguous ... FAILED
+test an_explicit_source_works_without_a_legacy_location ... FAILED
+test an_entry_edited_without_changing_its_database_blocks_the_move ... FAILED
+test other_settings_in_an_agent_config_do_not_block_the_move ... FAILED
+test ordinary_commands_are_refused_during_a_migration ... FAILED
+test migrating_an_idle_installation_stops_before_moving_anything ... FAILED
+test unmanaged_entries_that_start_the_source_are_listed_for_manual_update ... FAILED
+test entries_added_for_one_project_in_the_global_claude_config_are_listed ... FAILED
+test damaged_companions_block_the_move ... FAILED
+test sessions_share_a_catalog_and_keep_a_migration_out ... FAILED
+test result: FAILED. 3 passed; 21 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.37s
+test lock::tests::ordinary_sessions_share_a_root_and_keep_a_migration_out ... FAILED
+test onboard::tests::concurrent_add_server_writes_preserve_all_four_servers ... FAILED
+test history::tests::sqlite_store_reuses_its_connection_and_sees_external_commits ... FAILED
+test db::tests::wal_handles_concurrent_multi_connection_writes ... FAILED
+test inventory::tests::changes_still_in_the_wal_of_an_open_session_are_counted ... FAILED
+test result: FAILED. 31 passed; 5 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.53s

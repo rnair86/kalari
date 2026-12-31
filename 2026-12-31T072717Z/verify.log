@@ -1,0 +1,38 @@
+== setup
+$ kalari connect claude-code --yes --project <fixture>\project --db <fixture>\data\kalari\kalari.db [exit 0, 1472 ms]
+PASS legacy installation created and connected
+== AC1 two sessions share one catalog
+session started (default database): tools/list -> ['load_skill']
+session started (--db <fixture>\data\kalari\kalari.db): tools/list -> ['load_skill']
+PASS both sessions list tools at the same time
+== AC2 a migration is refused while anything uses the installation
+$ kalari migrate-data [exit 1, 44 ms]
+  kalari migrate-data: storage error: '<fixture>\data\kalari' is in use; stop every agent session and Kalari command that uses it, then retry
+PASS two sessions: refused, data unchanged
+$ kalari migrate-data [exit 1, 41 ms]
+  kalari migrate-data: storage error: '<fixture>\data\kalari' is in use; stop every agent session and Kalari command that uses it, then retry
+PASS one session left, started with --db: refused, data unchanged
+$ kalari migrate-data --dry-run [exit 0, 43 ms]
+PASS the preview still works beside a session
+connect is waiting for an answer
+$ kalari migrate-data [exit 1, 50 ms]
+  kalari migrate-data: storage error: '<fixture>\data\kalari' is in use; stop every agent session and Kalari command that uses it, then retry
+PASS a waiting command: refused, data unchanged
+== AC3 the second folder is unavailable
+session started (--db <fixture>\home\.kalari\kalari.db): tools/list -> ['load_skill']
+$ kalari migrate-data [exit 1, 34 ms]
+  kalari migrate-data: the destination is already in use: '<fixture>\home\.kalari\kalari.db' exists
+PASS refused
+$ kalari history [exit 0, 54 ms]
+PASS the source works right afterwards
+$ kalari migrate-data [exit 1, 47 ms]
+  kalari migrate-data: storage error: '<fixture>\home\.kalari' is in use; stop every agent session and Kalari command that uses it, then retry
+PASS another program holds the destination's kalari.lock: refused, data unchanged
+$ kalari history [exit 0, 42 ms]
+PASS the source works while the destination is still held
+== nothing in use
+$ kalari migrate-data [exit 1, 48 ms]
+  kalari migrate-data: this release cannot move data yet, and nothing was moved; pass --dry-run to preview the move
+PASS both folders were free; stops because moving is not built
+PASS no catalog created in the destination
+failures=0
