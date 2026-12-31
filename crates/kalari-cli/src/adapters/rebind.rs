@@ -3,7 +3,7 @@
 //! Nothing here writes. Each edit replaces one string in one agent config and
 //! can be undone exactly, so an interrupted migration can finish or go back.
 
-use super::inventory::{ManagedTarget, TargetStatus, inspect_record};
+use super::inventory::{ManagedTarget, RouteInventory, TargetStatus, inspect_record};
 use super::safe_fs::read_optional_beneath;
 use super::sidecar::{ManagedConfig, backup_path_for, parse_sidecar, sidecar_text_for};
 use super::{Format, format_for, parse_root, resolve_location, root_object, state_dir_for};
@@ -140,11 +140,15 @@ pub(crate) fn plan_rebind(
     expected: &[ManagedTarget],
 ) -> Result<Rebind, String> {
     let mut sidecar = parse_sidecar(sidecar_text, state_dir)?;
-    let mut found = Vec::new();
+    let inspected: Vec<_> = sidecar
+        .entries
+        .iter()
+        .map(|record| inspect_record(record, state_dir, source_db))
+        .collect();
     // Several records can own one file, even through different spellings.
     let mut files: BTreeMap<PathBuf, (&Path, Vec<ManagedTarget>)> = BTreeMap::new();
-    for record in &sidecar.entries {
-        for target in inspect_record(record, state_dir, source_db).targets {
+    for (record, routes) in sidecar.entries.iter().zip(&inspected) {
+        for target in &routes.targets {
             if let TargetStatus::Blocked(reason) = &target.status {
                 let section = format_for(&target.agent).map_or("", Format::servers_section);
                 return Err(format!(
@@ -153,7 +157,6 @@ pub(crate) fn plan_rebind(
                     target.path.display()
                 ));
             }
-            found.push(target.clone());
             if target.status != TargetStatus::Ready {
                 continue;
             }
@@ -164,11 +167,15 @@ pub(crate) fn plan_rebind(
                 (other.section, &other.key) == (target.section, &target.key)
             };
             if !targets.iter().any(same_entry) {
-                targets.push(target);
+                targets.push(target.clone());
             }
         }
     }
-    if found != expected {
+    if !inspected
+        .iter()
+        .flat_map(|routes| &routes.targets)
+        .eq(expected)
+    {
         return Err("the agent entries changed since the preview; retry".to_string());
     }
     let mut rebind = Rebind::default();
@@ -179,8 +186,8 @@ pub(crate) fn plan_rebind(
         patched.insert(file, revisions);
         rebind.patches.push(patch);
     }
-    for record in &mut sidecar.entries {
-        rebind_record(record, state_dir, source_db, destination_db, &patched)?;
+    for (record, routes) in sidecar.entries.iter_mut().zip(&inspected) {
+        rebind_record(record, routes, destination_db, &patched)?;
     }
     rebind.sidecar = Some(sidecar_text_for(&sidecar)?);
     Ok(rebind)
@@ -189,12 +196,10 @@ pub(crate) fn plan_rebind(
 /// Make a record describe the destination and the edited agent config.
 fn rebind_record(
     record: &mut ManagedConfig,
-    state_dir: &Path,
-    source_db: &Path,
+    inspected: &RouteInventory,
     destination_db: &str,
     patched: &BTreeMap<PathBuf, (String, String)>,
 ) -> Result<(), String> {
-    let inspected = inspect_record(record, state_dir, source_db);
     if record.backup_path.is_some() {
         if inspected.backups.is_empty() {
             return Err(format!(
@@ -252,6 +257,14 @@ fn plan_patch(
     let path = &targets[0].path;
     let text = read_optional_beneath(project_root, path)?
         .ok_or_else(|| format!("'{}' no longer exists", path.display()))?;
+    let before_revision = sha256_hex(text.as_bytes());
+    // Editors do not take part in the migration lease.
+    if targets
+        .iter()
+        .any(|target| target.expected_revision.as_ref() != Some(&before_revision))
+    {
+        return Err(format!("'{}' is being edited; retry", path.display()));
+    }
     let root = root_object(&parse_root(&text, path)?, path)?;
     let mut edits = Vec::new();
     for target in targets {
@@ -271,7 +284,7 @@ fn plan_patch(
     let mut patch = TargetPatch {
         project_root: project_root.to_path_buf(),
         path: path.clone(),
-        before_revision: sha256_hex(text.as_bytes()),
+        before_revision,
         after_revision: String::new(),
         edits,
     };
