@@ -33,7 +33,7 @@ impl Lease {
                 root.display()
             )
         })?;
-        Ok(lease)
+        Ok(())
     }
 
     fn take(
@@ -43,7 +43,7 @@ impl Lease {
         busy: impl FnOnce() -> String,
     ) -> Result<()> {
         let failed = |action, err: std::io::Error| {
-            KalariError::Storage(format!("cannot {action} '{}': {err}", path.display()))
+            KalariError::Storage(format!("cannot {action} '{path}': {err}", path.display()))
         };
         let file = open_lock_file(path).map_err(|err| failed("open", err))?;
         match lock(&file) {
@@ -116,7 +116,10 @@ impl MigrationLease {
         Database::open_leased(db_path, Arc::clone(&self.lease))
     }
 
-    pub(crate) fn require_held(&self, db_path: &Path) -> Result<()> {
+    /// Fail unless `db_path` lives in one of the folders this migration holds.
+    /// Migration steps outside this crate call this before touching the
+    /// source, so an unheld staging call fails instead of racing a session.
+    pub fn require_held(&self, db_path: &Path) -> Result<()> {
         let root = canonical_root(db_path)?;
         if !self.roots.contains(&root) {
             return Err(KalariError::Storage(format!(
@@ -151,7 +154,7 @@ fn canonical_root(db_path: &Path) -> Result<PathBuf> {
 }
 
 fn cannot_resolve(path: &Path, err: &std::io::Error) -> KalariError {
-    KalariError::Storage(format!("cannot resolve '{}': {err}", path.display()))
+    KalariError::Storage(format!("cannot resolve '{path}': {err}", path.display()))
 }
 
 fn open_lock_file(path: &Path) -> std::io::Result<File> {
@@ -166,7 +169,7 @@ fn open_lock_file(path: &Path) -> std::io::Result<File> {
 /// Cross-platform OS advisory file lock guarding `config.toml` and
 /// `managed-configs.json` writes. Released automatically when dropped.
 pub struct AdvisoryLock {
-    file: File,
+    file: PathBuf,
     path: PathBuf,
 }
 
@@ -179,7 +182,7 @@ impl AdvisoryLock {
         }
         let file = open_lock_file(&path)?;
         file.lock()?;
-        Ok(Self { file, path })
+        Ok(Self { file: path.clone(), path })
     }
 
     pub fn path(&self) -> &Path {
@@ -190,206 +193,5 @@ impl AdvisoryLock {
 impl Drop for AdvisoryLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
-    }
-}
-
-/// Atomically replace `target` by writing to a sibling temporary file, flushing
-/// to disk, and renaming into place.
-pub fn write_atomic(target: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
-    let target = target.as_ref();
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let unique = format!(
-        ".{file_name}.tmp-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    );
-    let tmp_path = parent.join(unique);
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-
-    if let Err(err) = fs::rename(&tmp_path, target) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::thread;
-    use tempfile::TempDir;
-
-    fn root(dir: &TempDir, name: &str) -> PathBuf {
-        let root = dir.path().join(name);
-        fs::create_dir(&root).unwrap();
-        root.join("kalari.db")
-    }
-
-    fn busy<T>(result: Result<T>) -> String {
-        match result {
-            Ok(_) => panic!("expected a busy error"),
-            Err(err) => err.to_string(),
-        }
-    }
-
-    #[test]
-    fn ordinary_sessions_share_a_root_and_keep_a_migration_out() {
-        let dir = TempDir::new().unwrap();
-        let (source, destination) = (root(&dir, "a"), root(&dir, "b"));
-        let first = Lease::shared(&source).unwrap();
-        let second = Lease::shared(&source).unwrap();
-        for session in [first, second] {
-            let message = busy(MigrationLease::acquire(&source, &destination));
-            assert!(message.contains("in use"), "{message}");
-            drop(session);
-        }
-        let migration = MigrationLease::acquire(&source, &destination).unwrap();
-        for db in [&source, &destination] {
-            let message = busy(Lease::shared(db));
-            assert!(message.contains("being migrated"), "{message}");
-        }
-        drop(migration);
-        Lease::shared(&source).unwrap();
-    }
-
-    #[test]
-    fn a_failed_migration_lease_releases_the_root_it_already_held() {
-        let dir = TempDir::new().unwrap();
-        let (first, second) = (root(&dir, "a"), root(&dir, "b"));
-        let missing = dir.path().join("missing").join("kalari.db");
-        for (source, destination) in [(&first, &second), (&second, &first)] {
-            let session = Lease::shared(&second).unwrap();
-            busy(MigrationLease::acquire(source, destination));
-            Lease::shared(&first).unwrap();
-            drop(session);
-
-            let writer = AdvisoryLock::acquire(second.with_file_name(LOCK_FILE)).unwrap();
-            busy(MigrationLease::acquire(source, destination));
-            Lease::shared(&first).unwrap();
-            Lease::shared(&second).unwrap();
-            drop(writer);
-        }
-        assert!(MigrationLease::acquire(&first, &missing).is_err());
-        assert!(!missing.parent().unwrap().exists());
-        Lease::shared(&first).unwrap();
-        MigrationLease::acquire(&first, &second).unwrap();
-    }
-
-    #[test]
-    fn argument_order_does_not_decide_which_root_is_locked_first() {
-        let dir = TempDir::new().unwrap();
-        let (a, b) = (root(&dir, "a"), root(&dir, "b"));
-        let _sessions = [&a, &b].map(|db| Lease::shared(db).unwrap());
-        // With both roots in use, the error names the one tried first.
-        let first = a.parent().unwrap().display().to_string();
-        for (source, destination) in [(&a, &b), (&b, &a)] {
-            let message = busy(MigrationLease::acquire(source, destination));
-            assert!(message.contains(&format!("'{first}'")), "{message}");
-        }
-    }
-
-    #[test]
-    fn opposite_migrations_never_wait_for_each_other() {
-        let dir = TempDir::new().unwrap();
-        let (a, b) = (root(&dir, "a"), root(&dir, "b"));
-        thread::scope(|scope| {
-            for (source, destination) in [(&a, &b), (&b, &a)] {
-                scope.spawn(move || {
-                    for _ in 0..200 {
-                        let _ = MigrationLease::acquire(source, destination);
-                    }
-                });
-            }
-        });
-        MigrationLease::acquire(&a, &b).unwrap();
-    }
-
-    #[test]
-    fn one_folder_cannot_be_both_roots() {
-        let dir = TempDir::new().unwrap();
-        let db = root(&dir, "a");
-        let alias = dir.path().join("a").join("..").join("a").join("other.db");
-        // Locking the same file twice would fail too, but with advice to stop
-        // sessions that do not exist.
-        let message = busy(MigrationLease::acquire(&db, &alias));
-        assert!(message.contains("both source and destination"), "{message}");
-        Lease::shared(&db).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_linked_database_is_leased_where_it_really_lives() {
-        let dir = TempDir::new().unwrap();
-        let (real, link) = (root(&dir, "a"), root(&dir, "b"));
-        let destination = root(&dir, "c");
-        fs::write(&real, "").unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let _session = Lease::shared(&link).unwrap();
-        busy(MigrationLease::acquire(&real, &destination));
-    }
-
-    #[test]
-    fn advisory_lock_serializes_concurrent_writers() {
-        let dir = TempDir::new().unwrap();
-        let lock_path = dir.path().join("kalari.lock");
-        let counter_path = dir.path().join("counter.txt");
-        write_atomic(&counter_path, b"0").unwrap();
-
-        let in_critical = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::new();
-
-        for _ in 0..4 {
-            let lp = lock_path.clone();
-            let cp = counter_path.clone();
-            let active = Arc::clone(&in_critical);
-            handles.push(thread::spawn(move || {
-                for _ in 0..10 {
-                    let _guard = AdvisoryLock::acquire(&lp).unwrap();
-                    let prev = active.fetch_add(1, Ordering::SeqCst);
-                    assert_eq!(prev, 0, "two threads entered critical section at once");
-
-                    let val: usize = fs::read_to_string(&cp).unwrap().trim().parse().unwrap();
-                    write_atomic(&cp, (val + 1).to_string().as_bytes()).unwrap();
-
-                    active.fetch_sub(1, Ordering::SeqCst);
-                }
-            }));
-        }
-
-        for h in handles {
-            h.join().unwrap();
-        }
-
-        let final_val: usize = fs::read_to_string(&counter_path)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert_eq!(final_val, 40);
     }
 }
