@@ -40,6 +40,9 @@ pub struct MigrationPlan {
     pub destination: PathBuf,
     pub catalog: CatalogInventory,
     pub companions: Vec<Companion>,
+    /// Whether agent entries could be listed. If not, `targets` and
+    /// `manual_references` are incomplete and a blocker says why.
+    pub routes_checked: bool,
     pub targets: Vec<ManagedTarget>,
     /// Places the user has to update by hand after the move.
     pub manual_references: Vec<String>,
@@ -102,8 +105,9 @@ fn plan_migration(request: &PreviewRequest<'_>) -> Result<MigrationPlan, String>
     if ConfigSource::open(&config).is_err() {
         // The parser quotes the offending line, which may hold a secret.
         blockers.push(format!(
-            "'{}' is not a valid Kalari config; 'kalari doctor' shows why",
-            config.display()
+            "'{}' is not a valid Kalari config; 'kalari doctor --db {}' shows why",
+            config.display(),
+            source.display()
         ));
     }
 
@@ -119,6 +123,7 @@ fn plan_migration(request: &PreviewRequest<'_>) -> Result<MigrationPlan, String>
         companions.extend(found);
         inspect_routes(&context, &source)
     });
+    let routes_checked = routes.is_ok();
     let mut routes = routes.unwrap_or_else(|reason| {
         blockers.push(reason);
         RouteInventory::default()
@@ -139,6 +144,7 @@ fn plan_migration(request: &PreviewRequest<'_>) -> Result<MigrationPlan, String>
         destination,
         catalog,
         companions,
+        routes_checked,
         targets: routes.targets,
         manual_references: routes.manual_references,
         blockers,
@@ -332,7 +338,9 @@ fn report_plan(plan: &MigrationPlan, output: &mut dyn Write) -> Result<(), Strin
     }
 
     line(format!("Agent entries recorded in {SIDECAR_FILE}:"))?;
-    if plan.targets.is_empty() {
+    if !plan.routes_checked {
+        line("  not checked".to_string())?;
+    } else if plan.targets.is_empty() {
         line("  none".to_string())?;
     }
     for target in &plan.targets {
@@ -358,7 +366,9 @@ fn report_plan(plan: &MigrationPlan, output: &mut dyn Write) -> Result<(), Strin
     }
 
     line("Update by hand after moving (other projects are not searched):".to_string())?;
-    if plan.manual_references.is_empty() {
+    if !plan.routes_checked {
+        line("  not checked".to_string())?;
+    } else if plan.manual_references.is_empty() {
         line("  none found".to_string())?;
     }
     for reference in &plan.manual_references {

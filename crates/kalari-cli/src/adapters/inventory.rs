@@ -9,7 +9,7 @@ use super::{
 use kalari_core::sha256_hex;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// What a migration would do with one managed agent entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -173,7 +173,7 @@ fn entry_status(
         }
         _ => return blocked("the entry is not a plain Kalari launch with an absolute --db path"),
     };
-    if !locations_match(&database, source_db) {
+    if !same_database(&database, source_db) {
         return TargetStatus::Independent(database);
     }
     if record.managed_entries.get(key) != Some(current) {
@@ -202,26 +202,36 @@ fn find_manual_references(
         let record = records
             .iter()
             .find(|record| record.agent == format.name() && Path::new(&record.target_path) == path);
-        let servers = match read_optional(&path) {
-            Ok(Some(text)) => parse_servers(format, &text, &path),
+        let text = match read_optional(&path) {
+            Ok(Some(text)) => Ok(text),
             Ok(None) => continue,
             Err(err) => Err(err),
         };
-        match servers {
-            Ok(servers) => inventory.manual_references.extend(
-                servers
-                    .iter()
-                    .filter(|(key, _)| !record.is_some_and(|r| r.managed_keys.contains(key)))
-                    .filter(|(_, value)| names_database(value, source_db))
-                    .map(|(key, _)| {
-                        format!(
-                            "{} {}.{key} in '{}'",
-                            format.name(),
-                            format.servers_section(),
-                            path.display()
-                        )
-                    }),
-            ),
+        let found = text.and_then(|text| {
+            let servers = parse_servers(format, &text, &path)?;
+            let config = parse_root(&text, &path)?.to_serde_value();
+            let unmanaged = servers
+                .iter()
+                .filter(|(key, _)| !record.is_some_and(|r| r.managed_keys.contains(key)))
+                .map(|(key, value)| (format!("{}.{key}", format.servers_section()), value));
+            let per_project = config
+                .iter()
+                .flat_map(|config| format.per_project_servers(config))
+                .flat_map(|(section, servers)| {
+                    servers
+                        .iter()
+                        .map(move |(key, value)| (format!("{section}.{key}"), value))
+                });
+            Ok(unmanaged
+                .chain(per_project)
+                .filter(|(_, value)| names_database(value, source_db))
+                .map(|(location, _)| {
+                    format!("{} {location} in '{}'", format.name(), path.display())
+                })
+                .collect::<Vec<_>>())
+        });
+        match found {
+            Ok(found) => inventory.manual_references.extend(found),
             // A managed config that cannot be read is already a blocker.
             Err(_) if record.is_some() => {}
             Err(err) => inventory.manual_references.push(format!(
@@ -239,10 +249,47 @@ fn names_database(value: &Value, database: &Path) -> bool {
     match value {
         Value::String(text) => {
             let path = Path::new(text.strip_prefix("--db=").unwrap_or(text));
-            path.is_absolute() && locations_match(path, database)
+            path.is_absolute() && same_database(path, database)
         }
         Value::Array(items) => items.iter().any(|item| names_database(item, database)),
         Value::Object(fields) => fields.values().any(|item| names_database(item, database)),
         _ => false,
+    }
+}
+
+/// Compare a path from an agent config with the source. Resolving a network
+/// path contacts its host and may send it the user's credentials, so one that
+/// comes from a config is only resolved when the source is on a network too.
+fn same_database(path: &Path, source_db: &Path) -> bool {
+    (!is_network_path(path) || is_network_path(source_db)) && locations_match(path, source_db)
+}
+
+/// Whether a Windows path names a host or device instead of a drive.
+fn is_network_path(path: &Path) -> bool {
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => {
+            !matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_that_name_a_host_are_recognized() {
+        for path in [
+            r"\\host\share\kalari.db",
+            "//host/share/kalari.db",
+            r"\\?\UNC\host\share\kalari.db",
+            r"\\.\pipe\kalari.db",
+        ] {
+            assert!(is_network_path(Path::new(path)), "{path}");
+        }
+        for path in [r"C:\data\kalari.db", r"\\?\C:\data\kalari.db", "kalari.db"] {
+            assert!(!is_network_path(Path::new(path)), "{path}");
+        }
     }
 }

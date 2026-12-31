@@ -248,6 +248,10 @@ mod tests {
         let err = inspect_catalog(&path).unwrap_err().to_string();
         assert!(err.contains("interrupted session"), "{err}");
         assert_eq!(snapshot(dir.path()), before);
+
+        // The advice in the message is an ordinary open.
+        drop(Database::open(&path).unwrap());
+        assert_eq!(inspect_catalog(&path).unwrap(), expected());
     }
 
     #[test]

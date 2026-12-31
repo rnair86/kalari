@@ -346,6 +346,18 @@ fn entries_that_no_longer_match_their_record_block_the_move() {
 }
 
 #[test]
+fn an_entry_edited_without_changing_its_database_blocks_the_move() {
+    let profile = Profile::with_legacy();
+    edit_json(&profile.claude_config(), |config| {
+        config["mcpServers"]["kalari"]["args"][2] = json!(profile.root.join("home"));
+    });
+    let report = profile.blocked();
+    let line = line_for(&report, &profile.claude_config());
+    assert!(line.contains("blocked"), "{line}");
+    assert!(line.contains("changed since"), "{line}");
+}
+
+#[test]
 fn other_settings_in_an_agent_config_do_not_block_the_move() {
     let profile = Profile::with_legacy();
     edit_json(&profile.claude_config(), |config| {
@@ -387,7 +399,22 @@ fn damaged_companions_block_the_move() {
     let profile = Profile::with_legacy();
     let sidecar = legacy(&profile, "managed-configs.json");
     std::fs::write(&sidecar, format!("{{\"token\": \"{CANARY}\"")).unwrap();
-    line_for(&profile.blocked(), &sidecar);
+    let report = profile.blocked();
+    line_for(&report, &sidecar);
+    assert_eq!(report.matches("  not checked").count(), 2, "{report}");
+    assert!(!report.contains("none"), "{report}");
+
+    let profile = Profile::with_legacy();
+    Database::open(profile.legacy_db())
+        .unwrap()
+        .connection()
+        .execute_batch("UPDATE skill_versions SET content_digest = '../../project'")
+        .unwrap();
+    let report = profile.blocked();
+    assert!(
+        report.contains("digest '../../project' is not valid"),
+        "{report}"
+    );
 
     let profile = Profile::with_legacy();
     std::fs::remove_dir_all(legacy(&profile, "backups")).unwrap();
@@ -435,9 +462,29 @@ fn unmanaged_entries_that_start_the_source_are_listed_for_manual_update() {
     assert!(!stdout.contains("unrelated"), "{stdout}");
 
     // A file that cannot be read may hide such an entry, so it is named too.
-    std::fs::write(&global, "{").unwrap();
+    std::fs::write(&global, format!("{{ \"token\": {CANARY}")).unwrap();
     let (_, stdout, _) = profile.preview(&[]);
     line_for(&stdout, &global);
+}
+
+/// `claude mcp add` writes here unless told otherwise.
+#[test]
+fn entries_added_for_one_project_in_the_global_claude_config_are_listed() {
+    let profile = Profile::with_legacy();
+    let global = profile.root.join("home").join(".claude.json");
+    let entry = json!({ "command": "kalari", "args": ["serve", "--db", profile.legacy_db()] });
+    let config = json!({ "projects": {
+        "/work/app": { "mcpServers": { "by-hand": entry } },
+        "/work/none": {}
+    } });
+    std::fs::write(&global, config.to_string()).unwrap();
+    let (success, stdout, stderr) = profile.preview(&[]);
+    assert!(success, "{stdout}{stderr}");
+    let line = line_for(&stdout, &global);
+    assert!(
+        line.contains("projects['/work/app'].mcpServers.by-hand"),
+        "{line}"
+    );
 }
 
 #[test]

@@ -140,6 +140,11 @@ pub(super) trait Format: Sync {
     fn global_configs(&self, context: &BypassContext<'_>) -> Vec<PathBuf>;
     /// Dotted location of the server list, for reports.
     fn servers_section(&self) -> &'static str;
+    /// Further server lists in a parsed config that apply to one project each,
+    /// as `(location, servers)`.
+    fn per_project_servers<'a>(&self, _config: &'a Value) -> Vec<(String, &'a Map<String, Value>)> {
+        Vec::new()
+    }
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String>;
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value;
     /// Extract `(command, args)` from a Kalari-shaped entry, if present.
