@@ -1,0 +1,39 @@
+environment passed to every process: ['SystemRoot']
+== claude-code
+$ kalari add <fixture>\claude-code\server.json --yes --db <fixture>\claude-code\Kalari démo 日本語\data dir\kalari.db [exit 0]
+PASS server added
+$ kalari connect claude-code --yes --project <fixture>\claude-code\Kalari démo 日本語\my pröject --db <fixture>\claude-code\Kalari démo 日本語\data dir\kalari.db [exit 0]
+PASS agent connected
+generated: ["<kalari>", "serve", "--project", "<fixture>\\claude-code\\Kalari démo 日本語\\my pröject", "--db", "<fixture>\\claude-code\\Kalari démo 日本語\\data dir\\kalari.db"]
+PASS separate absolute arguments
+tools/list: ['demo__echo', 'demo__mutate_item', 'load_skill']
+serve stderr: (empty)
+PASS seeded tools listed with the upstream executable deleted
+PASS nothing written to the working directory
+$ kalari doctor --project <fixture>\claude-code\Kalari démo 日本語\my pröject --db <fixture>\claude-code\Kalari démo 日本語\data dir\kalari.db [exit 0]
+PASS unedited entry passes the audit
+$ kalari doctor --project <fixture>\claude-code\Kalari démo 日本語\my pröject --db <fixture>\claude-code\Kalari démo 日本語\data dir\kalari.db [exit 1]
+Database mismatch: claude-code config '<fixture>\claude-code\Kalari démo 日本語\my pröject\.mcp.json' starts 'kalari' with database '<fixture>\claude-code\Kalari démo 日本語\data dir\other.db', not the one above
+Bypass: bypassing direct MCP server 'kalari' in claude-code project config '<fixture>\claude-code\Kalari démo 日本語\my pröject\.mcp.json'
+PASS changed database flagged as a bypass
+== opencode
+$ kalari add <fixture>\opencode\server.json --yes --db <fixture>\opencode\Kalari démo 日本語\data dir\kalari.db [exit 0]
+PASS server added
+$ kalari connect opencode --yes --project <fixture>\opencode\Kalari démo 日本語\my pröject --db <fixture>\opencode\Kalari démo 日本語\data dir\kalari.db [exit 0]
+PASS agent connected
+generated: ["<kalari>", "serve", "--project", "<fixture>\\opencode\\Kalari démo 日本語\\my pröject", "--db", "<fixture>\\opencode\\Kalari démo 日本語\\data dir\\kalari.db"]
+PASS separate absolute arguments
+tools/list: ['demo__echo', 'demo__mutate_item', 'load_skill']
+serve stderr: (empty)
+PASS seeded tools listed with the upstream executable deleted
+PASS nothing written to the working directory
+$ kalari doctor --project <fixture>\opencode\Kalari démo 日本語\my pröject --db <fixture>\opencode\Kalari démo 日本語\data dir\kalari.db [exit 0]
+PASS unedited entry passes the audit
+$ kalari doctor --project <fixture>\opencode\Kalari démo 日本語\my pröject --db <fixture>\opencode\Kalari démo 日本語\data dir\kalari.db [exit 1]
+Database mismatch: opencode config '<fixture>\opencode\Kalari démo 日本語\my pröject\opencode.json' starts 'kalari' with database '<fixture>\opencode\Kalari démo 日本語\data dir\other.db', not the one above
+Bypass: bypassing direct MCP server 'kalari' in opencode project config '<fixture>\opencode\Kalari démo 日本語\my pröject\opencode.json'
+PASS changed database flagged as a bypass
+== path that is not valid Unicode
+[exit 1] kalari connect: '<fixture>\bad-�\kalari.db' is not valid Unicode, so an agent config cannot launch it; use another path
+PASS refused before writing a config
+failures=0
