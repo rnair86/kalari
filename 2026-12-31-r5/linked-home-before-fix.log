@@ -1,0 +1,19 @@
+test a_restore_finds_its_backup_when_home_is_a_link ... FAILED
+
+failures:
+
+---- a_restore_finds_its_backup_when_home_is_a_link stdout ----
+
+thread 'a_restore_finds_its_backup_when_home_is_a_link' panicked at crates/kalari-cli/tests/migrate_data.rs:1588:5:
+Output { status: ExitStatus(unix_wait_status(256)), stdout: "", stderr: "kalari disconnect: managed-configs.json backup_path '/tmp/.tmpDhEq7P/home/.kalari/backups/claude-code-cda6cabde32f.json' is not the expected backup path; refusing to restore\n" }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_restore_finds_its_backup_when_home_is_a_link
+
+test result: FAILED. 54 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.79s
+
+error: test failed, to rerun pass `-p kalari-cli --test migrate_data`
+
+[exited with code 0]

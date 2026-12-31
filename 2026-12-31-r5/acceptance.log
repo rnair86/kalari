@@ -1,0 +1,37 @@
+commit e3155263ea3e2201bd72066e964844058967f450
+== windows
+test rebind::edits_are_not_prepared_without_the_migration_lease ... ok
+test rebind::a_config_that_cannot_be_reached_is_refused ... ok
+test rebind::two_owners_of_an_identical_route_share_one_patch ... ok
+test rebind::owners_that_disagree_about_an_entry_are_refused ... ok
+test rebind::a_backup_outside_the_source_is_never_rebased ... ok
+test rebind::an_entry_that_starts_another_database_is_not_edited ... ok
+test rebind::an_installation_without_connected_agents_needs_no_edits ... ok
+test rebind::only_the_database_argument_of_a_managed_entry_changes ... ok
+test rebind::edits_made_before_the_move_survive_a_later_restore ... ok
+test rebind::a_rebound_entry_is_still_in_sync_and_can_be_restored ... ok
+test rebind::an_entry_defined_twice_is_refused ... ok
+test rebind::edits_are_not_prepared_from_an_outdated_plan ... ok
+test rebind::an_altered_managed_entry_is_reported_as_drift ... ok
+exit 0
+workspace total: passed 355 failed 0
+== linux
+test rebind::a_backup_outside_the_source_is_never_rebased ... ok
+test rebind::a_config_that_cannot_be_reached_is_refused ... ok
+test rebind::an_entry_defined_twice_is_refused ... ok
+test rebind::an_installation_without_connected_agents_needs_no_edits ... ok
+test rebind::an_entry_that_starts_another_database_is_not_edited ... ok
+test rebind::edits_are_not_prepared_without_the_migration_lease ... ok
+test rebind::a_rebound_entry_is_still_in_sync_and_can_be_restored ... ok
+test rebind::a_restore_finds_its_backup_when_home_is_a_link ... ok
+test rebind::owners_that_disagree_about_an_entry_are_refused ... ok
+test rebind::two_owners_of_an_identical_route_share_one_patch ... ok
+test rebind::only_the_database_argument_of_a_managed_entry_changes ... ok
+test rebind::edits_made_before_the_move_survive_a_later_restore ... ok
+test rebind::edits_are_not_prepared_from_an_outdated_plan ... ok
+test rebind::an_altered_managed_entry_is_reported_as_drift ... ok
+workspace total: passed 367 failed 0
+== lint
+cargo fmt --all -- --check: pass
+cargo clippy --workspace --all-targets -- -D warnings:
+    Finished `dev` profile [optimized + debuginfo] target(s) in 7.32s
