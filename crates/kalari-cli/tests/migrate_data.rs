@@ -473,7 +473,7 @@ fn an_entry_that_starts_another_database_is_left_alone() {
     });
     let (success, stdout, stderr) = profile.preview(&[]);
     assert!(success, "{stdout}{stderr}");
-    let line = line_for(&stdout, &global);
+    let line = line_for(&stdout, &profile.claude_config());
     assert!(line.contains("keep"), "{line}");
     assert!(line.contains(other.to_str().unwrap()), "{line}");
 }
@@ -494,7 +494,7 @@ fn damaged_companions_block_the_move() {
 
     let profile = Profile::with_legacy();
     let sidecar = legacy(&profile, "managed-configs.json");
-    std::fs::write(&sidecar, format!("{{\"token\": \"{CANARY}\"")).unwrap());
+    std::fs::write(&sidecar, format!("{{\"token\": \"{CANARY}\"")).unwrap();
     let report = profile.blocked();
     line_for(&report, &sidecar);
     assert_eq!(report.matches("  not checked").count(), 2, "{report}");
