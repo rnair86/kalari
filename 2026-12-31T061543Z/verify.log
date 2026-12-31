@@ -1,0 +1,78 @@
+== setup: a legacy installation, built with ordinary commands
+$ kalari add <fixture>\server.json --yes --db <fixture>\data\kalari\kalari.db [exit 0]
+PASS setup step
+$ kalari connect claude-code --yes --project <fixture>\Démo project [exit 0]
+PASS setup step
+$ kalari connect opencode --yes --project <fixture>\Démo project [exit 0]
+PASS setup step
+== AC1 known legacy installation
+$ kalari migrate-data --dry-run [exit 0]
+Migration preview. Nothing was changed.
+From: '<fixture>\data\kalari\kalari.db'
+To:   '<fixture>\home\.kalari\kalari.db'
+Catalog: 1 server (0 held), 2 tools (0 held), 0 skills (0 versions), 0 history events
+Other files to move:
+  '<fixture>\data\kalari\config.toml' (revision 6e906409a06c)
+  '<fixture>\data\kalari\managed-configs.json' (revision 64c8a9cf5a4a)
+  '<fixture>\data\kalari\backups\claude-code-d2e4c1d9026e.json' (revision 6a7ad65a9753)
+Agent entries recorded in managed-configs.json:
+  ready  claude-code mcpServers.kalari in '<fixture>\Démo project\.mcp.json' (revision 4ef65587c1bd)
+  ready  opencode mcp.servers.kalari in '<fixture>\Démo project\opencode.json' (revision 958dc159ed38)
+Update by hand after moving (config files in unconnected projects are not searched):
+  none found
+Blockers: none
+PASS no path, timestamp or content changed
+PASS exit 0, no blockers
+PASS listed: kalari.db
+PASS listed: kalari.db
+PASS listed: config.toml
+PASS listed: managed-configs.json
+PASS listed: claude-code-d2e4c1d9026e.json
+PASS listed: .mcp.json
+PASS listed: opencode.json
+PASS both routes ready
+PASS counts match the catalog
+== AC1 while a session is running
+session files: kalari.db, kalari.db-shm, kalari.db-wal
+$ kalari migrate-data --dry-run [exit 0]
+PASS no path, timestamp or content changed
+PASS preview succeeds beside a live session
+PASS same files, routes and counts listed as when stopped
+== AC2 relative source, overlapping destination
+$ kalari migrate-data --dry-run --from data/kalari/kalari.db [exit 1]
+kalari migrate-data: --from 'data/kalari/kalari.db' is not an absolute path
+PASS no path, timestamp or content changed
+PASS relative path refused and named
+$ kalari migrate-data --dry-run --from <fixture>\home\kalari.db [exit 1]
+kalari migrate-data: the source folder '<fixture>\home' and the destination '<fixture>\home\.kalari' overlap
+PASS no path, timestamp or content changed
+PASS overlap refused, both folders named
+== AC3 no legacy location in the environment
+$ kalari migrate-data --dry-run [exit 1]
+kalari migrate-data: cannot locate the earlier installation: LOCALAPPDATA is not set to an absolute path; pass --from <absolute-db>
+PASS no path, timestamp or content changed
+PASS without --from: refused with advice
+$ kalari migrate-data --dry-run --from <fixture>\data\kalari\kalari.db [exit 0]
+PASS no path, timestamp or content changed
+PASS with --from: inventory succeeds
+== a changed agent entry blocks the move
+$ kalari migrate-data --dry-run [exit 1]
+Migration preview. Nothing was changed.
+From: '<fixture>\data\kalari\kalari.db'
+To:   '<fixture>\home\.kalari\kalari.db'
+Catalog: 1 server (0 held), 2 tools (0 held), 0 skills (0 versions), 0 history events
+Other files to move:
+  '<fixture>\data\kalari\config.toml' (revision 6e906409a06c)
+  '<fixture>\data\kalari\managed-configs.json' (revision 64c8a9cf5a4a)
+  '<fixture>\data\kalari\backups\claude-code-d2e4c1d9026e.json' (revision 6a7ad65a9753)
+Agent entries recorded in managed-configs.json:
+  blocked  claude-code mcpServers.kalari in '<fixture>\Démo project\.mcp.json' (revision 20a12fade3b3): the entry is not a plain Kalari launch with an absolute --db path
+  ready  opencode mcp.servers.kalari in '<fixture>\Démo project\opencode.json' (revision 958dc159ed38)
+Update by hand after moving (config files in unconnected projects are not searched):
+  none found
+Blockers: 1, including blocked entries above
+kalari migrate-data: 1 blocker must be resolved before moving
+PASS no path, timestamp or content changed
+PASS blocked, nonzero, secret not printed
+PASS destination never created
+failures=0
