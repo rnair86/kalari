@@ -5,6 +5,7 @@ use kalari_cli::adapters::ConnectRequest;
 use kalari_cli::cmd_connect::run_connect;
 use kalari_core::{InMemorySecretStore, KalariError, LockedSecretStore, SecretRef, SecretStore};
 use serde_json::{Value, json};
+use std::ffi::OsString;
 use std::io::{BufRead, Cursor, Read};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -551,5 +552,76 @@ fn concurrent_connects_preserve_all_four_sidecar_entries() {
             entries.iter().any(|entry| entry["project_root"] == *root),
             "missing sidecar entry for {root}: {sidecar}"
         );
+    }
+}
+
+fn invalid_unicode_name() -> OsString {
+    #[cfg(windows)]
+    return std::os::windows::ffi::OsStringExt::from_wide(&[0x6b, 0xd800]);
+    #[cfg(unix)]
+    return std::os::unix::ffi::OsStringExt::from_vec(vec![0x6b, 0xff]);
+}
+
+#[test]
+fn connect_refuses_launch_paths_that_a_config_cannot_represent() {
+    let name = invalid_unicode_name();
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let valid_db = state.join("kalari.db");
+    let store = InMemorySecretStore::default();
+    for (db, exe) in [(state.join(&name), exe()), (valid_db, state.join(&name))] {
+        let request = ConnectRequest {
+            project_root: project.path(),
+            state_dir: &state,
+            db_path: &db,
+            exe: &exe,
+            store: &store,
+            assume_yes: true,
+        };
+        let result = run_connect(
+            "claude-code",
+            &request,
+            &mut Cursor::new(""),
+            &mut Vec::new(),
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("not valid Unicode"), "{error}");
+        assert!(!project.path().join(".mcp.json").exists());
+        assert!(!sidecar_path(&state).exists());
+    }
+}
+
+// macOS file systems reject these names, so the directory cannot exist there.
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn connect_refuses_a_directory_name_that_a_config_cannot_represent() {
+    let dir = TempDir::new().unwrap();
+    let invalid = dir.path().join(invalid_unicode_name());
+    let valid = dir.path().join("project");
+    std::fs::create_dir(&invalid).unwrap();
+    std::fs::create_dir(&valid).unwrap();
+    let absolute_db = dir.path().join("state").join("kalari.db");
+
+    // A relative database path inherits the name from the working directory.
+    for (project, db) in [
+        (&valid, PathBuf::from("kalari.db")),
+        (&invalid, absolute_db),
+    ] {
+        let output = std::process::Command::new(exe())
+            .args(["connect", "claude-code", "--yes", "--project"])
+            .arg(project)
+            .arg("--db")
+            .arg(db)
+            .current_dir(&invalid)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{project:?}");
+        assert!(
+            stderr.contains("not valid Unicode"),
+            "{project:?}: {stderr}"
+        );
+        assert!(!project.join(".mcp.json").exists(), "{project:?}");
     }
 }
