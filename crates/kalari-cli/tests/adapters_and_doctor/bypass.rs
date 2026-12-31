@@ -584,6 +584,29 @@ fn bypass_audit_requires_trusted_kalari_executable_and_matching_paths() {
 
 #[test]
 fn bypass_audit_accepts_omitted_db_when_default_matches() {
+    // The default depends on the profile, so rerun this test in a child with an
+    // isolated one instead of inspecting the developer's own installation.
+    const ISOLATED: &str = "KALARI_TEST_ISOLATED_PROFILE";
+    if std::env::var_os(ISOLATED).is_none() {
+        let profile = TempDir::new().unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "bypass::bypass_audit_accepts_omitted_db_when_default_matches",
+            ])
+            .env(ISOLATED, "1")
+            .env_remove("KALARI_DB_PATH")
+            .env("HOME", profile.path())
+            .env("USERPROFILE", profile.path())
+            .env("LOCALAPPDATA", profile.path().join("data"))
+            .env("XDG_DATA_HOME", profile.path().join("data"))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{output:?}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        return;
+    }
     let default_db = kalari_cli::paths::default_db_path().expect("default db path");
     assert!(
         default_db.is_absolute(),
