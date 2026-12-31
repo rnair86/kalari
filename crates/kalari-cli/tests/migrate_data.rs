@@ -829,10 +829,10 @@ fn staging_keeps_changes_that_are_only_in_the_write_ahead_log() {
 
     let lease = lock_both(&profile);
     let before = tree(source.parent().unwrap());
-    let staged = stage_catalog(&lease, &source, &profile.new_db(), "op1").unwrap();
+    let staged = stage_catalog(&lease, &source, &profile.new_db(), "op-1").unwrap();
 
     assert_eq!(tree(source.parent().unwrap()), before);
-    assert_eq!(staged, profile.new_root().join(".staging-op1/kalari.db"));
+    assert_eq!(staged, profile.new_root().join(".staging-op-1/kalari.db"));
     let files = std::fs::read_dir(staged.parent().unwrap()).unwrap();
     assert_eq!(files.count(), 1, "a snapshot is one self-contained file");
     assert!(!profile.new_db().exists());

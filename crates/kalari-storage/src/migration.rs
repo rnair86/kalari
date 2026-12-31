@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 ///
 /// The source is only read, including changes that are still in its write-ahead
 /// log. On failure the new folder is removed again. `operation_id` names that
-/// folder, so it must be unique.
+/// folder, so it must be unique and use only ASCII letters, digits and hyphens.
 pub fn stage_catalog(
     lease: &MigrationLease,
     source: &Path,
