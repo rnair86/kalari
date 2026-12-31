@@ -96,6 +96,8 @@ pub fn run_doctor(
         .flat_map(|report| &report.database_mismatches)
     {
         healthy = false;
+        // Names from a project's config must not forge other report lines.
+        let mismatch = mismatch.replace('\n', "\\n");
         say(
             output,
             &format!("Database mismatch: {mismatch}, not the one above"),

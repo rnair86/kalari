@@ -4,6 +4,7 @@
 //! keychain, which makes an otherwise correct report unhealthy.
 
 use crate::support::{CANARY_ARG, CANARY_ENV, assert_no_canary, exe};
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use tempfile::TempDir;
@@ -313,6 +314,47 @@ fn doctor_flags_a_managed_agent_left_behind_by_a_moved_directory() {
     assert!(text.contains("Database mismatch: "), "{text}");
     assert!(text.contains(&started), "{text}");
     assert!(!output.status.success(), "{text}");
+}
+
+#[test]
+fn doctor_ignores_the_database_of_an_agent_entry_for_another_project() {
+    let profile = Profile::new();
+    let other_project = profile.0.path().join("other-project");
+    let other_db = profile.0.path().join("other.db");
+    let config = json!({ "mcpServers": { "kalari": {
+        "command": exe(),
+        "args": ["serve", "--project", other_project, "--db", other_db],
+    } } });
+    let path = profile.0.path().join("home").join(".claude.json");
+    std::fs::write(path, config.to_string()).unwrap();
+
+    let output = profile.run(&mut profile.doctor());
+
+    let text = stdout(&output);
+    assert!(
+        text.contains("Bypass: "),
+        "the entry should be read: {text}"
+    );
+    assert!(!text.contains("Database mismatch"), "{text}");
+}
+
+#[test]
+fn doctor_keeps_a_mismatch_from_a_project_config_on_one_line() {
+    let profile = Profile::new();
+    let project = profile.0.path().join("project");
+    let db = format!("{}\nForged: ok", profile.0.path().join("x.db").display());
+    let config = json!({ "mcpServers": { "a\nForged: ok": {
+        "command": exe(),
+        "args": ["serve", "--project", project, "--db", db],
+    } } });
+    std::fs::write(project.join(".mcp.json"), config.to_string()).unwrap();
+
+    let output = profile.run(&mut profile.doctor());
+
+    let text = stdout(&output);
+    let mismatch = text.lines().nth(1).unwrap();
+    assert!(mismatch.starts_with("Database mismatch: "), "{text}");
+    assert!(mismatch.ends_with("not the one above"), "{text}");
 }
 
 #[cfg(unix)]
