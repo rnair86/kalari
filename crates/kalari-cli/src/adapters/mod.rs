@@ -4,6 +4,7 @@
 //! `kalari.db`, guarded by `kalari.lock` and atomic replacement.
 
 pub mod claude_code;
+mod inventory;
 pub mod opencode;
 mod restore;
 mod safe_fs;
@@ -31,6 +32,7 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
 pub use claude_code::ClaudeCodeAdapter;
+pub use inventory::{Backup, ManagedTarget, RouteInventory, TargetStatus, inspect_routes};
 pub use opencode::OpenCodeAdapter;
 pub use sidecar::{LOCK_FILE, ManagedConfig, SIDECAR_FILE, sidecar_path};
 
@@ -136,6 +138,8 @@ pub(super) trait Format: Sync {
     fn target_path(&self, project_root: &Path) -> PathBuf;
     fn project_configs(&self, project_root: &Path) -> Vec<PathBuf>;
     fn global_configs(&self, context: &BypassContext<'_>) -> Vec<PathBuf>;
+    /// Dotted location of the server list, for reports.
+    fn servers_section(&self) -> &'static str;
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String>;
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value;
     /// Extract `(command, args)` from a Kalari-shaped entry, if present.
@@ -155,6 +159,14 @@ fn new_adapter(name: &str) -> Option<Box<dyn AgentAdapter>> {
     match name {
         CLAUDE_CODE_AGENT => Some(Box::new(ClaudeCodeAdapter)),
         OPENCODE_AGENT => Some(Box::new(OpenCodeAdapter)),
+        _ => None,
+    }
+}
+
+fn format_for(name: &str) -> Option<&'static dyn Format> {
+    match name {
+        CLAUDE_CODE_AGENT => Some(&claude_code::ClaudeFormat),
+        OPENCODE_AGENT => Some(&opencode::OpenCodeFormat),
         _ => None,
     }
 }
@@ -339,7 +351,7 @@ fn is_kalari_entry(format: &dyn Format, value: &Value) -> bool {
     format.has_standard_kalari_shape(value) && parse_kalari_invocation(format, value).is_some()
 }
 
-fn resolve_location(path: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_location(path: &Path) -> Option<PathBuf> {
     let absolute = std::path::absolute(path).ok()?;
     let mut existing = absolute.as_path();
     let mut missing: Vec<OsString> = Vec::new();

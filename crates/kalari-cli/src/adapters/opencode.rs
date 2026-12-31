@@ -41,7 +41,7 @@ impl AgentAdapter for OpenCodeAdapter {
     }
 }
 
-struct OpenCodeFormat;
+pub(super) struct OpenCodeFormat;
 
 impl Format for OpenCodeFormat {
     fn name(&self) -> &'static str {
@@ -75,6 +75,10 @@ impl Format for OpenCodeFormat {
             Some(dir) => vec![dir.join("opencode.json"), dir.join("opencode.jsonc")],
             None => Vec::new(),
         }
+    }
+
+    fn servers_section(&self) -> &'static str {
+        "mcp.servers"
     }
 
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String> {

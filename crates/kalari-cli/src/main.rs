@@ -6,6 +6,7 @@ use kalari_cli::cmd_doctor::{DoctorRequest, report_storage, run_doctor};
 use kalari_cli::cmd_skill::{
     AddSkillRequest, SkillAction, is_skill_source, run_add_skill, run_skill,
 };
+use kalari_cli::migration::{PreviewRequest, run_preview};
 use kalari_cli::paths::{create_parent_dir, resolve_db_path, select_db};
 use kalari_cli::{cmd_history, cmd_review};
 use kalari_core::{DEFAULT_RETENTION_DAYS, HistoryStore};
@@ -133,6 +134,17 @@ enum Commands {
         /// Path to the Kalari SQLite database (overrides KALARI_DB_PATH and the default location).
         #[arg(long)]
         db: Option<PathBuf>,
+    },
+
+    /// Preview moving an earlier installation to `~/.kalari`.
+    MigrateData {
+        /// List what would move and what blocks it, without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Absolute path of the database to move (defaults to the location
+        /// used by earlier releases).
+        #[arg(long, value_name = "ABSOLUTE_DB")]
+        from: Option<PathBuf>,
     },
 
     /// Show the database in use, then audit keychain health, config.toml, and
@@ -484,6 +496,27 @@ async fn main() -> ExitCode {
                     ExitCode::FAILURE
                 }
             }
+        }
+        Some(Commands::MigrateData { dry_run, from }) => {
+            if !dry_run {
+                eprintln!(
+                    "kalari migrate-data: moving data is not available yet; pass --dry-run to preview it"
+                );
+                return ExitCode::FAILURE;
+            }
+            let home = adapters::home_dir_from_env();
+            let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
+            let request = PreviewRequest {
+                from,
+                home: home.as_deref(),
+                opencode_config_dir: opencode_dir.as_deref(),
+            };
+            let mut output = std::io::stdout().lock();
+            if let Err(err) = run_preview(&request, &mut output) {
+                eprintln!("kalari migrate-data: {err}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
         }
         None => ExitCode::SUCCESS,
     }

@@ -42,7 +42,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 }
 
-struct ClaudeFormat;
+pub(super) struct ClaudeFormat;
 
 impl Format for ClaudeFormat {
     fn name(&self) -> &'static str {
@@ -62,6 +62,10 @@ impl Format for ClaudeFormat {
             .home
             .map(|home| vec![home.join(".claude.json")])
             .unwrap_or_default()
+    }
+
+    fn servers_section(&self) -> &'static str {
+        "mcpServers"
     }
 
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String> {
