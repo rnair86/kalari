@@ -638,6 +638,16 @@ pub(super) fn connect_impl(
     output: &mut dyn Write,
 ) -> Result<(), String> {
     let project_root = normalize_project_root(request.project_root)?;
+    // JSON holds Unicode only. Replacing the invalid parts would make the agent
+    // launch a different executable, project or database.
+    for path in [request.exe, &project_root, request.db_path] {
+        if path.to_str().is_none() {
+            return Err(format!(
+                "'{}' is not valid Unicode, so an agent config cannot launch it; use another path",
+                path.display()
+            ));
+        }
+    }
     let project_root_str = project_root.to_string_lossy().into_owned();
     let target = format.target_path(&project_root);
     let _lock = AdvisoryLock::acquire(request.state_dir.join(LOCK_FILE))

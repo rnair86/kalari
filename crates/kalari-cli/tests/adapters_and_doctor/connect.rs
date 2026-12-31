@@ -553,3 +553,38 @@ fn concurrent_connects_preserve_all_four_sidecar_entries() {
         );
     }
 }
+
+#[test]
+fn connect_refuses_launch_paths_that_a_config_cannot_represent() {
+    #[cfg(windows)]
+    let name = std::os::windows::ffi::OsStringExt::from_wide(&[0x6b, 0xd800]);
+    #[cfg(unix)]
+    let name = std::os::unix::ffi::OsStringExt::from_vec(vec![0x6b, 0xff]);
+    let name: std::ffi::OsString = name;
+
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let valid_db = state.join("kalari.db");
+    let store = InMemorySecretStore::default();
+    for (db, exe) in [(state.join(&name), exe()), (valid_db, state.join(&name))] {
+        let request = ConnectRequest {
+            project_root: project.path(),
+            state_dir: &state,
+            db_path: &db,
+            exe: &exe,
+            store: &store,
+            assume_yes: true,
+        };
+        let result = run_connect(
+            "claude-code",
+            &request,
+            &mut Cursor::new(""),
+            &mut Vec::new(),
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("not valid Unicode"), "{error}");
+        assert!(!project.path().join(".mcp.json").exists());
+        assert!(!sidecar_path(&state).exists());
+    }
+}
