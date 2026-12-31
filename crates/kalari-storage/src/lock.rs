@@ -43,7 +43,7 @@ impl Lease {
         busy: impl FnOnce() -> String,
     ) -> Result<()> {
         let failed = |action, err: std::io::Error| {
-            KalariError::Storage(format!("cannot {action} '{err}", path.display()))
+            KalariError::Storage(format!("cannot {action} '{}': {err}", path.display()))
         };
         let file = open_lock_file(path).map_err(|err| failed("open", err))?;
         match lock(&file) {
