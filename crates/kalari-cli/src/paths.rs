@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 const HOME_VAR: &str = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
 const DB_FILE: &str = "kalari.db";
 
-/// Files that only exist beside a catalog. `kalari.lock` is left out because
-/// it holds no data and is recreated on demand.
+/// Files that only exist beside a catalog. `kalari.lock` and `kalari.lease` are
+/// left out because they hold no data and are recreated on demand.
 const COMPANIONS: [&str; 7] = [
     "config.toml",
     "managed-configs.json",

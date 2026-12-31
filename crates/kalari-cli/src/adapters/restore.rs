@@ -3,14 +3,14 @@
 use super::safe_fs::{
     read_optional_beneath, remove_file_beneath, validate_beneath, write_atomic_beneath,
 };
-use super::sidecar::{LOCK_FILE, backup_path_for, read_sidecar, write_sidecar};
+use super::sidecar::{backup_path_for, read_sidecar, write_sidecar};
 use super::{
     Format, RestoreRequest, normalize_project_root, parse_root, restore_previous_target,
     root_object, say, value_to_input, write_failed,
 };
 use jsonc_parser::cst::CstNode;
 use kalari_core::{SecretRef, SecretStore, sha256_hex};
-use kalari_storage::AdvisoryLock;
+use kalari_storage::{AdvisoryLock, LOCK_FILE};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, Write};

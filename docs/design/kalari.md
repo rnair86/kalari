@@ -220,6 +220,7 @@ Use `kalari migrate-data --dry-run` for inspection, `kalari migrate-data` to con
 
 #### Files under the selected root
 
+* **`kalari.lease`:** Empty file whose OS lock tracks who uses the installation. Sessions, and commands that open or change the installation, share it for their lifetime; `doctor` and the migration preview only read and take none; a migration holds it exclusively. Neither waits. Older binaries do not take it and must be stopped.
 * **`config.toml`:** Human-readable servers, permission rules, retention, timeouts, and keychain references (`keychain:<server>/<var>`). Updated via `kalari.lock` + atomic rename. Never stores plaintext secrets.
 * **`managed-configs.json`:** Maps `(project_root, agent_name, target_file_path)` to managed server keys, scrubbed original server definitions, backup path, and last synced SHA-256 hash.
 * **`skills/<sha256>/`:** Immutable content-addressed skill directories.

@@ -1,3 +1,4 @@
+use crate::lock::Lease;
 use kalari_core::{
     ApprovedServerRecord, ApprovedToolRecord, CatalogStore, KalariError, Result, ServerLaunchSpec,
     ServerName, ServerStatus, ToolDefinition, ToolReviewRecord, ToolStatus,
@@ -118,22 +119,37 @@ pub(crate) fn map_sqlite_err(err: rusqlite::Error) -> KalariError {
 
 pub struct Database {
     conn: Connection,
+    /// Declared last, because closing the connection can still write.
+    _lease: Option<Arc<Lease>>,
 }
 
 impl Database {
     /// Open or create a Kalari SQLite database in WAL mode and apply migrations.
+    /// Shares the folder's lease until closed, and fails while it is migrated.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        Self::open_leased(path, Arc::new(Lease::shared(path)?))
+    }
+
+    pub(crate) fn open_leased(path: &Path, lease: Arc<Lease>) -> Result<Self> {
         let conn = Connection::open(path).map_err(map_sqlite_err)?;
-        Self::configure_and_migrate(conn)
+        Self {
+            conn,
+            _lease: Some(lease),
+        }
+        .configure_and_migrate()
     }
 
     /// Open an in-memory SQLite database (useful for isolated unit tests).
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
-        Self::configure_and_migrate(conn)
+        Self { conn, _lease: None }.configure_and_migrate()
     }
 
-    fn configure_and_migrate(conn: Connection) -> Result<Self> {
+    /// Takes the whole database, so a failure here also closes the connection
+    /// before the lease.
+    fn configure_and_migrate(self) -> Result<Self> {
+        let conn = &self.conn;
         conn.busy_timeout(Duration::from_millis(5000))
             .map_err(map_sqlite_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -152,7 +168,7 @@ impl Database {
                 .map_err(map_sqlite_err)?;
         }
 
-        Ok(Self { conn })
+        Ok(self)
     }
 
     pub fn connection(&self) -> &Connection {
@@ -618,6 +634,7 @@ impl CatalogStore for SqliteCatalogStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MigrationLease;
     use std::thread;
     use tempfile::TempDir;
 
@@ -655,6 +672,45 @@ mod tests {
                 "skill_versions",
             ]
         );
+    }
+
+    #[test]
+    fn an_open_database_keeps_a_migration_out_until_it_closes() {
+        let dir = TempDir::new().unwrap();
+        let (source, destination) = (
+            dir.path().join("a/kalari.db"),
+            dir.path().join("b/kalari.db"),
+        );
+        for db in [&source, &destination] {
+            std::fs::create_dir(db.parent().unwrap()).unwrap();
+        }
+        let db = Database::open(&source).unwrap();
+        assert!(MigrationLease::acquire(&source, &destination).is_err());
+        drop(db);
+
+        let migration = MigrationLease::acquire(&source, &destination).unwrap();
+        assert!(Database::open(&source).is_err());
+        assert!(Database::open(&destination).is_err());
+        assert!(!destination.exists());
+
+        // The migration opens both itself, and its databases keep others out.
+        let own = migration.open_database(&destination).unwrap();
+        drop(migration);
+        assert!(Database::open(&source).is_err());
+        drop(own);
+        Database::open(&source).unwrap();
+    }
+
+    #[test]
+    fn a_migration_opens_only_the_databases_it_holds() {
+        let dir = TempDir::new().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let db = |name: &str| dir.path().join(name).join("kalari.db");
+        let migration = MigrationLease::acquire(&db("a"), &db("b")).unwrap();
+        assert!(migration.open_database(&db("c")).is_err());
+        assert!(!db("c").exists());
     }
 
     #[test]

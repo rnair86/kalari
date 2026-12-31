@@ -1,10 +1,13 @@
-//! `kalari migrate-data --dry-run` through the real binary.
+//! `kalari migrate-data` through the real binary.
 
-use kalari_storage::Database;
+use kalari_cli::migration::{PreviewRequest, lock_plan, plan_migration};
+use kalari_storage::{AdvisoryLock, Database, LEASE_FILE, LOCK_FILE, Lease, MigrationLease};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const CANARY: &str = "canary-secret-51d0e7";
@@ -111,16 +114,77 @@ impl Profile {
         self.root.join("project").join("opencode.json")
     }
 
-    fn kalari(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_kalari"))
+    fn command(&self, program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Command {
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(&self.root)
             .env_remove("KALARI_DB_PATH")
             .env_remove("LOCALAPPDATA")
             .env_remove("XDG_DATA_HOME")
-            .envs(&self.env)
-            .output()
-            .unwrap()
+            .envs(&self.env);
+        command
+    }
+
+    fn kalari(&self, args: &[&str]) -> Output {
+        let mut child = self
+            .command(env!("CARGO_BIN_EXE_kalari"), args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A command that waits for a lock must fail the test, not hang it.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{args:?} did not finish");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait_with_output().unwrap()
+    }
+
+    /// Start a command that keeps running, returning once `ready` is printed.
+    fn start(&self, args: &[&str], input: &str, ready: &str) -> Running {
+        let mut running = Running(
+            self.command(env!("CARGO_BIN_EXE_kalari"), args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let stdin = running.0.stdin.as_mut().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+        let mut stdout = running.0.stdout.take().unwrap();
+        let mut printed = String::new();
+        let mut chunk = [0; 4096];
+        while !printed.contains(ready) {
+            let read = stdout.read(&mut chunk).unwrap();
+            assert!(read > 0, "{args:?} ended early: {printed}");
+            printed.push_str(&String::from_utf8_lossy(&chunk[..read]));
+        }
+        // Keep the pipe open, so the command can go on printing.
+        running.0.stdout = Some(stdout);
+        running
+    }
+
+    fn new_db(&self) -> PathBuf {
+        self.new_root().join("kalari.db")
+    }
+
+    /// Ask to migrate and require a refusal that changes no data.
+    fn refused_to_migrate(&self) -> String {
+        let before = tree(self.legacy_db().parent().unwrap());
+        let project = tree(&self.root.join("project"));
+        let output = self.kalari(&["migrate-data"]);
+        assert!(!output.status.success(), "{output:?}");
+        assert_eq!(tree(self.legacy_db().parent().unwrap()), before);
+        assert_eq!(tree(&self.root.join("project")), project);
+        assert!(!self.new_db().exists());
+        String::from_utf8(output.stderr).unwrap()
     }
 
     /// Preview and check that not a single file or folder changed.
@@ -151,11 +215,32 @@ impl Profile {
     }
 }
 
-/// Every path below `root`, with the contents of files.
+struct Running(Child);
+
+impl Running {
+    /// Close its input, which ends every kind of command used here.
+    fn finish(mut self) {
+        drop(self.0.stdin.take());
+        self.0.wait().unwrap();
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Every path below `root`, with the contents of files. Lock files are left
+/// out: they hold no data, and commands create them when they are missing.
 fn tree(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     let mut found = BTreeMap::new();
     for entry in std::fs::read_dir(root).unwrap() {
         let path = entry.unwrap().path();
+        if path.ends_with(LEASE_FILE) || path.ends_with(LOCK_FILE) {
+            continue;
+        }
         if path.is_dir() {
             found.extend(tree(&path));
             found.insert(path, None);
@@ -295,7 +380,9 @@ fn a_destination_that_is_in_use_is_rejected() {
 
     let profile = Profile::with_legacy();
     std::fs::create_dir(profile.new_root()).unwrap();
-    std::fs::write(profile.new_root().join("kalari.lock"), "").unwrap();
+    for name in [LOCK_FILE, LEASE_FILE] {
+        std::fs::write(profile.new_root().join(name), "").unwrap();
+    }
     let (success, stdout, stderr) = profile.preview(&[]);
     assert!(success, "a leftover lock holds no data: {stdout}{stderr}");
 }
@@ -532,11 +619,162 @@ fn errors_cannot_control_the_terminal() {
 }
 
 #[test]
-fn applying_a_migration_is_refused_until_it_exists() {
+fn migrating_an_idle_installation_stops_before_moving_anything() {
     let profile = Profile::with_legacy();
+    let message = profile.refused_to_migrate();
+    assert!(message.contains("--dry-run"), "{message}");
+    assert!(!message.contains("in use"), "{message}");
+    // What it leaves behind does not get in the way of a later attempt.
+    let (success, stdout, stderr) = profile.preview(&[]);
+    assert!(success, "{stdout}{stderr}");
+}
+
+#[test]
+fn sessions_share_a_catalog_and_keep_a_migration_out() {
+    let profile = Profile::with_legacy();
+    let project = profile.root.join("project");
+    let messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1" }
+        } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    ];
+    let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
+    let legacy_db = profile.legacy_db();
+    let serve = |db: &[&str]| {
+        let args = [&["serve", "--project", project.to_str().unwrap()], db].concat();
+        // Listing the approved tool shows that the session can use the catalog.
+        profile.start(&args, &input, "demo__a")
+    };
+    let by_default = serve(&[]);
+    let explicit = serve(&["--db", legacy_db.to_str().unwrap()]);
+
+    for session in [by_default, explicit] {
+        let message = profile.refused_to_migrate();
+        assert!(message.contains("in use"), "{message}");
+        let (previewed, _, stderr) = profile.preview(&[]);
+        assert!(previewed, "{stderr}");
+        session.finish();
+    }
+    assert!(!profile.refused_to_migrate().contains("in use"));
+}
+
+#[test]
+fn a_command_waiting_for_an_answer_keeps_a_migration_out() {
+    let profile = Profile::with_legacy();
+    let other = profile.root.join("other");
+    std::fs::create_dir(&other).unwrap();
+    for (args, prompt) in [
+        (&["review"][..], "demo"),
+        (
+            &["connect", "opencode", "--project", other.to_str().unwrap()],
+            "Apply this configuration change?",
+        ),
+    ] {
+        let waiting = profile.start(args, "", prompt);
+        let message = profile.refused_to_migrate();
+        assert!(message.contains("in use"), "{args:?}: {message}");
+        waiting.finish();
+    }
+    assert!(!profile.refused_to_migrate().contains("in use"));
+}
+
+#[test]
+fn ordinary_commands_are_refused_during_a_migration() {
+    let profile = Profile::with_legacy();
+    let spec = profile.root.join("server.json");
+    std::fs::write(&spec, r#"{"mcpServers":{"x":{"command":"x"}}}"#).unwrap();
+    let legacy_db = profile.legacy_db();
+    std::fs::create_dir(profile.new_root()).unwrap();
+    let migration = MigrationLease::acquire(&legacy_db, &profile.new_db()).unwrap();
+
+    let project = profile.root.join("project");
+    let project = project.to_str().unwrap();
     let before = tree(&profile.root);
-    let output = profile.kalari(&["migrate-data"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--dry-run"));
+    for args in [
+        &["add", spec.to_str().unwrap(), "--yes"][..],
+        &["serve", "--project", project],
+        &["review"],
+        &["skill", "list"],
+        &["history"],
+        &["connect", "claude-code", "--project", project, "--yes"],
+        &["disconnect", "opencode", "--restore", "--project", project],
+    ] {
+        for db in [&legacy_db, &profile.new_db()] {
+            if args == ["history"] && !db.exists() {
+                continue; // It reports that there is no history and opens nothing.
+            }
+            let output = profile.kalari(&[args, &["--db", db.to_str().unwrap()]].concat());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{args:?}: {output:?}");
+            assert!(stderr.contains("being migrated"), "{args:?}: {stderr}");
+        }
+    }
     assert_eq!(tree(&profile.root), before);
+    // A preview only reads, so it still works.
+    assert!(profile.preview(&[]).0);
+
+    drop(migration);
+    assert!(profile.kalari(&["history"]).status.success());
+}
+
+#[test]
+fn a_destination_in_use_leaves_the_source_free() {
+    let profile = Profile::with_legacy();
+    std::fs::create_dir(profile.new_root()).unwrap();
+    for hold in [true, false] {
+        let _session = hold.then(|| Lease::shared(&profile.new_db()).unwrap());
+        let _writer =
+            (!hold).then(|| AdvisoryLock::acquire(profile.new_root().join(LOCK_FILE)).unwrap());
+        // Asked for in this process, so nothing but the error releases it.
+        let refused = MigrationLease::acquire(&profile.legacy_db(), &profile.new_db());
+        assert!(refused.unwrap_err().to_string().contains("in use"));
+        assert!(profile.kalari(&["history"]).status.success());
+
+        let message = profile.refused_to_migrate();
+        let new_root = profile.new_root();
+        let named = format!("'{}'", new_root.display());
+        assert!(message.contains(&named), "{message}");
+    }
+}
+
+/// Child half of the test below, which needs an isolated profile.
+#[test]
+fn change_the_source_before_locking_in_child() {
+    let Some(config) = std::env::var_os("KALARI_TEST_CHANGE_CONFIG") else {
+        return;
+    };
+    let request = PreviewRequest {
+        from: None,
+        home: None,
+        opencode_config_dir: None,
+    };
+    let plan = plan_migration(&request).unwrap();
+    std::fs::create_dir(plan.destination.parent().unwrap()).unwrap();
+    drop(lock_plan(&request, &plan).unwrap());
+    std::fs::write(config, "version = 1\n# edited\n").unwrap();
+    let message = lock_plan(&request, &plan).unwrap_err();
+    assert!(message.contains("changed"), "{message}");
+}
+
+#[test]
+fn a_source_that_changed_since_the_preview_is_not_migrated() {
+    let profile = Profile::with_legacy();
+    let output = profile
+        .command(
+            std::env::current_exe().unwrap(),
+            &["--exact", "change_the_source_before_locking_in_child"],
+        )
+        .env(
+            "KALARI_TEST_CHANGE_CONFIG",
+            profile.legacy_db().with_file_name("config.toml"),
+        )
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    // The child really ran its half.
+    let config = std::fs::read_to_string(profile.legacy_db().with_file_name("config.toml"));
+    assert!(config.unwrap().contains("edited"));
 }

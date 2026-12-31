@@ -6,14 +6,15 @@ use kalari_cli::cmd_doctor::{DoctorRequest, report_storage, run_doctor};
 use kalari_cli::cmd_skill::{
     AddSkillRequest, SkillAction, is_skill_source, run_add_skill, run_skill,
 };
-use kalari_cli::migration::{PreviewRequest, run_preview};
+use kalari_cli::migration::{PreviewRequest, run_migration, run_preview};
 use kalari_cli::paths::{create_parent_dir, resolve_db_path, select_db};
 use kalari_cli::{cmd_history, cmd_review};
 use kalari_core::{DEFAULT_RETENTION_DAYS, HistoryStore};
 use kalari_skills::github::GitHubFetcher;
 use kalari_skills::store::SkillStore;
 use kalari_storage::{
-    ConfigSource, OsKeychainStore, SqliteCatalogStore, SqliteHistoryStore, SqliteSkillCatalog,
+    ConfigSource, Lease, OsKeychainStore, SqliteCatalogStore, SqliteHistoryStore,
+    SqliteSkillCatalog,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -136,7 +137,7 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Preview moving an earlier installation to `~/.kalari`.
+    /// Move an earlier installation to `~/.kalari` (only the preview works so far).
     MigrateData {
         /// List what would move and what blocks it, without changing anything.
         #[arg(long)]
@@ -206,6 +207,15 @@ fn resolve_project_root(explicit: Option<PathBuf>) -> PathBuf {
     cwd
 }
 
+/// Choose the database and keep its folder from being migrated for as long as
+/// the returned lease lives. Commands that only open the database get the same
+/// protection from [`kalari_storage::Database`].
+fn open_installation(db: Option<PathBuf>) -> Result<(PathBuf, Lease), String> {
+    let db_path = resolve_db_path(db).and_then(create_parent_dir)?;
+    let lease = Lease::shared(&db_path).map_err(|err| err.to_string())?;
+    Ok((db_path, lease))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -218,8 +228,8 @@ async fn main() -> ExitCode {
             yes,
             db,
         }) => {
-            let db_path = match resolve_db_path(db).and_then(create_parent_dir) {
-                Ok(path) => path,
+            let (db_path, _lease) = match open_installation(db) {
+                Ok(opened) => opened,
                 Err(msg) => {
                     eprintln!("kalari add: {msg}");
                     return ExitCode::FAILURE;
@@ -267,8 +277,8 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Serve { project, db }) => {
-            let db_path = match resolve_db_path(db).and_then(create_parent_dir) {
-                Ok(path) => path,
+            let (db_path, _lease) = match open_installation(db) {
+                Ok(opened) => opened,
                 Err(msg) => {
                     eprintln!("kalari serve: {msg}");
                     return ExitCode::FAILURE;
@@ -352,8 +362,8 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Skill { command, db }) => {
-            let db_path = match resolve_db_path(db).and_then(create_parent_dir) {
-                Ok(path) => path,
+            let (db_path, _lease) = match open_installation(db) {
+                Ok(opened) => opened,
                 Err(msg) => {
                     eprintln!("kalari skill: {msg}");
                     return ExitCode::FAILURE;
@@ -397,8 +407,8 @@ async fn main() -> ExitCode {
             yes,
             db,
         }) => {
-            let db_path = match resolve_db_path(db).and_then(create_parent_dir) {
-                Ok(path) => path,
+            let (db_path, _lease) = match open_installation(db) {
+                Ok(opened) => opened,
                 Err(msg) => {
                     eprintln!("kalari connect: {msg}");
                     return ExitCode::FAILURE;
@@ -442,8 +452,8 @@ async fn main() -> ExitCode {
                 eprintln!("kalari disconnect: pass --restore to restore the saved configuration");
                 return ExitCode::FAILURE;
             }
-            let db_path = match resolve_db_path(db).and_then(create_parent_dir) {
-                Ok(path) => path,
+            let (db_path, _lease) = match open_installation(db) {
+                Ok(opened) => opened,
                 Err(msg) => {
                     eprintln!("kalari disconnect: {msg}");
                     return ExitCode::FAILURE;
@@ -498,12 +508,6 @@ async fn main() -> ExitCode {
             }
         }
         Some(Commands::MigrateData { dry_run, from }) => {
-            if !dry_run {
-                eprintln!(
-                    "kalari migrate-data: moving data is not available yet; pass --dry-run to preview it"
-                );
-                return ExitCode::FAILURE;
-            }
             let home = adapters::home_dir_from_env();
             let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
             let request = PreviewRequest {
@@ -512,7 +516,12 @@ async fn main() -> ExitCode {
                 opencode_config_dir: opencode_dir.as_deref(),
             };
             let mut output = std::io::stdout().lock();
-            if let Err(err) = run_preview(&request, &mut output) {
+            let result = if dry_run {
+                run_preview(&request, &mut output)
+            } else {
+                run_migration(&request)
+            };
+            if let Err(err) = result {
                 eprintln!("kalari migrate-data: {err}");
                 return ExitCode::FAILURE;
             }
