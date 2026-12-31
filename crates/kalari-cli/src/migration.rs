@@ -105,7 +105,7 @@ fn plan_migration(request: &PreviewRequest<'_>) -> Result<MigrationPlan, String>
     if ConfigSource::open(&config).is_err() {
         // The parser quotes the offending line, which may hold a secret.
         blockers.push(format!(
-            "'{}' is not a valid Kalari config; 'kalari doctor --db {}' shows why",
+            "'{}' is not a valid Kalari config; run kalari doctor --db \"{}\" to see why",
             config.display(),
             source.display()
         ));
@@ -365,7 +365,10 @@ fn report_plan(plan: &MigrationPlan, output: &mut dyn Write) -> Result<(), Strin
         ))?;
     }
 
-    line("Update by hand after moving (other projects are not searched):".to_string())?;
+    line(
+        "Update by hand after moving (config files in unconnected projects are not searched):"
+            .to_string(),
+    )?;
     if !plan.routes_checked {
         line("  not checked".to_string())?;
     } else if plan.manual_references.is_empty() {
