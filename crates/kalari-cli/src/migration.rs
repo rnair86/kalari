@@ -1,8 +1,8 @@
 //! `kalari migrate-data`: move a legacy installation to `~/.kalari`.
 //!
 //! The preview never writes, locks, launches or reads the keychain. Moving
-//! stops after locking both installations, since only the catalog can be staged
-//! so far and nothing publishes it.
+//! stops after locking both installations: the files can be staged and the agent
+//! edits prepared, but nothing publishes them yet.
 
 use crate::adapters::safe_fs::{read_optional_beneath, write_atomic_beneath};
 use crate::adapters::{
