@@ -3,6 +3,7 @@
 //! Kept in the library so CLI commands and adapter bypass checks agree on
 //! what an omitted `--db` argument means.
 
+use crate::adapters::state_dir_for;
 use std::ffi::OsString;
 use std::fs::Metadata;
 use std::io::ErrorKind;
@@ -85,13 +86,11 @@ fn select_without_flag() -> Result<DbSelection, String> {
 }
 
 fn select_installation() -> Result<DbSelection, String> {
-    let home = absolute_dir_var(HOME_VAR)?;
-    let legacy_root = legacy_root(&home)?;
-    let home_db = home.join(".kalari").join(DB_FILE);
-    let legacy_db = legacy_root.join(DB_FILE);
+    let home_db = home_db_path()?;
+    let legacy_db = legacy_db_path()?;
     match (
-        has_installation(&home.join(".kalari"))?,
-        has_installation(&legacy_root)?,
+        has_installation(state_dir_for(&home_db))?,
+        has_installation(state_dir_for(&legacy_db))?,
     ) {
         (true, true) => Err(format!(
             "both '{}' and '{}' exist",
@@ -107,6 +106,16 @@ fn select_installation() -> Result<DbSelection, String> {
             origin: DbOrigin::Home,
         }),
     }
+}
+
+/// Database of a new installation.
+pub(crate) fn home_db_path() -> Result<PathBuf, String> {
+    Ok(absolute_dir_var(HOME_VAR)?.join(".kalari").join(DB_FILE))
+}
+
+/// Database of an installation made by an earlier release.
+pub(crate) fn legacy_db_path() -> Result<PathBuf, String> {
+    Ok(legacy_root(&absolute_dir_var(HOME_VAR)?)?.join(DB_FILE))
 }
 
 #[cfg(windows)]
@@ -132,7 +141,7 @@ fn legacy_root(home: &Path) -> Result<PathBuf, String> {
 }
 
 /// Report whether `root` holds a catalog, rejecting partial or unclear state.
-fn has_installation(root: &Path) -> Result<bool, String> {
+pub(crate) fn has_installation(root: &Path) -> Result<bool, String> {
     match entry_metadata(root)? {
         None => return Ok(false),
         Some(metadata) if !metadata.is_dir() => {
@@ -171,7 +180,7 @@ fn has_database(root: &Path) -> Result<bool, String> {
 
 /// Follow links to an entry's metadata. A dangling link is an error, since its
 /// target may be an unavailable installation rather than a missing one.
-fn entry_metadata(path: &Path) -> Result<Option<Metadata>, String> {
+pub(crate) fn entry_metadata(path: &Path) -> Result<Option<Metadata>, String> {
     let inspect_error = |err| format!("cannot inspect '{}': {err}", path.display());
     match std::fs::symlink_metadata(path) {
         Ok(_) => std::fs::metadata(path).map(Some).map_err(inspect_error),
@@ -180,7 +189,7 @@ fn entry_metadata(path: &Path) -> Result<Option<Metadata>, String> {
     }
 }
 
-fn non_empty_var(name: &str) -> Option<OsString> {
+pub(crate) fn non_empty_var(name: &str) -> Option<OsString> {
     std::env::var_os(name).filter(|value| !value.is_empty())
 }
 

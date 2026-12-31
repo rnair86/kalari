@@ -124,6 +124,21 @@ in this one. If Kalari cannot choose, `doctor` fails, explains why, and runs no
 further checks. To use a database you know, pass `--db <path>` or set
 `KALARI_DB_PATH`. `doctor` only reads; it never moves or repairs data.
 
+### Previewing a move to `~/.kalari`
+
+Installations made by earlier releases stay where they are. To see what moving
+one would involve:
+
+```powershell
+kalari migrate-data --dry-run
+```
+
+The preview lists the catalog, the files beside it, every connected agent entry,
+and hand-written entries that need updating by hand. It exits with an error when
+something blocks the move. It never writes a file, starts a server, or reads the
+keychain. Pass `--from <absolute-db>` if the installation is not in the location
+used by earlier releases. Moving the data is not available yet.
+
 ### Restoring an agent config
 
 Run `kalari disconnect <agent> --restore` (or `kalari disconnect <agent>

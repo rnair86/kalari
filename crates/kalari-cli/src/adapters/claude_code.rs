@@ -8,7 +8,7 @@ use super::{
 };
 use jsonc_parser::cst::{CstInputValue, CstObject};
 use kalari_core::ServerLaunchSpec;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -42,7 +42,7 @@ impl AgentAdapter for ClaudeCodeAdapter {
     }
 }
 
-struct ClaudeFormat;
+pub(super) struct ClaudeFormat;
 
 impl Format for ClaudeFormat {
     fn name(&self) -> &'static str {
@@ -62,6 +62,24 @@ impl Format for ClaudeFormat {
             .home
             .map(|home| vec![home.join(".claude.json")])
             .unwrap_or_default()
+    }
+
+    fn servers_section(&self) -> &'static str {
+        "mcpServers"
+    }
+
+    /// `claude mcp add` writes to `projects.<path>.mcpServers` by default.
+    fn per_project_servers<'a>(&self, config: &'a Value) -> Vec<(String, &'a Map<String, Value>)> {
+        config
+            .get("projects")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .filter_map(|(project, settings)| {
+                let servers = settings.get("mcpServers")?.as_object()?;
+                Some((format!("projects['{project}'].mcpServers"), servers))
+            })
+            .collect()
     }
 
     fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String> {
