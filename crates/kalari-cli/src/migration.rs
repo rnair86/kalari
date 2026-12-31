@@ -1,7 +1,8 @@
 //! `kalari migrate-data`: move a legacy installation to `~/.kalari`.
 //!
 //! The preview never writes, locks, launches or reads the keychain. Moving
-//! stops after locking both installations, since copying is not built yet.
+//! stops after locking both installations, since only the catalog can be staged
+//! so far and nothing publishes it.
 
 use crate::adapters::{
     BypassContext, ManagedTarget, RouteInventory, SIDECAR_FILE, TargetStatus, inspect_routes,

@@ -28,9 +28,21 @@ pub struct CatalogInventory {
 ///
 /// An ordinary open, even a read-only one, may create `-wal` and `-shm` files.
 pub fn inspect_catalog(path: &Path) -> Result<CatalogInventory> {
+    read_unchanged(path, read_inventory)
+}
+
+/// Run `read` on one snapshot of the database at `path`, without creating or
+/// changing a file, and fail if the files changed meanwhile.
+pub(crate) fn read_unchanged<T>(
+    path: &Path,
+    read: impl FnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
     let before = file_states(path)?;
     let conn = open_without_writing(path)?;
-    let inventory = read_inventory(&conn);
+    let found = conn
+        .unchecked_transaction()
+        .map_err(map_sqlite_err)
+        .and_then(|snapshot| read(&snapshot));
     drop(conn);
     // An immutable read takes no locks, so a concurrent writer could tear it.
     if file_states(path)? != before {
@@ -39,7 +51,7 @@ pub fn inspect_catalog(path: &Path) -> Result<CatalogInventory> {
                 .to_string(),
         ));
     }
-    inventory
+    found
 }
 
 fn open_without_writing(path: &Path) -> Result<Connection> {
@@ -65,10 +77,8 @@ fn open_without_writing(path: &Path) -> Result<Connection> {
     .map_err(map_sqlite_err)
 }
 
-fn read_inventory(conn: &Connection) -> Result<CatalogInventory> {
-    // One snapshot, so the counts agree with each other.
-    let tx = conn.unchecked_transaction().map_err(map_sqlite_err)?;
-    let version: i64 = tx
+pub(crate) fn read_inventory(conn: &Connection) -> Result<CatalogInventory> {
+    let version: i64 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(map_sqlite_err)?;
     if version != SCHEMA_VERSION {
@@ -77,13 +87,13 @@ fn read_inventory(conn: &Connection) -> Result<CatalogInventory> {
         )));
     }
     let count = |from: &str| {
-        tx.query_row(&format!("SELECT COUNT(*) FROM {from}"), [], |row| {
+        conn.query_row(&format!("SELECT COUNT(*) FROM {from}"), [], |row| {
             row.get::<_, i64>(0)
         })
         .map(i64::unsigned_abs)
         .map_err(map_sqlite_err)
     };
-    let mut digests = tx
+    let mut digests = conn
         .prepare(
             "SELECT content_digest FROM skill_versions
              UNION SELECT active_digest FROM installed_skills ORDER BY 1",
