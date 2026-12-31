@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const CANARY: &str = "canary-secret-51d0e7";
@@ -126,10 +127,24 @@ impl Profile {
     }
 
     fn kalari(&self, args: &[&str]) -> Output {
-        self.command(env!("CARGO_BIN_EXE_kalari"), args)
+        let mut child = self
+            .command(env!("CARGO_BIN_EXE_kalari"), args)
             .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A command that waits for a lock must fail the test, not hang it.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{args:?} did not finish");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.wait_with_output().unwrap()
     }
 
     /// Start a command that keeps running, returning once `ready` is printed.
@@ -720,7 +735,8 @@ fn a_destination_in_use_leaves_the_source_free() {
 
         let message = profile.refused_to_migrate();
         let new_root = profile.new_root();
-        assert!(message.contains(new_root.to_str().unwrap()), "{message}");
+        let named = format!("'{}'", new_root.display());
+        assert!(message.contains(&named), "{message}");
     }
 }
 

@@ -79,17 +79,19 @@ impl MigrationLease {
     /// Releases before this lease existed do not take part, so they have to be
     /// stopped by the user.
     pub fn acquire(source_db: &Path, destination_db: &Path) -> Result<Self> {
-        let mut roots = [canonical_root(source_db)?, canonical_root(destination_db)?];
-        if roots[0] == roots[1] {
+        // Canonical roots order and compare; the plain ones are for messages.
+        let root = |db| Ok::<_, KalariError>((canonical_root(db)?, lease_root(db)?));
+        let mut roots = [root(source_db)?, root(destination_db)?];
+        if roots[0].0 == roots[1].0 {
             return Err(KalariError::Storage(format!(
                 "'{}' cannot be both source and destination",
-                roots[0].display()
+                roots[0].1.display()
             )));
         }
         // One order for every caller, whichever root is the source.
         roots.sort();
         let mut lease = Lease { files: Vec::new() };
-        for root in &roots {
+        for (_, root) in &roots {
             for name in [LEASE_FILE, LOCK_FILE] {
                 // An early return drops `lease`, which releases earlier roots.
                 lease.take(&root.join(name), File::try_lock, || {
@@ -101,7 +103,7 @@ impl MigrationLease {
             }
         }
         Ok(Self {
-            roots,
+            roots: roots.map(|(canonical, _)| canonical),
             lease: Arc::new(lease),
         })
     }
