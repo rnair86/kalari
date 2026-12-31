@@ -133,16 +133,23 @@ impl Database {
 
     pub(crate) fn open_leased(path: &Path, lease: Arc<Lease>) -> Result<Self> {
         let conn = Connection::open(path).map_err(map_sqlite_err)?;
-        Self::configure_and_migrate(conn, Some(lease))
+        Self {
+            conn,
+            _lease: Some(lease),
+        }
+        .configure_and_migrate()
     }
 
     /// Open an in-memory SQLite database (useful for isolated unit tests).
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory().map_err(map_sqlite_err)?;
-        Self::configure_and_migrate(conn, None)
+        Self { conn, _lease: None }.configure_and_migrate()
     }
 
-    fn configure_and_migrate(conn: Connection, lease: Option<Arc<Lease>>) -> Result<Self> {
+    /// Takes the whole database, so a failure here also closes the connection
+    /// before the lease.
+    fn configure_and_migrate(self) -> Result<Self> {
+        let conn = &self.conn;
         conn.busy_timeout(Duration::from_millis(5000))
             .map_err(map_sqlite_err)?;
         conn.pragma_update(None, "journal_mode", "WAL")
@@ -161,10 +168,7 @@ impl Database {
                 .map_err(map_sqlite_err)?;
         }
 
-        Ok(Self {
-            conn,
-            _lease: lease,
-        })
+        Ok(self)
     }
 
     pub fn connection(&self) -> &Connection {

@@ -277,7 +277,6 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let (first, second) = (root(&dir, "a"), root(&dir, "b"));
         let missing = dir.path().join("missing").join("kalari.db");
-        // Argument order must not decide which root is locked first.
         for (source, destination) in [(&first, &second), (&second, &first)] {
             let session = Lease::shared(&second).unwrap();
             busy(MigrationLease::acquire(source, destination));
@@ -294,6 +293,19 @@ mod tests {
         assert!(!missing.parent().unwrap().exists());
         Lease::shared(&first).unwrap();
         MigrationLease::acquire(&first, &second).unwrap();
+    }
+
+    #[test]
+    fn argument_order_does_not_decide_which_root_is_locked_first() {
+        let dir = TempDir::new().unwrap();
+        let (a, b) = (root(&dir, "a"), root(&dir, "b"));
+        let _sessions = [&a, &b].map(|db| Lease::shared(db).unwrap());
+        // With both roots in use, the error names the one tried first.
+        let first = a.parent().unwrap().display().to_string();
+        for (source, destination) in [(&a, &b), (&b, &a)] {
+            let message = busy(MigrationLease::acquire(source, destination));
+            assert!(message.contains(&format!("'{first}'")), "{message}");
+        }
     }
 
     #[test]
@@ -317,7 +329,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let db = root(&dir, "a");
         let alias = dir.path().join("a").join("..").join("a").join("other.db");
-        assert!(MigrationLease::acquire(&db, &alias).is_err());
+        // Locking the same file twice would fail too, but with advice to stop
+        // sessions that do not exist.
+        let message = busy(MigrationLease::acquire(&db, &alias));
+        assert!(message.contains("both source and destination"), "{message}");
         Lease::shared(&db).unwrap();
     }
 

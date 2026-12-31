@@ -141,9 +141,11 @@ used by earlier releases.
 
 Moving the data is not available yet. Without `--dry-run` the command only checks
 that it could start: it asks for exclusive use of both folders, then stops. It is
-refused while an agent session or another Kalari command is using either folder,
-and those are refused while a move is running. Kalari tracks this with a
-`kalari.lease` file beside the database, which holds no data.
+refused while an agent session, or a Kalari command that opens or changes the
+installation, is using either folder, and those are refused while a move is
+running. `kalari doctor` and the preview only read, so neither side blocks them.
+Kalari tracks this with a `kalari.lease` file beside the database, which holds no
+data.
 
 Releases without `kalari.lease` do not take part. Stop every agent session that
 was started by an older Kalari before moving an installation.
