@@ -154,7 +154,6 @@ pub fn prepare_rebind(lease: &MigrationLease, plan: &MigrationPlan) -> Result<Re
     lease
         .require_held(&plan.source)
         .map_err(|err| err.to_string())?;
-    require_unblocked(plan)?;
     let source_root = parent_of(&plan.source)?;
     let destination = plan.destination.to_str().ok_or_else(|| {
         format!(
@@ -162,11 +161,21 @@ pub fn prepare_rebind(lease: &MigrationLease, plan: &MigrationPlan) -> Result<Re
             plan.destination.display()
         )
     })?;
-    let sidecar = sidecar_path(source_root);
-    let Some(text) = read_optional_beneath(source_root, &sidecar)? else {
-        return Ok(Rebind::default());
+    let records = sidecar_path(source_root);
+    let text = read_optional_beneath(source_root, &records)?;
+    let planned = plan.companions.iter().find(|found| found.path == records);
+    if text.as_ref().map(|text| sha256_hex(text.as_bytes()))
+        != planned.and_then(|found| found.expected_revision.clone())
+    {
+        return Err(format!("'{}' changed since the preview", records.display()));
+    }
+    let rebind = match text {
+        // Names the entry that drifted, so it comes before the general check.
+        Some(text) => plan_rebind(&text, source_root, &plan.source, destination, &plan.targets)?,
+        None => Rebind::default(),
     };
-    plan_rebind(&text, source_root, &plan.source, destination, &plan.targets)
+    require_unblocked(plan)?;
+    Ok(rebind)
 }
 
 /// The companion's path relative to the source root, refusing escapes.

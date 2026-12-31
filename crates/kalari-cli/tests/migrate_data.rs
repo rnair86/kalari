@@ -1650,3 +1650,188 @@ fn a_restore_finds_its_backup_when_home_is_a_link() {
     let restored = restore_claude(&profile);
     assert_eq!(restored["mcpServers"]["demo"]["command"], "demo-server");
 }
+
+/// Require a refusal that names what is wrong and leaks nothing.
+fn refused_to_prepare(profile: &Profile, plan: &MigrationPlan, mentions: &[&str]) {
+    let Err(message) = prepare(profile, plan) else {
+        panic!("prepared edits despite {mentions:?}");
+    };
+    for text in mentions {
+        assert!(message.contains(text), "missing {text:?} in: {message}");
+    }
+    assert!(!message.contains(CANARY), "{message}");
+}
+
+#[test]
+fn an_altered_managed_entry_is_reported_as_drift() {
+    type Edit = fn(&mut Value);
+    let altered: [(Edit, &str); 4] = [
+        (
+            |entry| entry["env"] = json!({ "TOKEN": CANARY }),
+            "not a plain",
+        ),
+        (
+            |entry| entry["command"] = json!("/other/kalari"),
+            "changed since",
+        ),
+        (|entry| entry["args"][4] = json!("kalari.db"), "absolute"),
+        (
+            |entry| {
+                let database = entry["args"][4].clone();
+                let args = entry["args"].as_array_mut().unwrap();
+                args.extend([json!("--db"), database]);
+            },
+            "not a plain",
+        ),
+    ];
+    for (alter, reason) in altered {
+        let profile = Profile::with_legacy();
+        let earlier = planned_routes(&profile);
+        edit_json(&profile.claude_config(), |config| {
+            alter(&mut config["mcpServers"]["kalari"]);
+        });
+        let claude = profile.claude_config();
+        let mentions = [claude.to_str().unwrap(), "mcpServers.kalari", reason];
+        // Whether it happened before or after the preview.
+        refused_to_prepare(&profile, &planned_routes(&profile), &mentions);
+        refused_to_prepare(&profile, &earlier, &mentions);
+    }
+}
+
+#[test]
+fn owners_that_disagree_about_an_entry_are_refused() {
+    let profile = Profile::with_legacy();
+    add_owner(&profile, &project_alias(&profile));
+    edit_json(
+        &profile.legacy_db().with_file_name("managed-configs.json"),
+        |sidecar| {
+            sidecar["entries"][2]["managed_entries"]["kalari"]["command"] = json!("/other/kalari");
+        },
+    );
+    let plan = planned_routes(&profile);
+    refused_to_prepare(&profile, &plan, &["mcpServers.kalari", "changed since"]);
+}
+
+#[test]
+fn a_config_that_cannot_be_reached_is_refused() {
+    let profile = Profile::with_legacy();
+    let plan = planned_routes(&profile);
+    std::fs::remove_file(profile.opencode_config()).unwrap();
+    let opencode = profile.opencode_config();
+    let mentions = [opencode.to_str().unwrap(), "no longer exists"];
+    refused_to_prepare(&profile, &plan, &mentions);
+}
+
+/// Agents may read either copy, so changing one could leave the other in use.
+#[test]
+fn an_entry_defined_twice_is_refused() {
+    let profile = Profile::with_legacy();
+    let claude = profile.claude_config();
+    let config: Value = serde_json::from_slice(&std::fs::read(&claude).unwrap()).unwrap();
+    let entry = &config["mcpServers"]["kalari"];
+    let twice = format!(r#"{{"mcpServers":{{"kalari":{entry},"kalari":{entry}}}}}"#);
+    std::fs::write(&claude, twice).unwrap();
+    let plan = planned_routes(&profile);
+    refused_to_prepare(&profile, &plan, &["mcpServers.kalari"]);
+
+    let servers = &config["mcpServers"];
+    let twice = format!(r#"{{"mcpServers":{servers},"mcpServers":{servers}}}"#);
+    std::fs::write(&claude, twice).unwrap();
+    let plan = planned_routes(&profile);
+    refused_to_prepare(&profile, &plan, &["mcpServers.kalari"]);
+}
+
+#[test]
+fn edits_are_not_prepared_from_an_outdated_plan() {
+    // Another setting in an agent config.
+    let profile = Profile::with_legacy();
+    let plan = planned_routes(&profile);
+    edit_json(&profile.claude_config(), |config| {
+        config["mine"] = json!(CANARY);
+    });
+    refused_to_prepare(&profile, &plan, &["changed since the preview"]);
+
+    // The records, in a way that leaves every entry as it was.
+    let profile = Profile::with_legacy();
+    let plan = planned_routes(&profile);
+    edit_json(
+        &profile.legacy_db().with_file_name("managed-configs.json"),
+        |sidecar| sidecar["entries"][0]["synced_sha256"] = json!(CANARY),
+    );
+    refused_to_prepare(&profile, &plan, &["changed since the preview"]);
+
+    // Records that disappeared altogether.
+    let profile = Profile::with_legacy();
+    let plan = planned_routes(&profile);
+    std::fs::remove_file(profile.legacy_db().with_file_name("managed-configs.json")).unwrap();
+    refused_to_prepare(&profile, &plan, &["changed since the preview"]);
+}
+
+#[test]
+fn a_backup_outside_the_source_is_never_rebased() {
+    let profile = Profile::with_legacy();
+    let outside = profile.root.join("outside.json");
+    std::fs::write(&outside, CANARY).unwrap();
+    edit_json(
+        &profile.legacy_db().with_file_name("managed-configs.json"),
+        |sidecar| {
+            sidecar["entries"][0]["backup_path"] = json!(outside);
+            // Without a key there is no agent entry to report it on.
+            sidecar["entries"][0]["managed_keys"] = json!([]);
+        },
+    );
+    refused_to_prepare(&profile, &planned_routes(&profile), &["backup"]);
+}
+
+#[test]
+fn edits_are_not_prepared_without_the_migration_lease() {
+    let profile = Profile::with_legacy();
+    let elsewhere = profile.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let plan = planned_routes(&profile);
+    std::fs::create_dir_all(profile.root.join("other")).unwrap();
+    let lease = MigrationLease::acquire(
+        &elsewhere.join("kalari.db"),
+        &profile.root.join("other").join("kalari.db"),
+    )
+    .unwrap();
+    assert!(prepare_rebind(&lease, &plan).is_err());
+}
+
+#[test]
+fn an_installation_without_connected_agents_needs_no_edits() {
+    let profile = Profile::with_legacy();
+    let mut plan = planned_companions(&profile);
+    let records = profile.legacy_db().with_file_name("managed-configs.json");
+    std::fs::remove_file(&records).unwrap();
+    plan.companions
+        .retain(|companion| companion.path != records);
+    let rebind = prepare(&profile, &plan).unwrap();
+    assert!(rebind.patches.is_empty() && rebind.sidecar.is_none());
+}
+
+#[test]
+fn an_entry_that_starts_another_database_is_not_edited() {
+    let profile = Profile::with_legacy();
+    let other = profile.root.join("work").join("kalari.db");
+    edit_json(&profile.claude_config(), |config| {
+        config["mcpServers"]["kalari"]["args"][4] = json!(other);
+    });
+    let before = std::fs::read(profile.claude_config()).unwrap();
+    let records = profile.legacy_db().with_file_name("managed-configs.json");
+    let recorded: Value = serde_json::from_slice(&std::fs::read(records).unwrap()).unwrap();
+
+    let rebind = prepare(&profile, &planned_routes(&profile)).unwrap();
+    assert_eq!(rebind.patches.len(), 1);
+    patch_for(&rebind, &profile.opencode_config());
+    // Its record moves along, but keeps saying what Kalari installed.
+    let sidecar: Value = serde_json::from_str(&rebind.sidecar.unwrap()).unwrap();
+    for field in ["managed_entries", "synced_sha256", "scrubbed_originals"] {
+        assert_eq!(sidecar["entries"][0][field], recorded["entries"][0][field]);
+    }
+    let backup = sidecar["entries"][0]["backup_path"].as_str().unwrap();
+    assert!(Path::new(backup).starts_with(profile.new_root()));
+
+    publish(&profile);
+    assert_eq!(std::fs::read(profile.claude_config()).unwrap(), before);
+}

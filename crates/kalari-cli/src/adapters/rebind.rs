@@ -7,7 +7,7 @@ use super::inventory::{ManagedTarget, TargetStatus, inspect_record};
 use super::safe_fs::read_optional_beneath;
 use super::sidecar::{ManagedConfig, backup_path_for, parse_sidecar, sidecar_text_for};
 use super::{Format, format_for, parse_root, resolve_location, root_object, state_dir_for};
-use jsonc_parser::cst::{CstObject, CstStringLit};
+use jsonc_parser::cst::{CstObject, CstObjectProp, CstStringLit};
 use kalari_core::sha256_hex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -85,9 +85,9 @@ impl TargetPatch {
             let (from, to) = change(edit);
             let format = format_for(&edit.agent)
                 .ok_or_else(|| "this release does not support the agent".to_string())?;
-            let argument = find_argument(format, &root_object(&root, &self.path)?, &edit.key)?
+            let argument = find_argument(format, &root_object(&root, &self.path)?, &edit.key)
                 .filter(|argument| argument.raw_value() == *from)
-                .ok_or_else(|| drifted(edit.section, &edit.key, &self.path))?;
+                .ok_or_else(|| not_unique(edit.section, &edit.key, &self.path))?;
             argument.set_raw_value(to.clone());
         }
         // The parser drops the mark, which would make undoing inexact.
@@ -100,26 +100,34 @@ impl TargetPatch {
     }
 }
 
-fn drifted(section: &str, key: &str, path: &Path) -> String {
+fn not_unique(section: &str, key: &str, path: &Path) -> String {
     format!(
-        "{section}.{key} in '{}' is not the entry Kalari installed",
+        "{section}.{key} in '{}' is missing or defined more than once",
         path.display()
     )
 }
 
 /// The database path of an entry already known to be a plain Kalari launch,
-/// which always ends with it.
-fn find_argument(
-    format: &dyn Format,
-    root: &CstObject,
-    key: &str,
-) -> Result<Option<CstStringLit>, String> {
-    let entry = format
-        .servers_cst(root, false)?
-        .and_then(|servers| servers.object_value(key));
-    Ok(entry
-        .and_then(|entry| entry.array_value(format.arguments_field()))
-        .and_then(|arguments| arguments.elements().last()?.as_string_lit()))
+/// which always ends with it. A name used twice on the way is refused, since
+/// agents may read the copy that an edit leaves alone.
+fn find_argument(format: &dyn Format, root: &CstObject, key: &str) -> Option<CstStringLit> {
+    let mut object = root.clone();
+    for name in format.servers_section().split('.').chain([key]) {
+        object = only_property(&object, name)?.object_value()?;
+    }
+    only_property(&object, format.arguments_field())?
+        .array_value()?
+        .elements()
+        .last()?
+        .as_string_lit()
+}
+
+fn only_property(object: &CstObject, name: &str) -> Option<CstObjectProp> {
+    let mut found = object
+        .properties()
+        .into_iter()
+        .filter(|property| property.decoded_name().as_deref() == Some(name));
+    found.next().filter(|_| found.next().is_none())
 }
 
 /// Prepare the edits for every recorded entry that starts `source_db`.
@@ -137,6 +145,14 @@ pub(crate) fn plan_rebind(
     let mut files: BTreeMap<PathBuf, (&Path, Vec<ManagedTarget>)> = BTreeMap::new();
     for record in &sidecar.entries {
         for target in inspect_record(record, state_dir, source_db).targets {
+            if let TargetStatus::Blocked(reason) = &target.status {
+                let section = format_for(&target.agent).map_or("", Format::servers_section);
+                return Err(format!(
+                    "{section}.{} in '{}' cannot be updated: {reason}",
+                    target.key,
+                    target.path.display()
+                ));
+            }
             found.push(target.clone());
             if target.status != TargetStatus::Ready {
                 continue;
@@ -246,8 +262,8 @@ fn plan_patch(
             agent: target.agent.clone(),
             section,
             key: target.key.clone(),
-            before: find_argument(format, &root, &target.key)?
-                .ok_or_else(|| drifted(section, &target.key, path))?
+            before: find_argument(format, &root, &target.key)
+                .ok_or_else(|| not_unique(section, &target.key, path))?
                 .raw_value(),
             after: Value::from(destination_db).to_string(),
         });
