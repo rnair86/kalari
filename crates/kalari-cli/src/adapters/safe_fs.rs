@@ -162,13 +162,13 @@ fn check_regular_or_absent(
             Ok(true)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(format!("cannot inspect '{}': {err}", original.display())),
+        Err(err) => return Err(format!("cannot inspect '{}': {err}", original.display())),
     }
 }
 
 /// Read an optional UTF-8 file beneath `root`, refusing links or missing
 /// intermediate directories.
-pub(super) fn read_optional_beneath(root: &Path, path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_optional_beneath(root: &Path, path: &Path) -> Result<Option<String>, String> {
     let (root_abs, file_name, ancestors) = split_target(root, path)?;
     let file_name_path = Path::new(&file_name);
     let parent = match open_parent_dir(&root_abs, &ancestors, false) {
@@ -199,7 +199,7 @@ pub(super) fn read_optional_beneath(root: &Path, path: &Path) -> Result<Option<S
 
 /// Atomically replace `path` beneath `root` using directory-relative
 /// operations, refusing links in any parent or at the final path.
-pub(super) fn write_atomic_beneath(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic_beneath(root: &Path, path: &Path, bytes: &[u8]) -> Result<(), String> {
     let (root_abs, file_name, ancestors) = split_target(root, path)?;
     let file_name_path = Path::new(&file_name);
     let parent = open_parent_dir(&root_abs, &ancestors, true)
