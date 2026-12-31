@@ -18,4 +18,4 @@ Earlier runs covered `f969aca` and `a830589`. Every scenario was rerun after the
 | To-Do | Data directory moved, managed agent on the old path | Stale path named | Exit 1, mismatch line names the old database | 2026-12-31T033833Z/verify.log | pass |
 | Plan 2 | All scenarios | Read-only | File list and hashes unchanged after every run | 2026-12-31T033833Z/verify.log | pass |
 | Inferred | Fresh profile | Missing database is visible | "not created yet" shown, nothing created | 2026-12-31T033833Z/verify.log | pass |
-| All | macOS and Linux, including the Unix-only link test | Same tests pass | Pending PR CI, which only runs on pull requests | none | not run |
+| All | Windows, macOS and Linux, including the Unix-only link test | Same tests pass | All three jobs passed at `b5c8589` | [CI run](https://github.com/rnair86/kalari/actions/runs/52895578496) | pass |
