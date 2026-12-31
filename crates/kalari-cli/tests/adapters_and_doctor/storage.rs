@@ -66,6 +66,19 @@ impl Profile {
         command
     }
 
+    /// Connect Claude Code in this profile's project to `db`.
+    fn connect(&self, db: &Path) {
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let output = Command::new(exe())
+            .args(["connect", "claude-code", "--project", "project", "--yes"])
+            .arg("--db")
+            .arg(db)
+            .current_dir(self.0.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
     /// Run doctor and check that it wrote nothing.
     fn run(&self, command: &mut Command) -> Output {
         let before = tree(self.0.path());
@@ -193,15 +206,18 @@ fn doctor_explains_an_unclear_default_that_an_override_bypasses() {
     write(&profile.home_db());
     write(&profile.legacy_db());
 
-    let output = profile.run(profile.doctor().arg("--db").arg(&custom));
+    let flag = profile.run(profile.doctor().arg("--db").arg(&custom));
+    let environment = profile.run(profile.doctor().env("KALARI_DB_PATH", &custom));
 
-    let expected = format!(
-        "Note: without --db, Kalari could not choose a database: both '{}' and '{}' exist",
-        profile.home_db().display(),
-        profile.legacy_db().display()
-    );
-    let text = stdout(&output);
-    assert_eq!(text.lines().nth(1), Some(expected.as_str()), "{text}");
+    for (name, output) in [("--db", flag), ("KALARI_DB_PATH", environment)] {
+        let expected = format!(
+            "Note: without {name}, Kalari could not choose a database: both '{}' and '{}' exist",
+            profile.home_db().display(),
+            profile.legacy_db().display()
+        );
+        let text = stdout(&output);
+        assert_eq!(text.lines().nth(1), Some(expected.as_str()), "{text}");
+    }
 }
 
 #[test]
@@ -254,4 +270,61 @@ fn doctor_notes_an_environment_path_that_the_flag_overrides() {
     );
     let text = stdout(&output);
     assert_eq!(text.lines().nth(1), Some(expected.as_str()), "{text}");
+}
+
+fn assert_agent_mismatch(output: &Output, agent_db: &Path) {
+    let text = stdout(output);
+    let mismatch = text.lines().nth(1).unwrap();
+    assert!(mismatch.starts_with("Database mismatch: "), "{text}");
+    assert!(mismatch.contains(".mcp.json"), "{text}");
+    let started = format!("with database '{}'", agent_db.display());
+    assert!(mismatch.contains(&started), "{text}");
+    assert!(!output.status.success(), "{text}");
+}
+
+#[test]
+fn doctor_names_the_other_database_a_connected_agent_starts() {
+    let profile = Profile::new();
+    let agent_db = profile.0.path().join("agent").join("kalari.db");
+    profile.connect(&agent_db);
+    write(&profile.home_db());
+
+    let output = profile.run(&mut profile.doctor());
+    assert_agent_mismatch(&output, &agent_db);
+
+    let matching = profile.run(profile.doctor().env("KALARI_DB_PATH", &agent_db));
+    let text = stdout(&matching);
+    assert!(!text.contains("Database mismatch"), "{text}");
+}
+
+#[test]
+fn doctor_flags_a_managed_agent_left_behind_by_a_moved_directory() {
+    let profile = Profile::new();
+    let old_db = profile.0.path().join("old").join("kalari.db");
+    profile.connect(&old_db);
+    let new_dir = profile.0.path().join("new");
+    std::fs::rename(old_db.parent().unwrap(), &new_dir).unwrap();
+
+    let new_db = new_dir.join("kalari.db");
+    let output = profile.run(profile.doctor().env("KALARI_DB_PATH", &new_db));
+
+    let text = stdout(&output);
+    let started = format!("with database '{}'", old_db.display());
+    assert!(text.contains("Database mismatch: "), "{text}");
+    assert!(text.contains(&started), "{text}");
+    assert!(!output.status.success(), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_does_not_call_a_dangling_link_uncreated() {
+    let profile = Profile::new();
+    let link = profile.0.path().join("linked.db");
+    std::os::unix::fs::symlink("unmounted-target", &link).unwrap();
+
+    // `tree` cannot read a dangling link, so skip the read-only check here.
+    let output = profile.doctor().arg("--db").arg(&link).output().unwrap();
+
+    let expected = format!("Database: '{}' (from --db)", link.display());
+    assert_eq!(stdout(&output).lines().next(), Some(expected.as_str()));
 }

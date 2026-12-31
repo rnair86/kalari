@@ -118,7 +118,9 @@ Note: without KALARI_DB_PATH, Kalari would use 'C:\Users\you\.kalari\kalari.db' 
 The source is `--db`, `KALARI_DB_PATH`, the default home location, or the legacy
 location from an earlier release. A path marked `not created yet` has no
 database. The note appears when an override points somewhere other than the
-default. If Kalari cannot choose, `doctor` fails, explains why, and runs no
+default. A `Database mismatch` line means an agent's config for this project
+starts Kalari with another database, so the agent does not see the tools listed
+in this one. If Kalari cannot choose, `doctor` fails, explains why, and runs no
 further checks. To use a database you know, pass `--db <path>` or set
 `KALARI_DB_PATH`. `doctor` only reads; it never moves or repairs data.
 

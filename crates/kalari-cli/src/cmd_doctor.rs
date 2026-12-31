@@ -7,7 +7,7 @@ use crate::adapters::{
 use crate::paths::{DbOrigin, DbSelection, select_without_override};
 use kalari_core::{SecretRef, SecretStore};
 use kalari_storage::ConfigSource;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 pub struct DoctorRequest<'a> {
@@ -55,7 +55,10 @@ fn describe(selection: &DbSelection) -> String {
         DbOrigin::Home => "default home location",
         DbOrigin::Legacy => "legacy location from an earlier release",
     };
-    let missing = if matches!(selection.path.try_exists(), Ok(false)) {
+    // A dangling link may point at an unavailable volume, so it is not missing.
+    let missing = if std::fs::symlink_metadata(&selection.path)
+        .is_err_and(|err| err.kind() == ErrorKind::NotFound)
+    {
         ", not created yet"
     } else {
         ""
@@ -72,6 +75,32 @@ pub fn run_doctor(
     output: &mut dyn Write,
 ) -> Result<DoctorReport, String> {
     let mut healthy = true;
+
+    let state_dir = state_dir_for(request.db_path);
+    let trusted_exe = std::env::current_exe().ok();
+    let context = BypassContext {
+        project_root: request.project_root,
+        state_dir,
+        home: request.home,
+        opencode_config_dir: request.opencode_config_dir,
+        db_path: Some(request.db_path),
+        exe: trusted_exe.as_deref(),
+    };
+    let audits: Vec<_> = all_adapters()
+        .into_iter()
+        .map(|adapter| (adapter.name(), adapter.detect_bypasses(&context)))
+        .collect();
+    for mismatch in audits
+        .iter()
+        .filter_map(|(_, audit)| audit.as_ref().ok())
+        .flat_map(|report| &report.database_mismatches)
+    {
+        healthy = false;
+        say(
+            output,
+            &format!("Database mismatch: {mismatch}, not the one above"),
+        )?;
+    }
 
     let probe = SecretRef::parse("keychain:kalari-doctor/PROBE")
         .map_err(|err| err.to_string())?
@@ -93,20 +122,10 @@ pub fn run_doctor(
         }
     }
 
-    let state_dir = state_dir_for(request.db_path);
-    let trusted_exe = std::env::current_exe().ok();
-    let context = BypassContext {
-        project_root: request.project_root,
-        state_dir,
-        home: request.home,
-        opencode_config_dir: request.opencode_config_dir,
-        db_path: Some(request.db_path),
-        exe: trusted_exe.as_deref(),
-    };
     let mut found_bypass = false;
     let mut check_error = false;
-    for adapter in all_adapters() {
-        match adapter.detect_bypasses(&context) {
+    for (agent, audit) in audits {
+        match audit {
             Ok(report) => {
                 for bypass in report.bypasses {
                     found_bypass = true;
@@ -116,19 +135,13 @@ pub fn run_doctor(
                 for err in report.errors {
                     check_error = true;
                     healthy = false;
-                    say(
-                        output,
-                        &format!("{}: could not check configs: {err}", adapter.name()),
-                    )?;
+                    say(output, &format!("{agent}: could not check configs: {err}"))?;
                 }
             }
             Err(err) => {
                 check_error = true;
                 healthy = false;
-                say(
-                    output,
-                    &format!("{}: could not check configs: {err}", adapter.name()),
-                )?;
+                say(output, &format!("{agent}: could not check configs: {err}"))?;
             }
         }
     }
