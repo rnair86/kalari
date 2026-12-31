@@ -162,7 +162,7 @@ fn check_regular_or_absent(
             Ok(true)
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(err) => return Err(format!("cannot inspect '{}': {err}", original.display())),
+        Err(err) => Err(format!("cannot inspect '{}': {err}", original.display())),
     }
 }
 
