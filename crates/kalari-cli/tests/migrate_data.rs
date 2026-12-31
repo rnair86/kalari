@@ -1728,19 +1728,21 @@ fn an_entry_defined_twice_is_refused() {
     let profile = Profile::with_legacy();
     let claude = profile.claude_config();
     let config: Value = serde_json::from_slice(&std::fs::read(&claude).unwrap()).unwrap();
-    let entry = &config["mcpServers"]["kalari"];
-    let twice = format!(r#"{{"mcpServers":{{"kalari":{entry},"kalari":{entry}}}}}"#);
-    std::fs::write(&claude, twice).unwrap();
-    let plan = planned_routes(&profile);
-    refused_to_prepare(&profile, &plan, &["mcpServers.kalari"]);
-    assert!(line_for(&profile.blocked(), &claude).contains("more than once"));
-
     let servers = &config["mcpServers"];
-    let twice = format!(r#"{{"mcpServers":{servers},"mcpServers":{servers}}}"#);
-    std::fs::write(&claude, twice).unwrap();
-    let plan = planned_routes(&profile);
-    refused_to_prepare(&profile, &plan, &["mcpServers.kalari"]);
-    assert!(line_for(&profile.blocked(), &claude).contains("more than once"));
+    let entry = &servers["kalari"];
+    let (command, args) = (&entry["command"], &entry["args"]);
+    for twice in [
+        format!(r#"{{"mcpServers":{servers},"mcpServers":{servers}}}"#),
+        format!(r#"{{"mcpServers":{{"kalari":{entry},"kalari":{entry}}}}}"#),
+        format!(
+            r#"{{"mcpServers":{{"kalari":{{"type":"stdio","command":{command},"args":{args},"args":{args}}}}}}}"#
+        ),
+    ] {
+        std::fs::write(&claude, twice).unwrap();
+        let plan = planned_routes(&profile);
+        refused_to_prepare(&profile, &plan, &["mcpServers.kalari", "more than once"]);
+        assert!(line_for(&profile.blocked(), &claude).contains("more than once"));
+    }
 }
 
 #[test]

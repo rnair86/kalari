@@ -1,12 +1,13 @@
 //! `disconnect --restore`: backup restore, hand-edit merge, and keychain refill.
 
+use super::inventory::same_location;
 use super::safe_fs::{
     read_optional_beneath, remove_file_beneath, validate_beneath, write_atomic_beneath,
 };
 use super::sidecar::{backup_path_for, read_sidecar, write_sidecar};
 use super::{
-    Format, RestoreRequest, locations_match, normalize_project_root, parse_root,
-    restore_previous_target, root_object, say, value_to_input, write_failed,
+    Format, RestoreRequest, normalize_project_root, parse_root, restore_previous_target,
+    root_object, say, value_to_input, write_failed,
 };
 use jsonc_parser::cst::CstNode;
 use kalari_core::{SecretRef, SecretStore, sha256_hex};
@@ -208,7 +209,7 @@ pub(super) fn restore_impl(
         let expected = backup_path_for(request.state_dir, format.name(), &target);
         // A migration records the resolved folder, while the default database
         // can lead to it through a link. Only the expected path is ever used.
-        if actual != expected && !locations_match(&actual, &expected) {
+        if !same_location(&actual, &expected) {
             return Err(format!(
                 "managed-configs.json backup_path '{}' is not the expected backup path; refusing to restore",
                 actual.display()

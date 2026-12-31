@@ -1,13 +1,12 @@
 //! Read-only inventory of the agent entries a migration would have to update.
 
-use super::rebind::find_argument;
 use super::safe_fs::{read_optional_beneath, validate_beneath};
 use super::sidecar::{ManagedConfig, backup_path_for, read_sidecar};
 use super::{
     ADAPTER_NAMES, BypassContext, Format, KalariInvocation, format_for, locations_match,
     parse_kalari_invocation, parse_root, read_optional, require_format, root_object,
 };
-use jsonc_parser::cst::CstObject;
+use jsonc_parser::cst::{CstObject, CstObjectProp, CstStringLit};
 use kalari_core::sha256_hex;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -119,7 +118,7 @@ fn inspect_backup(record: &ManagedConfig, state_dir: &Path) -> Result<Option<Bac
     };
     let path = backup_path_for(state_dir, &record.agent, Path::new(&record.target_path));
     // The agent name is part of the file name, so it could leave the folder.
-    if format_for(&record.agent).is_none() || !locations_match(Path::new(recorded), &path) {
+    if format_for(&record.agent).is_none() || !same_location(Path::new(recorded), &path) {
         return Err(format!(
             "its backup '{recorded}' is not in the backups folder"
         ));
@@ -187,13 +186,40 @@ fn entry_status(
         }
         _ => return blocked("the entry is not a plain Kalari launch with an absolute --db path"),
     };
-    if !same_database(&database, source_db) {
+    if !same_location(&database, source_db) {
         return TargetStatus::Independent(database);
     }
     if record.managed_entries.get(key) != Some(current) {
         return blocked("the entry changed since 'kalari connect'");
     }
     TargetStatus::Ready
+}
+
+/// The database path of an entry already known to be a plain Kalari launch,
+/// which always ends with it. A name used twice on the way is refused, since
+/// agents may read the copy that an edit leaves alone.
+pub(super) fn find_argument(
+    format: &dyn Format,
+    root: &CstObject,
+    key: &str,
+) -> Option<CstStringLit> {
+    let mut object = root.clone();
+    for name in format.servers_section().split('.').chain([key]) {
+        object = only_property(&object, name)?.object_value()?;
+    }
+    only_property(&object, format.arguments_field())?
+        .array_value()?
+        .elements()
+        .last()?
+        .as_string_lit()
+}
+
+fn only_property(object: &CstObject, name: &str) -> Option<CstObjectProp> {
+    let mut found = object
+        .properties()
+        .into_iter()
+        .filter(|property| property.decoded_name().as_deref() == Some(name));
+    found.next().filter(|_| found.next().is_none())
 }
 
 fn find_manual_references(
@@ -263,7 +289,7 @@ fn names_database(value: &Value, database: &Path) -> bool {
     match value {
         Value::String(text) => {
             let path = Path::new(text.strip_prefix("--db=").unwrap_or(text));
-            path.is_absolute() && same_database(path, database)
+            path.is_absolute() && same_location(path, database)
         }
         Value::Array(items) => items.iter().any(|item| names_database(item, database)),
         Value::Object(fields) => fields.values().any(|item| names_database(item, database)),
@@ -271,11 +297,13 @@ fn names_database(value: &Value, database: &Path) -> bool {
     }
 }
 
-/// Compare a path from an agent config with the source. Resolving a network
-/// path contacts its host and may send it the user's credentials, so one that
-/// comes from a config is only resolved when the source is on a network too.
-fn same_database(path: &Path, source_db: &Path) -> bool {
-    (!is_network_path(path) || is_network_path(source_db)) && locations_match(path, source_db)
+/// Compare a path read from a file with a known one. Resolving a network path
+/// contacts its host and may send it the user's credentials, so it is only
+/// resolved when the known path is on a network too. Identical paths match
+/// even where links cannot be resolved.
+pub(super) fn same_location(path: &Path, known: &Path) -> bool {
+    path == known
+        || (!is_network_path(path) || is_network_path(known)) && locations_match(path, known)
 }
 
 /// Whether a Windows path names a host or device instead of a drive.

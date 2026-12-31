@@ -3,14 +3,14 @@
 //! Nothing here writes. Each edit replaces one string in one agent config and
 //! can be undone exactly, so an interrupted migration can finish or go back.
 
-use super::inventory::{ManagedTarget, RouteInventory, TargetStatus, inspect_record};
+use super::inventory::{
+    ManagedTarget, RouteInventory, TargetStatus, find_argument, inspect_record,
+};
 use super::safe_fs::read_optional_beneath;
 use super::sidecar::{ManagedConfig, backup_path_for, parse_sidecar, sidecar_text_for};
 use super::{
-    BYTE_ORDER_MARK, Format, parse_root, require_format, resolve_location, root_object,
-    state_dir_for,
+    BYTE_ORDER_MARK, parse_root, require_format, resolve_location, root_object, state_dir_for,
 };
-use jsonc_parser::cst::{CstObject, CstObjectProp, CstStringLit};
 use kalari_core::sha256_hex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -105,33 +105,6 @@ fn not_unique(section: &str, key: &str, path: &Path) -> String {
         "{section}.{key} in '{}' is missing or defined more than once",
         path.display()
     )
-}
-
-/// The database path of an entry already known to be a plain Kalari launch,
-/// which always ends with it. A name used twice on the way is refused, since
-/// agents may read the copy that an edit leaves alone.
-pub(super) fn find_argument(
-    format: &dyn Format,
-    root: &CstObject,
-    key: &str,
-) -> Option<CstStringLit> {
-    let mut object = root.clone();
-    for name in format.servers_section().split('.').chain([key]) {
-        object = only_property(&object, name)?.object_value()?;
-    }
-    only_property(&object, format.arguments_field())?
-        .array_value()?
-        .elements()
-        .last()?
-        .as_string_lit()
-}
-
-fn only_property(object: &CstObject, name: &str) -> Option<CstObjectProp> {
-    let mut found = object
-        .properties()
-        .into_iter()
-        .filter(|property| property.decoded_name().as_deref() == Some(name));
-    found.next().filter(|_| found.next().is_none())
 }
 
 /// Prepare the edits for every recorded entry that starts `source_db`.
