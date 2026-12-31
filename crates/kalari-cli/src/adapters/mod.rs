@@ -89,6 +89,8 @@ pub struct Bypass {
 pub struct BypassReport {
     pub bypasses: Vec<Bypass>,
     pub errors: Vec<String>,
+    /// Kalari entries for this project that start a different database.
+    pub database_mismatches: Vec<String>,
 }
 
 impl Bypass {
@@ -284,7 +286,7 @@ fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| "<unprintable>".to_string())
 }
 
-pub(super) fn absolute_path_string(path: &Path) -> String {
+pub(crate) fn absolute_path_string(path: &Path) -> String {
     std::path::absolute(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
@@ -352,7 +354,7 @@ fn resolve_location(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
-fn locations_match(actual: &Path, expected: &Path) -> bool {
+pub(crate) fn locations_match(actual: &Path, expected: &Path) -> bool {
     let (Some(actual), Some(expected)) = (resolve_location(actual), resolve_location(expected))
     else {
         return false;
@@ -412,6 +414,26 @@ fn is_trusted_unmanaged_kalari(
     locations_match(command_path, &trusted_exe)
         && locations_match(project_path, project_root)
         && locations_match(&entry_db, db_path)
+}
+
+/// The database a Kalari entry for this project starts, when it is not the one
+/// being audited. Applies to managed entries too, since moving a data directory
+/// carries its records along but leaves the agent on the old path.
+fn other_database(
+    format: &dyn Format,
+    value: &Value,
+    context: &BypassContext<'_>,
+    project_root: &Path,
+) -> Option<PathBuf> {
+    if !format.has_standard_kalari_shape(value) {
+        return None;
+    }
+    let invocation = parse_kalari_invocation(format, value)?;
+    let entry_db = PathBuf::from(invocation.db?);
+    (entry_db.is_absolute()
+        && locations_match(Path::new(&invocation.project), project_root)
+        && !locations_match(&entry_db, context.db_path?))
+    .then_some(entry_db)
 }
 
 pub(super) fn detect_bypasses_impl(
@@ -478,6 +500,14 @@ pub(super) fn detect_bypasses_impl(
                 continue;
             };
             let value = prop.to_serde_value().unwrap_or(Value::Null);
+            if let Some(entry_db) = other_database(format, &value, context, &project_root) {
+                report.database_mismatches.push(format!(
+                    "{} config '{}' starts '{key}' with database '{}'",
+                    format.name(),
+                    path.display(),
+                    entry_db.display()
+                ));
+            }
             let allowed = match managed_record {
                 Some(record) if record.managed_keys.iter().any(|managed| managed == &key) => {
                     is_kalari_entry(format, &value)

@@ -2,11 +2,11 @@ use clap::{Parser, Subcommand};
 use kalari_cli::adapters::{self, BypassContext, ConnectRequest, RestoreRequest, state_dir_for};
 use kalari_cli::cmd_add::{AddRequest, run_add};
 use kalari_cli::cmd_connect::{run_connect, run_disconnect};
-use kalari_cli::cmd_doctor::{DoctorRequest, run_doctor};
+use kalari_cli::cmd_doctor::{DoctorRequest, report_storage, run_doctor};
 use kalari_cli::cmd_skill::{
     AddSkillRequest, SkillAction, is_skill_source, run_add_skill, run_skill,
 };
-use kalari_cli::paths::{create_parent_dir, resolve_db_path};
+use kalari_cli::paths::{create_parent_dir, resolve_db_path, select_db};
 use kalari_cli::{cmd_history, cmd_review};
 use kalari_core::{DEFAULT_RETENTION_DAYS, HistoryStore};
 use kalari_skills::github::GitHubFetcher;
@@ -135,7 +135,8 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Audit keychain health, config.toml, and bypassing agent server entries.
+    /// Show the database in use, then audit keychain health, config.toml, and
+    /// bypassing agent server entries.
     Doctor {
         /// Project root directory (defaults to enclosing git root or cwd).
         #[arg(long)]
@@ -455,8 +456,8 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Doctor { project, db }) => {
-            let db_path = match resolve_db_path(db) {
-                Ok(path) => path,
+            let selection = match select_db(db) {
+                Ok(selection) => selection,
                 Err(msg) => {
                     eprintln!("kalari doctor: {msg}");
                     return ExitCode::FAILURE;
@@ -467,13 +468,15 @@ async fn main() -> ExitCode {
             let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
             let request = DoctorRequest {
                 project_root: &project_root,
-                db_path: &db_path,
+                db_path: &selection.path,
                 home: home.as_deref(),
                 opencode_config_dir: opencode_dir.as_deref(),
             };
             let stdout = std::io::stdout();
             let mut output = stdout.lock();
-            match run_doctor(&request, &OsKeychainStore, &mut output) {
+            let result = report_storage(&selection, &mut output)
+                .and_then(|()| run_doctor(&request, &OsKeychainStore, &mut output));
+            match result {
                 Ok(report) if report.healthy => ExitCode::SUCCESS,
                 Ok(_) => ExitCode::FAILURE,
                 Err(err) => {
