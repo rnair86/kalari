@@ -79,7 +79,8 @@ kalari add servers.json
 kalari connect claude-code
 kalari connect opencode
 
-# 3. Audit keychain health, config.toml, and any bypassing direct entries.
+# 3. Show the database in use, then audit keychain health, config.toml, and
+#    any bypassing direct entries.
 kalari doctor
 
 # 4. Run the proxy yourself if needed (agents launch it from the configs above).
@@ -105,6 +106,21 @@ directory. An installation made by an earlier release stays where it is
 Kalari stops before creating anything if both locations hold an installation, if
 either one is incomplete or unreadable, or if the profile variables needed to
 check them are missing.
+
+If your registered tools seem to be missing, run `kalari doctor` to see which
+database is in use and why. The first line names the path and what selected it:
+
+```text
+Database: 'C:\Users\you\work.db' (from KALARI_DB_PATH)
+Note: without KALARI_DB_PATH, Kalari would use 'C:\Users\you\.kalari\kalari.db' (default home location)
+```
+
+The source is `--db`, `KALARI_DB_PATH`, the default home location, or the legacy
+location from an earlier release. A path marked `not created yet` has no
+database. The note appears when an override points somewhere other than the
+default. If Kalari cannot choose, `doctor` fails, explains why, and runs no
+further checks. To use a database you know, pass `--db <path>` or set
+`KALARI_DB_PATH`. `doctor` only reads; it never moves or repairs data.
 
 ### Restoring an agent config
 

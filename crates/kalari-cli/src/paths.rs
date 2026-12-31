@@ -23,6 +23,22 @@ const COMPANIONS: [&str; 7] = [
     "kalari.db-journal",
 ];
 
+/// What decided which database is used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbOrigin {
+    Flag,
+    Environment,
+    Home,
+    Legacy,
+}
+
+/// The effective database path and what decided it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbSelection {
+    pub path: PathBuf,
+    pub origin: DbOrigin,
+}
+
 /// Resolve the database path used when `--db` is omitted, without writing.
 ///
 /// `KALARI_DB_PATH` wins. Otherwise a sole installation in the OS data
@@ -30,17 +46,45 @@ const COMPANIONS: [&str; 7] = [
 /// use `~/.kalari`. Anything unclear is an error, so a second catalog is never
 /// created beside an existing one.
 pub fn default_db_path() -> Result<PathBuf, String> {
-    if let Some(env_path) = non_empty_var("KALARI_DB_PATH") {
-        return Ok(PathBuf::from(env_path));
+    select_db(None).map(|selection| selection.path)
+}
+
+/// Resolve the database like every other command, keeping what decided it.
+pub fn select_db(explicit: Option<PathBuf>) -> Result<DbSelection, String> {
+    if let Some(path) = explicit {
+        return Ok(DbSelection {
+            path,
+            origin: DbOrigin::Flag,
+        });
     }
-    select_installation().map_err(|reason| {
+    select_without_flag().map_err(|reason| {
         format!(
             "cannot choose a Kalari database: {reason}; pass --db <path> or set KALARI_DB_PATH to choose one"
         )
     })
 }
 
-fn select_installation() -> Result<PathBuf, String> {
+/// What Kalari would select if the active override were removed, or the reason
+/// it could not choose. `None` when no override is active.
+pub fn select_without_override(active: DbOrigin) -> Option<Result<DbSelection, String>> {
+    match active {
+        DbOrigin::Flag => Some(select_without_flag()),
+        DbOrigin::Environment => Some(select_installation()),
+        DbOrigin::Home | DbOrigin::Legacy => None,
+    }
+}
+
+fn select_without_flag() -> Result<DbSelection, String> {
+    match non_empty_var("KALARI_DB_PATH") {
+        Some(env_path) => Ok(DbSelection {
+            path: PathBuf::from(env_path),
+            origin: DbOrigin::Environment,
+        }),
+        None => select_installation(),
+    }
+}
+
+fn select_installation() -> Result<DbSelection, String> {
     let home = absolute_dir_var(HOME_VAR)?;
     let legacy_root = legacy_root(&home)?;
     let home_db = home.join(".kalari").join(DB_FILE);
@@ -54,8 +98,14 @@ fn select_installation() -> Result<PathBuf, String> {
             home_db.display(),
             legacy_db.display()
         )),
-        (false, true) => Ok(legacy_db),
-        (_, false) => Ok(home_db),
+        (false, true) => Ok(DbSelection {
+            path: legacy_db,
+            origin: DbOrigin::Legacy,
+        }),
+        (_, false) => Ok(DbSelection {
+            path: home_db,
+            origin: DbOrigin::Home,
+        }),
     }
 }
 
@@ -143,10 +193,7 @@ fn absolute_dir_var(name: &str) -> Result<PathBuf, String> {
 
 /// Resolve an explicit `--db` value or fall back to [`default_db_path`].
 pub fn resolve_db_path(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
-    match explicit {
-        Some(path) => Ok(path),
-        None => default_db_path(),
-    }
+    select_db(explicit).map(|selection| selection.path)
 }
 
 /// Ensure the parent directory of a database path exists. On Unix, directories

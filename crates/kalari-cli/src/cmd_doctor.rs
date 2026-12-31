@@ -1,7 +1,10 @@
 //! `kalari doctor`: audit keychain health, config validity, and bypassing
 //! direct server entries in project and global agent configs.
 
-use crate::adapters::{BypassContext, all_adapters, say, state_dir_for};
+use crate::adapters::{
+    BypassContext, absolute_path_string, all_adapters, locations_match, say, state_dir_for,
+};
+use crate::paths::{DbOrigin, DbSelection, select_without_override};
 use kalari_core::{SecretRef, SecretStore};
 use kalari_storage::ConfigSource;
 use std::io::Write;
@@ -17,6 +20,50 @@ pub struct DoctorRequest<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DoctorReport {
     pub healthy: bool,
+}
+
+/// Report the database every other command would use, before auditing it. An
+/// override that hides a different default is noted, because a healthy but
+/// unexpected database makes registered tools look missing.
+pub fn report_storage(selection: &DbSelection, output: &mut dyn Write) -> Result<(), String> {
+    say(output, &format!("Database: {}", describe(selection)))?;
+    let name = if selection.origin == DbOrigin::Flag {
+        "--db"
+    } else {
+        "KALARI_DB_PATH"
+    };
+    match select_without_override(selection.origin) {
+        Some(Ok(other)) if !locations_match(&other.path, &selection.path) => say(
+            output,
+            &format!(
+                "Note: without {name}, Kalari would use {}",
+                describe(&other)
+            ),
+        ),
+        Some(Err(reason)) => say(
+            output,
+            &format!("Note: without {name}, Kalari could not choose a database: {reason}"),
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn describe(selection: &DbSelection) -> String {
+    let origin = match selection.origin {
+        DbOrigin::Flag => "from --db",
+        DbOrigin::Environment => "from KALARI_DB_PATH",
+        DbOrigin::Home => "default home location",
+        DbOrigin::Legacy => "legacy location from an earlier release",
+    };
+    let missing = if matches!(selection.path.try_exists(), Ok(false)) {
+        ", not created yet"
+    } else {
+        ""
+    };
+    format!(
+        "'{}' ({origin}{missing})",
+        absolute_path_string(&selection.path)
+    )
 }
 
 pub fn run_doctor(

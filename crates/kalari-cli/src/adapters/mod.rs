@@ -284,7 +284,7 @@ fn pretty(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_else(|_| "<unprintable>".to_string())
 }
 
-pub(super) fn absolute_path_string(path: &Path) -> String {
+pub(crate) fn absolute_path_string(path: &Path) -> String {
     std::path::absolute(path)
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
@@ -352,7 +352,7 @@ fn resolve_location(path: &Path) -> Option<PathBuf> {
     Some(resolved)
 }
 
-fn locations_match(actual: &Path, expected: &Path) -> bool {
+pub(crate) fn locations_match(actual: &Path, expected: &Path) -> bool {
     let (Some(actual), Some(expected)) = (resolve_location(actual), resolve_location(expected))
     else {
         return false;
