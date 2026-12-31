@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 ///
 /// The source is only read, including changes that are still in its write-ahead
 /// log. On failure the new folder is removed again. `operation_id` names that
-/// folder, so it must be unique and a plain file name.
+/// folder, so it must be unique.
 pub fn stage_catalog(
     lease: &MigrationLease,
     source: &Path,
@@ -24,6 +24,13 @@ pub fn stage_catalog(
 ) -> Result<PathBuf> {
     lease.require_held(source)?;
     lease.require_held(destination)?;
+    // It becomes part of a path that is deleted on failure.
+    let is_plain = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'-';
+    if operation_id.is_empty() || !operation_id.bytes().all(is_plain) {
+        return Err(KalariError::Storage(format!(
+            "'{operation_id}' is not a valid operation ID"
+        )));
+    }
     let folder = destination.with_file_name(format!(".staging-{operation_id}"));
     let staged = folder.join(destination.file_name().unwrap_or_default());
     stage_with(source, &folder, &staged, copy_database)?;

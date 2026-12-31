@@ -914,6 +914,15 @@ fn only_databases_held_by_the_migration_are_staged() {
 }
 
 #[test]
+fn an_operation_id_cannot_name_a_folder_elsewhere() {
+    let profile = Profile::with_legacy();
+    for id in ["", "x/../../escaped", r"x\..\..\escaped", "a.b", "a b"] {
+        let message = refused_to_stage(&profile, id);
+        assert!(message.contains("operation ID"), "{id}: {message}");
+    }
+}
+
+#[test]
 fn a_folder_left_by_another_operation_is_never_touched() {
     let profile = Profile::with_legacy();
     let folder = profile.new_root().join(".staging-op1");
