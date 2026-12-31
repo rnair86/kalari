@@ -10,7 +10,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 /// Copy the catalog at `source` into a new private folder beside `destination`
-/// and return the path of the copy, once it is verified to hold the same data.
+/// and return the path of the copy, once its integrity, tables and row counts
+/// are verified.
 ///
 /// The source is only read, including changes that are still in its write-ahead
 /// log. On failure the new folder is removed again. `operation_id` names that
@@ -50,8 +51,12 @@ fn stage_with(
             Ok(()) => String::new(),
             Err(err) => format!("; remove '{}' by hand: {err}", folder.display()),
         };
+        let reason = match err {
+            KalariError::Storage(reason) => reason,
+            other => other.to_string(),
+        };
         KalariError::Storage(format!(
-            "cannot copy '{}', which was not changed: {err}{leftover}",
+            "cannot copy '{}': {reason}{leftover}",
             source.display()
         ))
     })

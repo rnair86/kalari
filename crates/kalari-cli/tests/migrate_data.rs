@@ -1,4 +1,5 @@
-//! `kalari migrate-data` through the real binary.
+//! `kalari migrate-data` through the real binary, and the steps it will be
+//! built from through the library.
 
 use kalari_cli::migration::{PreviewRequest, lock_plan, plan_migration};
 use kalari_core::HistoryQuery;
@@ -894,6 +895,22 @@ fn a_missing_source_is_reported_and_not_created() {
     std::fs::remove_file(profile.legacy_db()).unwrap();
     let message = refused_to_stage(&profile, "op1");
     assert!(message.contains("no database at"), "{message}");
+}
+
+#[test]
+fn only_databases_held_by_the_migration_are_staged() {
+    let profile = Profile::with_legacy();
+    let lease = lock_both(&profile);
+    let (source, destination) = (profile.legacy_db(), profile.new_db());
+    let other = profile.root.join("project").join("kalari.db");
+    std::fs::copy(&source, &other).unwrap();
+    let before = tree(&profile.root);
+    for (from, to) in [(&other, &destination), (&source, &other)] {
+        let message = stage_catalog(&lease, from, to, "op1").unwrap_err();
+        let message = message.to_string();
+        assert!(message.contains("not part of this migration"), "{message}");
+        assert_eq!(tree(&profile.root), before);
+    }
 }
 
 #[test]
