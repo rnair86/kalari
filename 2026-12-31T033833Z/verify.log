@@ -1,0 +1,68 @@
+== AC1 legacy only
+$ kalari doctor  [exit 0]
+    Database: '<fixture>\ac1\data\kalari\kalari.db' (legacy location from an earlier release)
+    Keychain: ok
+    config.toml: ok
+    Bypass check: ok
+PASS files unchanged
+PASS legacy path and origin
+== AC2 two installations
+$ kalari doctor  [exit 1]
+    kalari doctor: cannot choose a Kalari database: both '<fixture>\ac2\home\.kalari\kalari.db' and '<fixture>\ac2\data\kalari\kalari.db' exist; pass --db <path> or set KALARI_DB_PATH to choose one
+PASS files unchanged
+PASS unsuccessful exit
+PASS home path
+PASS legacy path
+PASS hint
+== AC3 explicit path, no home variables
+$ kalari doctor --db <fixture>\ac3\custom\kalari.db [exit 1]
+    Database: '<fixture>\ac3\custom\kalari.db' (from --db)
+    Note: without --db, Kalari could not choose a database: USERPROFILE is not set to an absolute path
+    Keychain: ok
+    config.toml: invalid: invalid config '<fixture>\ac3\custom\config.toml': line 3: unclosed inline table, expected `}`
+    Bypass check: ok
+PASS files unchanged
+PASS custom path
+PASS no secret in output
+== Mismatch: environment override hides an installation
+$ kalari doctor  [exit 1]
+    Database: '<fixture>\mm\work.db' (from KALARI_DB_PATH)
+    Note: without KALARI_DB_PATH, Kalari would use '<fixture>\mm\home\.kalari\kalari.db' (default home location)
+    Database mismatch: claude-code config '<fixture>\mm\project\.mcp.json' starts 'kalari' with database '<fixture>\mm\home\.kalari\kalari.db', not the one above
+    Keychain: ok
+    config.toml: ok
+    Bypass: bypassing direct MCP server 'kalari' in claude-code project config '<fixture>\mm\project\.mcp.json'
+PASS files unchanged
+PASS environment origin
+PASS hidden default
+== Mismatch: connected agent starts another database
+$ kalari doctor  [exit 1]
+    Database: '<fixture>\agent\home\.kalari\kalari.db' (default home location)
+    Database mismatch: claude-code config '<fixture>\agent\project\.mcp.json' starts 'kalari' with database '<fixture>\agent\agent\kalari.db', not the one above
+    Keychain: ok
+    config.toml: ok
+    Bypass: bypassing direct MCP server 'kalari' in claude-code project config '<fixture>\agent\project\.mcp.json'
+PASS files unchanged
+PASS names the agent's database
+PASS unsuccessful exit
+== Mismatch: data directory moved, agent left on the old path
+$ kalari doctor --db <fixture>\moved\new\kalari.db [exit 1]
+    Database: '<fixture>\moved\new\kalari.db' (from --db)
+    Note: without --db, Kalari would use '<fixture>\moved\home\.kalari\kalari.db' (default home location, not created yet)
+    Database mismatch: claude-code config '<fixture>\moved\project\.mcp.json' starts 'kalari' with database '<fixture>\moved\old\kalari.db', not the one above
+    Keychain: ok
+    config.toml: ok
+    Bypass check: ok
+PASS files unchanged
+PASS names the old database
+PASS unsuccessful exit
+== Fresh profile
+$ kalari doctor  [exit 0]
+    Database: '<fixture>\fresh\home\.kalari\kalari.db' (default home location, not created yet)
+    Keychain: ok
+    config.toml: ok
+    Bypass check: ok
+PASS files unchanged
+PASS not created yet
+failures=0
+fixtures: disposable
