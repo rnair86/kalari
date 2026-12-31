@@ -1,8 +1,12 @@
 //! `kalari migrate-data` through the real binary, and the steps it will be
 //! built from through the library.
 
-use kalari_cli::migration::{PreviewRequest, lock_plan, plan_migration};
-use kalari_core::HistoryQuery;
+use kalari_cli::migration::{
+    Companion, MigrationPlan, PreviewRequest, lock_plan, plan_migration, stage_companions,
+};
+use kalari_core::{HistoryQuery, sha256_hex};
+use kalari_skills::archive::SkillPackage;
+use kalari_skills::store::SkillStore;
 use kalari_storage::{
     AdvisoryLock, Database, LEASE_FILE, LOCK_FILE, Lease, MigrationLease, inspect_catalog,
     stage_catalog,
@@ -469,7 +473,7 @@ fn an_entry_that_starts_another_database_is_left_alone() {
     });
     let (success, stdout, stderr) = profile.preview(&[]);
     assert!(success, "{stdout}{stderr}");
-    let line = line_for(&stdout, &profile.claude_config());
+    let line = line_for(&stdout, &global);
     assert!(line.contains("keep"), "{line}");
     assert!(line.contains(other.to_str().unwrap()), "{line}");
 }
@@ -490,7 +494,7 @@ fn damaged_companions_block_the_move() {
 
     let profile = Profile::with_legacy();
     let sidecar = legacy(&profile, "managed-configs.json");
-    std::fs::write(&sidecar, format!("{{\"token\": \"{CANARY}\"")).unwrap();
+    std::fs::write(&sidecar, format!("{{\"token\": \"{CANARY}\"")).unwrap());
     let report = profile.blocked();
     line_for(&report, &sidecar);
     assert_eq!(report.matches("  not checked").count(), 2, "{report}");
@@ -992,4 +996,446 @@ fn a_destination_that_cannot_hold_the_copy_leaves_the_source_in_charge() {
     );
     assert_eq!(tree(&profile.root), before);
     assert!(profile.kalari(&["history"]).status.success());
+}
+
+/// A companion file with the revision its bytes have now.
+fn file_companion(path: &Path) -> Companion {
+    Companion {
+        path: path.to_path_buf(),
+        expected_revision: Some(sha256_hex(&std::fs::read(path).unwrap())),
+    }
+}
+
+fn collect_files(dir: &Path, found: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            collect_files(&path, found);
+        } else {
+            found.push(path);
+        }
+    }
+}
+
+/// Store a real skill package in the legacy profile and point its catalog at
+/// it, returning the content digest. The default fixture package is an empty
+/// folder, which has no matching digest to verify.
+fn install_skill(profile: &Profile) -> String {
+    let root = profile.legacy_db();
+    let root = root.parent().unwrap();
+    let digest = SkillStore::new(root.join("skills"))
+        .put(&SkillPackage {
+            path: "demo".to_string(),
+            name: "demo".to_string(),
+            description: "demo".to_string(),
+            files: BTreeMap::from([
+                ("SKILL.md".to_string(), b"# demo".to_vec()),
+                ("refs/a.md".to_string(), b"a".to_vec()),
+            ]),
+        })
+        .unwrap();
+    Database::open(profile.legacy_db())
+        .unwrap()
+        .connection()
+        .execute_batch(&format!(
+            "UPDATE installed_skills SET active_digest = '{digest}';
+             UPDATE skill_versions SET content_digest = '{digest}';"
+        ))
+        .unwrap();
+    digest
+}
+
+/// The companions `plan_migration` finds in a legacy profile, built explicitly
+/// because the plan reads the process environment.
+fn planned_companions(profile: &Profile) -> MigrationPlan {
+    let source = profile.legacy_db();
+    let root = source.parent().unwrap();
+    install_skill(profile);
+    let catalog = inspect_catalog(&source).unwrap();
+    assert!(!catalog.skill_digests.is_empty());
+    let mut companions = vec![
+        file_companion(&root.join("config.toml")),
+        file_companion(&root.join("managed-configs.json")),
+    ];
+    let mut backups: Vec<_> = std::fs::read_dir(root.join("backups"))
+        .unwrap()
+        .map(|entry| file_companion(&entry.unwrap().path()))
+        .collect();
+    companions.append(&mut backups);
+    for digest in &catalog.skill_digests {
+        companions.push(Companion {
+            path: root.join("skills").join(digest),
+            expected_revision: None,
+        });
+    }
+    MigrationPlan {
+        source: source.clone(),
+        destination: profile.new_db(),
+        catalog,
+        companions,
+        routes_checked: true,
+        targets: vec![],
+        manual_references: vec![],
+        blockers: vec![],
+    }
+}
+
+/// Child half of the test below: print the real plan's companions.
+#[test]
+fn dump_companions_in_child() {
+    if std::env::var_os("KALARI_TEST_DUMP_COMPANIONS").is_none() {
+        return;
+    }
+    let plan = plan_migration(&PreviewRequest {
+        from: None,
+        home: None,
+        opencode_config_dir: None,
+    })
+    .unwrap();
+    for companion in &plan.companions {
+        println!(
+            "{}|{}",
+            companion.path.display(),
+            companion.expected_revision.as_deref().unwrap_or("dir")
+        );
+    }
+}
+
+#[test]
+fn the_real_plan_emits_the_companions_staging_consumes() {
+    let profile = Profile::with_legacy();
+    install_skill(&profile);
+    let output = profile
+        .command(
+            std::env::current_exe().unwrap(),
+            &["--exact", "dump_companions_in_child", "--nocapture"],
+        )
+        .env("KALARI_TEST_DUMP_COMPANIONS", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    // The hand-built plan mirrors the producer: the same companions with the
+    // same paths and revisions, in both directions, so drift either way fails.
+    let mut actual: Vec<_> = stdout.lines().filter(|line| line.contains('|')).collect();
+    actual.sort_unstable();
+    let mut expected: Vec<_> = planned_companions(&profile)
+        .companions
+        .iter()
+        .map(|companion| {
+            format!(
+                "{}|{}",
+                companion.path.display(),
+                companion.expected_revision.as_deref().unwrap_or("dir")
+            )
+        })
+        .collect();
+    expected.sort_unstable();
+    assert_eq!(actual, expected, "{stdout}");
+    // The empty fixture package is not installed, so it stays out of the plan.
+    assert!(!stdout.contains(&"ab".repeat(32)), "{stdout}");
+}
+
+/// The skill package the plan stages.
+fn planned_digest(plan: &MigrationPlan) -> String {
+    plan.companions
+        .iter()
+        .find(|companion| companion.expected_revision.is_none())
+        .unwrap()
+        .path
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Stage the catalog, then its companions, returning the staged folder.
+fn staged(profile: &Profile, plan: &MigrationPlan) -> PathBuf {
+    let lease = lock_both(profile);
+    let staged_db = stage_catalog(&lease, &profile.legacy_db(), &profile.new_db(), "op-1").unwrap();
+    let staged_root = staged_db.parent().unwrap().to_path_buf();
+    stage_companions(&lease, plan, &staged_root).unwrap();
+    staged_root
+}
+
+/// Stage after the catalog, snapshotting the source just before: staging only
+/// reads the active installation, so a failure must leave it unchanged.
+fn refused_companions(profile: &Profile, plan: &MigrationPlan) -> (PathBuf, String) {
+    let lease = lock_both(profile);
+    let staged_db = stage_catalog(&lease, &profile.legacy_db(), &profile.new_db(), "op-1").unwrap();
+    let staged_root = staged_db.parent().unwrap().to_path_buf();
+    let source_root = profile.legacy_db().parent().unwrap().to_path_buf();
+    let before = tree(&source_root);
+    let message = stage_companions(&lease, plan, &staged_root).expect_err("staging succeeded");
+    assert_eq!(tree(&source_root), before, "{message}");
+    (staged_root, message)
+}
+
+#[test]
+fn staged_companions_verify_under_the_staged_root() {
+    let profile = Profile::with_legacy();
+    let plan = planned_companions(&profile);
+    let digest = planned_digest(&plan);
+    let staged_root = staged(&profile, &plan);
+    let legacy_db = profile.legacy_db();
+    let source_root = legacy_db.parent().unwrap();
+
+    let mut expected = vec![PathBuf::from("kalari.db")];
+    for companion in &plan.companions {
+        let relative = companion
+            .path
+            .strip_prefix(source_root)
+            .unwrap()
+            .to_path_buf();
+        let staged = staged_root.join(&relative);
+        if companion.expected_revision.is_some() {
+            assert_eq!(
+                std::fs::read(&staged).unwrap(),
+                std::fs::read(&companion.path).unwrap(),
+                "{staged:?}"
+            );
+            expected.push(relative);
+        }
+    }
+    for name in [
+        PathBuf::from("SKILL.md"),
+        PathBuf::from("refs").join("a.md"),
+    ] {
+        expected.push(PathBuf::from("skills").join(&digest).join(name));
+    }
+    // Skill packages verify under the staged root by content digest.
+    SkillStore::new(staged_root.join("skills"))
+        .verify(&digest)
+        .unwrap();
+    // Locks, live WAL files and unrelated paths are never staged.
+    let mut staged_files: Vec<PathBuf> = vec![];
+    collect_files(&staged_root, &mut staged_files);
+    let mut staged_relative: Vec<_> = staged_files
+        .iter()
+        .map(|path| path.strip_prefix(&staged_root).unwrap().to_path_buf())
+        .collect();
+    staged_relative.sort();
+    expected.sort();
+    assert_eq!(staged_relative, expected, "{staged_relative:?}");
+}
+
+#[test]
+fn a_catalog_without_installed_skills_needs_no_skills_directory() {
+    let profile = Profile::with_legacy();
+    let mut plan = planned_companions(&profile);
+    plan.companions
+        .retain(|companion| companion.expected_revision.is_some());
+    assert!(!plan.companions.is_empty());
+    let staged_root = staged(&profile, &plan);
+    assert!(!staged_root.join("skills").exists());
+}
+
+#[test]
+fn companions_are_not_staged_without_a_staged_catalog() {
+    let profile = Profile::with_legacy();
+    let plan = planned_companions(&profile);
+    let lease = lock_both(&profile);
+    let message = stage_companions(&lease, &plan, &profile.new_root().join(".staging-op-1"))
+        .expect_err("staging succeeded");
+    assert!(message.contains("stage the catalog first"), "{message}");
+}
+
+#[test]
+fn companions_are_not_staged_without_the_migration_lease() {
+    let profile = Profile::with_legacy();
+    let plan = planned_companions(&profile);
+    let lease = lock_both(&profile);
+    let staged_db = stage_catalog(&lease, &profile.legacy_db(), &profile.new_db(), "op-1").unwrap();
+    let staged_root = staged_db.parent().unwrap().to_path_buf();
+    drop(lease);
+    let elsewhere = profile.root.join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join("new")).unwrap();
+    let foreign = MigrationLease::acquire(
+        &elsewhere.join("kalari.db"),
+        &elsewhere.join("new").join("kalari.db"),
+    )
+    .unwrap();
+    let message = stage_companions(&foreign, &plan, &staged_root).expect_err("staging succeeded");
+    assert!(message.contains("not part of this migration"), "{message}");
+}
+
+#[test]
+fn a_blocked_plan_is_not_staged() {
+    let profile = Profile::with_legacy();
+    let mut plan = planned_companions(&profile);
+    plan.blockers.push("demo blocker".to_string());
+    let (_, message) = refused_companions(&profile, &plan);
+    assert!(
+        message.contains("must be resolved before moving"),
+        "{message}"
+    );
+}
+
+#[test]
+fn a_changed_companion_aborts_staging() {
+    let profile = Profile::with_legacy();
+    let plan = planned_companions(&profile);
+    std::fs::write(
+        profile.legacy_db().with_file_name("config.toml"),
+        "version = 1\n# edited\n",
+    )
+    .unwrap();
+    // Nothing else was staged yet, so the failure stages nothing.
+    let (staged_root, message) = refused_companions(&profile, &plan);
+    assert!(message.contains("changed since the preview"), "{message}");
+    assert!(!staged_root.join("config.toml").exists());
+}
+
+/// Staging a changed file must not leak its contents, even a test secret.
+#[test]
+fn a_changed_companion_error_holds_no_secrets() {
+    let profile = Profile::with_legacy();
+    std::fs::write(
+        profile.legacy_db().with_file_name("config.toml"),
+        format!("token = \"{CANARY}\"\n"),
+    )
+    .unwrap();
+    let plan = planned_companions(&profile);
+    std::fs::write(
+        profile.legacy_db().with_file_name("config.toml"),
+        format!("token = \"{CANARY} edited\"\n"),
+    )
+    .unwrap();
+    let (_, message) = refused_companions(&profile, &plan);
+    assert!(message.contains("changed since the preview"), "{message}");
+    assert!(!message.contains(CANARY), "{message}");
+}
+
+#[test]
+fn a_missing_backup_aborts_staging() {
+    let profile = Profile::with_legacy();
+    let plan = planned_companions(&profile);
+    let backup = plan
+        .companions
+        .iter()
+        .find(|companion| companion.path.parent().unwrap().ends_with("backups"))
+        .unwrap()
+        .path
+        .clone();
+    std::fs::remove_file(&backup).unwrap();
+    let lease = lock_both(&profile);
+    let staged_db = stage_catalog(&lease, &profile.legacy_db(), &profile.new_db(), "op-1").unwrap();
+    let staged_root = staged_db.parent().unwrap();
+    let message = stage_companions(&lease, &plan, staged_root).expect_err("staging succeeded");
+    assert!(
+        message.contains("is missing") && message.contains(backup.to_str().unwrap()),
+        "{message}"
+    );
+    // Nothing was staged for the missing backup, so there is nothing to clean up.
+    assert!(!message.contains("by hand"), "{message}");
+    let staged_backup = staged_root.join(
+        backup
+            .strip_prefix(profile.legacy_db().parent().unwrap())
+            .unwrap(),
+    );
+    assert!(!staged_backup.exists());
+}
+
+#[test]
+fn a_changed_skill_package_aborts_staging() {
+    let profile = Profile::with_legacy();
+    let plan = planned_companions(&profile);
+    let digest = planned_digest(&plan);
+    std::fs::write(
+        profile
+            .legacy_db()
+            .with_file_name("skills")
+            .join(&digest)
+            .join("SKILL.md"),
+        "changed",
+    )
+    .unwrap();
+    let (_, message) = refused_companions(&profile, &plan);
+    assert!(message.contains(&digest), "{message}");
+}
+
+#[test]
+fn a_companion_outside_the_source_is_refused() {
+    let profile = Profile::with_legacy();
+    let mut plan = planned_companions(&profile);
+    let outside = profile.root.join("outside.json");
+    std::fs::write(&outside, "{}").unwrap();
+    plan.companions.push(file_companion(&outside));
+    let (staged_root, message) = refused_companions(&profile, &plan);
+    assert!(
+        message.contains("outside") && message.contains("outside.json"),
+        "{message}"
+    );
+    assert!(!staged_root.join("outside.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_skill_package_aborts_staging() {
+    let profile = Profile::with_legacy();
+    let plan = planned_companions(&profile);
+    let digest = planned_digest(&plan);
+    let package = profile.legacy_db().with_file_name("skills").join(&digest);
+    let elsewhere = profile.root.join("elsewhere");
+    std::fs::rename(&package, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &package).unwrap();
+    let (staged_root, message) = refused_companions(&profile, &plan);
+    assert!(
+        message.contains("is a link") && message.contains(&digest),
+        "{message}"
+    );
+    assert!(!staged_root.join("skills").join(&digest).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_inside_a_skill_package_aborts_staging() {
+    let profile = Profile::with_legacy();
+    let plan = planned_companions(&profile);
+    let digest = planned_digest(&plan);
+    let package = profile.legacy_db().with_file_name("skills").join(&digest);
+    // Same bytes through a link, so the digest still matches and only the
+    // staging walk can refuse it.
+    let elsewhere = profile.root.join("elsewhere.md");
+    std::fs::rename(package.join("SKILL.md"), &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, package.join("SKILL.md")).unwrap();
+    let (staged_root, message) = refused_companions(&profile, &plan);
+    assert!(
+        message.contains("is a link") && message.contains("SKILL.md"),
+        "{message}"
+    );
+    assert!(!staged_root.join("skills").join(&digest).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_backup_aborts_staging() {
+    let profile = Profile::with_legacy();
+    let plan = planned_companions(&profile);
+    let backup = plan
+        .companions
+        .iter()
+        .find(|companion| companion.path.parent().unwrap().ends_with("backups"))
+        .unwrap()
+        .path
+        .clone();
+    let elsewhere = profile.root.join("elsewhere.json");
+    std::fs::rename(&backup, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &backup).unwrap();
+    let lease = lock_both(&profile);
+    let staged_db = stage_catalog(&lease, &profile.legacy_db(), &profile.new_db(), "op-1").unwrap();
+    let staged_root = staged_db.parent().unwrap();
+    let source = std::fs::read(&elsewhere).unwrap();
+    let message = stage_companions(&lease, &plan, staged_root).expect_err("staging succeeded");
+    assert!(
+        message.contains("is a link") && message.contains(backup.to_str().unwrap()),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(&elsewhere).unwrap(), source);
+    let staged_backup = staged_root.join(
+        backup
+            .strip_prefix(profile.legacy_db().parent().unwrap())
+            .unwrap(),
+    );
+    assert!(!staged_backup.exists());
 }
