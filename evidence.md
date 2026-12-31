@@ -15,4 +15,4 @@ An earlier run covered `dc7f798`. Every scenario was rerun after the review fixe
 | AC3 | Unicode and spaces in project and database paths, no home variables | Catalog reachable | Same listing from an unrelated working directory | 2026-12-31T041206Z/verify.log | pass |
 | Plan 1 | Generated launch command | Absolute executable, project and database as separate arguments | Exact argument vector matches | 2026-12-31T041206Z/verify.log | pass |
 | Inferred | Database path that is not valid Unicode | Refused before writing | Exit 1, names the path, no config written | 2026-12-31T041206Z/verify.log | pass |
-| All | macOS and Linux | Same tests pass | Pending PR CI, which only runs on pull requests | none | not run |
+| All | Windows, macOS and Linux | Same tests pass | All three jobs passed at `ff18b24`; the invalid directory name test is left out on macOS | [CI run](https://github.com/rnair86/kalari/actions/runs/52899796323) | pass |
