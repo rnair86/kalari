@@ -32,10 +32,10 @@ pub struct ManagedConfig {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(super) struct SidecarFile {
+pub(crate) struct SidecarFile {
     pub(super) version: u32,
     #[serde(default)]
-    pub(super) entries: Vec<ManagedConfig>,
+    pub(crate) entries: Vec<ManagedConfig>,
 }
 
 impl Default for SidecarFile {
@@ -53,7 +53,7 @@ pub fn sidecar_path(state_dir: &Path) -> PathBuf {
 }
 
 /// Expected backup path for an agent target under `state_dir/backups`.
-pub(super) fn backup_path_for(state_dir: &Path, agent: &str, target: &Path) -> PathBuf {
+pub(crate) fn backup_path_for(state_dir: &Path, agent: &str, target: &Path) -> PathBuf {
     let extension = target
         .extension()
         .and_then(|ext| ext.to_str())
@@ -78,7 +78,7 @@ pub(super) fn read_sidecar(state_dir: &Path) -> Result<SidecarFile, String> {
     parse_sidecar(&text, state_dir)
 }
 
-pub(super) fn parse_sidecar(text: &str, state_dir: &Path) -> Result<SidecarFile, String> {
+pub(crate) fn parse_sidecar(text: &str, state_dir: &Path) -> Result<SidecarFile, String> {
     let path = sidecar_path(state_dir);
     let sidecar: SidecarFile = serde_json::from_str(text).map_err(|err| {
         format!(

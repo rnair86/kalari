@@ -10,10 +10,10 @@ mod switch;
 
 pub use journal::{
     FileStep, FileStepKind, JournalRole, MigrationJournal, MigrationPhase, StepStatus, TargetEdit,
-    TargetStep, load_journal, prepare_journal,
+    TargetStep, load_journal, prepare_journal, remove_dir_beneath, verify_source_completed,
 };
 pub use rollback::rollback_migration;
-pub use switch::{FaultPoint, execute_switch, resume_migration};
+pub use switch::{FaultPoint, execute_switch, resume_migration, verify_completed_migration};
 
 /// Summary of a completed resume or rollback recovery operation.
 #[derive(Debug, Clone, PartialEq, Eq)]

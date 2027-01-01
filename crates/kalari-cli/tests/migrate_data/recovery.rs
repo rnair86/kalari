@@ -517,3 +517,72 @@ fn rollback_resumes_cleanly_from_rolling_back_phase() {
     );
     drop(Database::open(profile.legacy_db()).unwrap());
 }
+
+#[test]
+fn failed_verification_blocks_ordinary_opens_until_safe_recovery() {
+    let profile = Profile::with_legacy();
+    let (_plan, mut journal) = prepare_fixture(&profile, "op-verify-fail");
+
+    // Replace destination config.toml with invalid TOML and pause at
+    // BeforeVerify, then resume to exercise verify_switched_state.
+    {
+        let lease = lock_both(&profile);
+        execute_switch(&lease, &mut journal, Some(&FaultPoint::BeforeVerify)).unwrap_err();
+    }
+
+    let config_path = profile.new_root().join("config.toml");
+    let valid_config = std::fs::read(&config_path).unwrap();
+    std::fs::write(&config_path, "invalid = [toml\n").unwrap();
+
+    // Update the journal's expected revision for config.toml so the failure
+    // specifically exercises config validation during verification rather than
+    // the file SHA check.
+    let bad_rev = sha256_hex(b"invalid = [toml\n");
+    edit_json(&profile.new_root().join(MIGRATION_JOURNAL_FILE), |doc| {
+        for file in doc["files"].as_array_mut().unwrap() {
+            if file["relative_path"] == "config.toml" {
+                file["expected_revision"] = json!(bad_rev);
+            }
+        }
+    });
+
+    let err = resume_migration(&profile.new_root(), None).unwrap_err();
+    assert!(
+        err.contains("verification failed") && err.contains("config.toml"),
+        "{err}"
+    );
+    let journal_after = load_journal(&profile.new_root()).unwrap();
+    assert_eq!(journal_after.phase, MigrationPhase::Verifying);
+
+    // Ordinary opens remain blocked on both roots until safe recovery.
+    assert!(Database::open(profile.legacy_db()).is_err());
+    assert!(Database::open(profile.new_db()).is_err());
+
+    // Restore valid config and its matching journal revision, then resume.
+    std::fs::write(&config_path, &valid_config).unwrap();
+    let good_rev = sha256_hex(&valid_config);
+    edit_json(&profile.new_root().join(MIGRATION_JOURNAL_FILE), |doc| {
+        for file in doc["files"].as_array_mut().unwrap() {
+            if file["relative_path"] == "config.toml" {
+                file["expected_revision"] = json!(good_rev);
+            }
+        }
+    });
+    let outcome = resume_migration(&profile.new_root(), None).unwrap();
+    assert_eq!(outcome.phase, MigrationPhase::Completed);
+    drop(Database::open(profile.new_db()).unwrap());
+    assert!(Database::open(profile.legacy_db()).is_err());
+
+    // A completed destination paired with a non-completed source marker must
+    // not be reported as already migrated by `kalari migrate-data --yes`.
+    edit_json(
+        &profile.legacy_db().with_file_name(MIGRATION_JOURNAL_FILE),
+        |doc| {
+            doc["phase"] = json!("verifying");
+        },
+    );
+    let repeat = profile.kalari(&["migrate-data", "--yes"]);
+    assert!(!repeat.status.success(), "{repeat:?}");
+    let stderr = String::from_utf8_lossy(&repeat.stderr);
+    assert!(stderr.contains("source marker"), "{stderr}");
+}

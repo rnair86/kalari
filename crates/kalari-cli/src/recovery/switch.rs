@@ -51,6 +51,7 @@ pub fn execute_switch(
 
     if journal.phase == MigrationPhase::Completed {
         verify_completed_state(journal, &destination_root)?;
+        verify_config_and_backups(&destination_root)?;
         reconcile_completed_source_marker(journal)?;
         return Ok(RecoveryOutcome {
             operation_id: journal.operation_id.clone(),
@@ -158,18 +159,6 @@ pub fn resume_migration(
     fault: Option<&FaultPoint>,
 ) -> Result<RecoveryOutcome, String> {
     let initial = load_journal(destination_root)?;
-    if initial.phase == MigrationPhase::Completed {
-        verify_completed_state(&initial, destination_root)?;
-        reconcile_completed_source_marker(&initial)?;
-        return Ok(RecoveryOutcome {
-            operation_id: initial.operation_id,
-            phase: MigrationPhase::Completed,
-            already_completed: true,
-            files_applied: 0,
-            targets_applied: 0,
-            targets_reverted: 0,
-        });
-    }
     let lease = MigrationLease::acquire(&initial.source_db, &initial.destination_db)
         .map_err(|err| err.to_string())?;
     let mut journal = load_journal(destination_root)?;
@@ -392,12 +381,25 @@ fn verify_switched_state(
             }
         }
     }
-    inspect_catalog(&journal.destination_db).map_err(|err| {
+    let dest_catalog = inspect_catalog(&journal.destination_db).map_err(|err| {
         format!(
             "verification failed: destination catalog '{}' is unreadable: {err}",
             journal.destination_db.display()
         )
     })?;
+    let source_catalog = inspect_catalog(&journal.source_db).map_err(|err| {
+        format!(
+            "verification failed: source catalog '{}' is unreadable: {err}",
+            journal.source_db.display()
+        )
+    })?;
+    if dest_catalog != source_catalog {
+        return Err(format!(
+            "verification failed: destination catalog '{}' does not match source '{}'",
+            journal.destination_db.display(),
+            journal.source_db.display()
+        ));
+    }
     for target in &journal.targets {
         let text = read_optional_beneath(&target.project_root, &target.path)?.ok_or_else(|| {
             format!(
@@ -410,6 +412,55 @@ fn verify_switched_state(
                 "verification failed: target '{}' does not match expected post-migration revision",
                 target.path.display()
             ));
+        }
+    }
+    verify_config_and_backups(destination_root)?;
+    Ok(())
+}
+
+fn verify_config_and_backups(destination_root: &Path) -> Result<(), String> {
+    let config_path = destination_root.join("config.toml");
+    validate_beneath(destination_root, &config_path)?;
+    if config_path.exists() && kalari_storage::ConfigSource::open(&config_path).is_err() {
+        return Err(format!(
+            "verification failed: '{}' is not a valid Kalari config",
+            config_path.display()
+        ));
+    }
+    let sidecar_path = crate::adapters::sidecar_path(destination_root);
+    if let Some(raw) = read_optional_beneath(destination_root, &sidecar_path)? {
+        let sidecar = crate::adapters::parse_sidecar(&raw, destination_root)
+            .map_err(|err| format!("verification failed: {err}"))?;
+        for entry in sidecar.entries {
+            if let Some(backup) = entry.backup_path {
+                let backup_path = Path::new(&backup);
+                if !backup_path.is_absolute() {
+                    return Err(format!(
+                        "verification failed: backup '{}' must be an absolute path",
+                        backup_path.display()
+                    ));
+                }
+                validate_beneath(destination_root, backup_path)
+                    .map_err(|err| format!("verification failed: {err}"))?;
+                if !backup_path.is_file() {
+                    return Err(format!(
+                        "verification failed: backup '{}' is missing",
+                        backup_path.display()
+                    ));
+                }
+                let expected_backup = crate::adapters::backup_path_for(
+                    destination_root,
+                    &entry.agent,
+                    Path::new(&entry.target_path),
+                );
+                if !crate::adapters::locations_match(backup_path, &expected_backup) {
+                    return Err(format!(
+                        "verification failed: backup '{}' does not match expected restore path '{}'",
+                        backup_path.display(),
+                        expected_backup.display()
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -445,4 +496,13 @@ fn verify_completed_state(
         }
     }
     Ok(())
+}
+
+/// Read-only verification that a completed migration's destination catalog,
+/// companions, skills, config, sidecar backups, and source marker are intact.
+pub fn verify_completed_migration(journal: &MigrationJournal) -> Result<(), String> {
+    let destination_root = parent_of(&journal.destination_db)?;
+    super::journal::verify_source_completed(journal)?;
+    verify_completed_state(journal, destination_root)?;
+    verify_config_and_backups(destination_root)
 }
