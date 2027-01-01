@@ -501,13 +501,19 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Doctor { project, db }) => {
-            let selection = match select_ready_db(db) {
+            if let Err(msg) = check_default_interrupted_operation(db.as_deref()) {
+                eprintln!("kalari doctor: {msg}");
+                return ExitCode::FAILURE;
+            }
+            let selection = match select_db(db) {
                 Ok(selection) => selection,
                 Err(msg) => {
                     eprintln!("kalari doctor: {msg}");
                     return ExitCode::FAILURE;
                 }
             };
+            let explicit_override =
+                matches!(selection.origin, DbOrigin::Flag | DbOrigin::Environment);
             let project_root = resolve_project_root(project);
             let home = adapters::home_dir_from_env();
             let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
@@ -520,6 +526,7 @@ async fn main() -> ExitCode {
             let stdout = std::io::stdout();
             let mut output = stdout.lock();
             let result = report_storage(&selection, &mut output)
+                .and_then(|()| check_interrupted_operation(&selection.path, explicit_override))
                 .and_then(|()| run_doctor(&request, &OsKeychainStore, &mut output));
             match result {
                 Ok(report) if report.healthy => ExitCode::SUCCESS,
