@@ -7,8 +7,8 @@ use kalari_cli::cmd_skill::{
     AddSkillRequest, SkillAction, is_skill_source, run_add_skill, run_skill,
 };
 use kalari_cli::migration::{
-    PreviewRequest, check_interrupted_operation, run_migration, run_preview, run_resume,
-    run_rollback,
+    PreviewRequest, check_default_interrupted_operation, check_interrupted_operation,
+    run_migration, run_preview, run_resume, run_rollback,
 };
 use kalari_cli::paths::{DbOrigin, create_parent_dir, select_db};
 use kalari_cli::{cmd_history, cmd_review};
@@ -219,6 +219,7 @@ fn resolve_project_root(explicit: Option<PathBuf>) -> PathBuf {
 /// Choose the database, verify no interrupted migration blocks it, and keep
 /// its folder from being migrated for as long as the returned lease lives.
 fn open_installation(db: Option<PathBuf>) -> Result<(PathBuf, Lease), String> {
+    check_default_interrupted_operation(db.as_deref())?;
     let selection = select_db(db)?;
     let explicit_override = matches!(selection.origin, DbOrigin::Flag | DbOrigin::Environment);
     check_interrupted_operation(&selection.path, explicit_override)?;
@@ -231,6 +232,7 @@ fn open_installation(db: Option<PathBuf>) -> Result<(PathBuf, Lease), String> {
 /// Resolve the database for read-oriented commands and reject interrupted or
 /// corrupt migration state before dispatching.
 fn select_ready_db(db: Option<PathBuf>) -> Result<kalari_cli::paths::DbSelection, String> {
+    check_default_interrupted_operation(db.as_deref())?;
     let selection = select_db(db)?;
     let explicit_override = matches!(selection.origin, DbOrigin::Flag | DbOrigin::Environment);
     check_interrupted_operation(&selection.path, explicit_override)?;

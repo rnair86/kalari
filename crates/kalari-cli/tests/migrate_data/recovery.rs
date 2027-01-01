@@ -203,6 +203,18 @@ fn journal_load_rejects_missing_corrupt_and_path_escaping_records() {
     let (_plan, _journal) = prepare_fixture(&profile, "op-bad");
     let journal_path = profile.new_root().join(MIGRATION_JOURNAL_FILE);
 
+    // Non-skills/<digest> SkillPackage relative_path is rejected.
+    edit_json(&journal_path, |doc| {
+        if let Some(files) = doc["files"].as_array_mut() {
+            for file in files {
+                if file["kind"] == "skill_package" {
+                    file["relative_path"] = json!("skills");
+                }
+            }
+        }
+    });
+    assert!(load_journal(&profile.new_root()).is_err());
+
     // Path escape in file relative_path.
     edit_json(&journal_path, |doc| {
         doc["files"][0]["relative_path"] = json!("../escape.db");
@@ -427,4 +439,54 @@ fn cli_migrate_data_resume_completes_interrupted_migration_idempotently() {
         !hist_legacy.status.success(),
         "stale history on retired legacy db should be refused"
     );
+}
+
+#[test]
+fn resume_preserves_concurrently_edited_target_and_omitted_db_reports_interruption() {
+    let profile = Profile::with_legacy();
+    let (_plan, mut journal) = prepare_fixture(&profile, "op-res-conf");
+    {
+        let lease = lock_both(&profile);
+        execute_switch(&lease, &mut journal, Some(&FaultPoint::BeforeTarget(0))).unwrap_err();
+    }
+
+    // Even without --db (both kalari.db files now exist on disk), ordinary CLI
+    // commands report the interrupted migration rather than generic ambiguity.
+    let omitted = profile.kalari(&["history"]);
+    assert!(!omitted.status.success());
+    let stderr = String::from_utf8_lossy(&omitted.stderr);
+    assert!(stderr.contains("op-res-conf"), "{stderr}");
+
+    // Concurrently edit Claude's config before resume.
+    edit_json(&profile.claude_config(), |config| {
+        config["mcpServers"]["concurrent"] = json!({ "command": "keep-me" });
+    });
+    let concurrent = std::fs::read(profile.claude_config()).unwrap();
+
+    let err = resume_migration(&profile.new_root(), None).unwrap_err();
+    assert!(err.contains("conflict"), "{err}");
+    assert_eq!(std::fs::read(profile.claude_config()).unwrap(), concurrent);
+}
+
+#[test]
+fn rollback_resumes_cleanly_from_rolling_back_phase() {
+    let profile = Profile::with_legacy();
+    let (_plan, mut journal) = prepare_fixture(&profile, "op-rb-resume");
+    let original_claude = std::fs::read(profile.claude_config()).unwrap();
+    {
+        let lease = lock_both(&profile);
+        execute_switch(&lease, &mut journal, Some(&FaultPoint::AfterTarget(1))).unwrap_err();
+    }
+    // Simulate a crash mid-rollback by marking the journal as rolling_back.
+    edit_json(&profile.new_root().join(MIGRATION_JOURNAL_FILE), |doc| {
+        doc["phase"] = json!("rolling_back");
+    });
+
+    let outcome = rollback_migration(&profile.new_root()).unwrap();
+    assert_eq!(outcome.phase, MigrationPhase::RollingBack);
+    assert_eq!(
+        std::fs::read(profile.claude_config()).unwrap(),
+        original_claude
+    );
+    drop(Database::open(profile.legacy_db()).unwrap());
 }

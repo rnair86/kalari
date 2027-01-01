@@ -133,6 +133,18 @@ pub fn check_interrupted_operation(db_path: &Path, explicit_override: bool) -> R
     Ok(())
 }
 
+/// Check the default home root for an interrupted migration before `select_db`
+/// runs when neither `--db` nor `KALARI_DB_PATH` is set.
+pub fn check_default_interrupted_operation(explicit_db: Option<&Path>) -> Result<(), String> {
+    if explicit_db.is_none()
+        && non_empty_var(DB_VAR).is_none()
+        && let Ok(home_db) = home_db_path()
+    {
+        check_migration_state(&home_db).map_err(|err| printable(&err.to_string()))?;
+    }
+    Ok(())
+}
+
 fn resolved_home_root() -> Result<PathBuf, String> {
     let destination = home_db_path()?;
     let root = parent_of(&destination)?;

@@ -105,12 +105,16 @@ pub fn check_migration_state(db_path: &Path) -> Result<()> {
                 )))
             }
         }
-        "prepared" | "switching_files" | "switching_targets" | "verifying" | "rolling_back" => {
+        "prepared" | "switching_files" | "switching_targets" | "verifying" => {
             Err(KalariError::Storage(format!(
                 "interrupted migration '{operation_id}' (phase '{phase}') in '{}'; run 'kalari migrate-data --resume' or 'kalari migrate-data --rollback'",
                 root.display()
             )))
         }
+        "rolling_back" => Err(KalariError::Storage(format!(
+            "interrupted migration rollback '{operation_id}' in '{}'; run 'kalari migrate-data --rollback' to finish compensation",
+            root.display()
+        ))),
         _ => Err(corrupt("unknown phase")),
     }
 }
@@ -555,7 +559,6 @@ mod tests {
                 "switching_files",
                 "switching_targets",
                 "verifying",
-                "rolling_back",
             ] {
                 fs::write(
                     &journal,
@@ -567,7 +570,21 @@ mod tests {
                 let err = check_migration_state(&db).unwrap_err().to_string();
                 assert!(err.contains("op-123"), "{err}");
                 assert!(err.contains("--resume"), "{err}");
+                assert!(err.contains("--rollback"), "{err}");
             }
+
+            // Rolling back directs only to --rollback (not --resume).
+            fs::write(
+                &journal,
+                format!(
+                    r#"{{"version":1,"operation_id":"op-123","role":"{role}","phase":"rolling_back"}}"#
+                ),
+            )
+            .unwrap();
+            let err = check_migration_state(&db).unwrap_err().to_string();
+            assert!(err.contains("op-123"), "{err}");
+            assert!(err.contains("--rollback"), "{err}");
+            assert!(!err.contains("--resume"), "{err}");
         }
 
         // Completed destination -> allowed.
