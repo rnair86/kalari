@@ -1,0 +1,75 @@
+   Compiling kalari-storage v0.1.0 (D:\Projects\Kalari\.worktrees\43-activate-storage-migrations\crates\kalari-storage)
+   Compiling kalari-cli v0.1.0 (D:\Projects\Kalari\.worktrees\43-activate-storage-migrations\crates\kalari-cli)
+    Finished `test` profile [optimized + debuginfo] target(s) in 26.68s
+     Running tests\migrate_data.rs (.worktrees\43-activate-storage-migrations\target\debug\build\kalari-cli/ff8009a35856a9ad\out\migrate_data-ff8009a35856a9ad.exe)
+
+running 65 tests
+test change_the_source_before_locking_in_child ... ok
+test dump_companions_in_child ... ok
+test hand_written_entries_are_found_when_no_agent_was_ever_connected ... ok
+test a_changed_companion_error_holds_no_secrets ... ok
+test a_catalog_without_installed_skills_needs_no_skills_directory ... ok
+test a_missing_source_is_reported_and_not_created ... ok
+test a_changed_companion_aborts_staging ... ok
+test a_blocked_plan_is_not_staged ... ok
+test an_operation_id_cannot_name_a_folder_elsewhere ... ok
+test a_changed_skill_package_aborts_staging ... ok
+test a_missing_backup_aborts_staging ... ok
+test a_folder_left_by_another_operation_is_never_touched ... ok
+test a_companion_outside_the_source_is_refused ... ok
+test companions_are_not_staged_without_a_staged_catalog ... ok
+test only_databases_held_by_the_migration_are_staged ... ok
+test companions_are_not_staged_without_the_migration_lease ... ok
+test rebind::a_backup_outside_the_source_is_never_rebased ... ok
+test rebind::two_owners_of_an_identical_route_share_one_patch ... ok
+test rebind::an_installation_without_connected_agents_needs_no_edits ... ok
+test rebind::only_the_database_argument_of_a_managed_entry_changes ... ok
+test a_missing_or_partial_source_is_rejected ... ok
+test rebind::owners_that_disagree_about_an_entry_are_refused ... ok
+test rebind::edits_are_not_prepared_without_the_migration_lease ... ok
+test rebind::a_config_that_cannot_be_reached_is_refused ... ok
+test an_explicit_source_works_without_a_legacy_location ... ok
+test a_legacy_installation_is_listed_with_every_file_and_agent_route ... ok
+test a_sidecar_cannot_point_the_preview_outside_its_folders ... ok
+test a_source_that_changed_since_the_preview_is_not_migrated ... ok
+test a_relative_source_is_rejected ... ok
+test rebind::an_entry_that_starts_another_database_is_not_edited ... ok
+test an_entry_that_starts_another_database_is_left_alone ... ok
+test a_running_session_does_not_hide_its_latest_changes ... ok
+test other_settings_in_an_agent_config_do_not_block_the_move ... ok
+test an_entry_edited_without_changing_its_database_blocks_the_move ... ok
+test entries_added_for_one_project_in_the_global_claude_config_are_listed ... ok
+test rebind::a_rebound_entry_is_still_in_sync_and_can_be_restored ... ok
+test entries_that_no_longer_match_their_record_block_the_move ... ok
+test rebind::edits_made_before_the_move_survive_a_later_restore ... ok
+test a_damaged_source_is_not_staged ... ok
+test staging_keeps_changes_that_are_only_in_the_write_ahead_log ... ok
+test recovery::journal_load_rejects_missing_corrupt_and_path_escaping_records ... ok
+test staged_companions_verify_under_the_staged_root ... ok
+test a_destination_in_use_leaves_the_source_free ... ok
+test overlapping_roots_are_rejected ... ok
+kalari connect: cancelled
+test the_real_plan_emits_the_companions_staging_consumes ... ok
+test an_environment_override_makes_the_source_ambiguous ... ok
+test unmanaged_entries_that_start_the_source_are_listed_for_manual_update ... ok
+test rebind::an_entry_defined_twice_is_refused ... ok
+test recovery::resume_preserves_concurrently_edited_target_and_omitted_db_reports_interruption ... ok
+test recovery::rollback_is_refused_after_verified_completion ... ok
+test rebind::edits_are_not_prepared_from_an_outdated_plan ... ok
+test recovery::rolling_back_preserves_a_concurrently_edited_target_and_reports_a_conflict ... ok
+test recovery::rollback_resumes_cleanly_from_rolling_back_phase ... ok
+test recovery::failed_verification_blocks_ordinary_opens_until_safe_recovery ... ok
+test a_command_waiting_for_an_answer_keeps_a_migration_out ... ok
+test recovery::cli_migrate_data_resume_completes_interrupted_migration_idempotently ... ok
+test rebind::an_altered_managed_entry_is_reported_as_drift ... ok
+test recovery::cli_blocks_ordinary_commands_when_interrupted_and_recovers_with_rollback ... ok
+test a_destination_that_is_in_use_is_rejected ... ok
+test migrating_an_idle_installation_applies_verifies_retires_and_is_idempotent ... ok
+test sessions_share_a_catalog_and_keep_a_migration_out ... ok
+test damaged_companions_block_the_move ... ok
+test ordinary_commands_are_refused_during_a_migration ... ok
+test recovery::rolling_back_a_partially_applied_operation_reopens_the_legacy_installation ... ok
+test recovery::resuming_twice_from_every_injected_interruption_point_produces_identical_verified_state ... ok
+
+test result: ok. 65 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 21.16s
+
