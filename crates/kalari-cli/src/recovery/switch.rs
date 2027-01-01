@@ -427,29 +427,24 @@ fn verify_config_and_backups(destination_root: &Path) -> Result<(), String> {
     }
     let sidecar_path = crate::adapters::sidecar_path(destination_root);
     if let Some(raw) = read_optional_beneath(destination_root, &sidecar_path)? {
-        let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
-            format!(
-                "verification failed: '{}' is not valid JSON",
-                sidecar_path.display()
-            )
-        })?;
-        if let Some(entries) = doc.get("entries").and_then(|v| v.as_array()) {
-            for entry in entries {
-                if let Some(backup) = entry.get("backup_path").and_then(|v| v.as_str()) {
-                    let backup_path = Path::new(backup);
-                    validate_beneath(destination_root, backup_path).map_err(|_| {
-                        format!(
-                            "verification failed: backup '{}' is outside '{}'",
-                            backup_path.display(),
-                            destination_root.display()
-                        )
-                    })?;
-                    if !backup_path.is_file() {
-                        return Err(format!(
-                            "verification failed: backup '{}' is missing",
-                            backup_path.display()
-                        ));
-                    }
+        let sidecar = crate::adapters::parse_sidecar(&raw, destination_root)
+            .map_err(|err| format!("verification failed: {err}"))?;
+        for entry in sidecar.entries {
+            if let Some(backup) = entry.backup_path {
+                let backup_path = Path::new(&backup);
+                if !backup_path.is_absolute() {
+                    return Err(format!(
+                        "verification failed: backup '{}' must be an absolute path",
+                        backup_path.display()
+                    ));
+                }
+                validate_beneath(destination_root, backup_path)
+                    .map_err(|err| format!("verification failed: {err}"))?;
+                if !backup_path.is_file() {
+                    return Err(format!(
+                        "verification failed: backup '{}' is missing",
+                        backup_path.display()
+                    ));
                 }
             }
         }
@@ -490,9 +485,10 @@ fn verify_completed_state(
 }
 
 /// Read-only verification that a completed migration's destination catalog,
-/// companions, skills, config, and sidecar backups remain intact.
+/// companions, skills, config, sidecar backups, and source marker are intact.
 pub fn verify_completed_migration(journal: &MigrationJournal) -> Result<(), String> {
     let destination_root = parent_of(&journal.destination_db)?;
+    super::journal::verify_source_completed(journal)?;
     verify_completed_state(journal, destination_root)?;
     verify_config_and_backups(destination_root)
 }

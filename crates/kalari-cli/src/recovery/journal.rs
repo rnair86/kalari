@@ -642,9 +642,38 @@ pub(super) fn reject_link_chain(root: &Path, path: &Path) -> Result<(), String> 
     Ok(())
 }
 
+/// Check that the source marker for a completed migration also records
+/// `MigrationPhase::Completed`, failing if it is missing, corrupt, or still in
+/// an earlier phase.
+pub fn verify_source_completed(journal: &MigrationJournal) -> Result<(), String> {
+    let source_root = parent_of(&journal.source_db)?;
+    let source_path = source_root.join(MIGRATION_JOURNAL_FILE);
+    let raw = read_optional_beneath(source_root, &source_path)?.ok_or_else(|| {
+        format!(
+            "missing source recovery marker '{}' for operation '{}'",
+            source_path.display(),
+            journal.operation_id
+        )
+    })?;
+    let marker: SourceMarker = serde_json::from_str(&raw).map_err(|_| {
+        format!(
+            "corrupt recovery record '{}': invalid JSON",
+            source_path.display()
+        )
+    })?;
+    if marker.phase != MigrationPhase::Completed {
+        return Err(format!(
+            "recovery conflict: source marker '{}' is in phase '{:?}', expected 'Completed'; run 'kalari migrate-data --resume'",
+            source_path.display(),
+            marker.phase
+        ));
+    }
+    Ok(())
+}
+
 /// Remove a directory strictly beneath `root` after verifying no component is a
 /// symlink or Windows reparse point.
-pub(super) fn remove_dir_beneath(root: &Path, dir: &Path) -> Result<(), String> {
+pub fn remove_dir_beneath(root: &Path, dir: &Path) -> Result<(), String> {
     reject_link_chain(root, dir)?;
     match std::fs::symlink_metadata(dir) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

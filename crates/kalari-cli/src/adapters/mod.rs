@@ -37,6 +37,7 @@ pub use inventory::{Backup, ManagedTarget, RouteInventory, TargetStatus, inspect
 pub use opencode::OpenCodeAdapter;
 pub(crate) use rebind::plan_rebind;
 pub use rebind::{DatabaseEdit, Rebind, TargetPatch};
+pub(crate) use sidecar::parse_sidecar;
 pub use sidecar::{ManagedConfig, SIDECAR_FILE, sidecar_path};
 
 /// Server key Kalari inserts into project-local agent configs.

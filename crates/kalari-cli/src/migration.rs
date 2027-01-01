@@ -1,8 +1,8 @@
 //! `kalari migrate-data`: move a legacy installation to `~/.kalari`.
 //!
-//! The preview never writes, locks, launches or reads the keychain. Moving
-//! stops after locking both installations: the files can be staged and the agent
-//! edits prepared, but nothing publishes them yet.
+//! Previews with `--dry-run`, confirms and runs the leased stage/journal/switch/
+//! verify pipeline on apply, retires the source root on completion, and recovers
+//! interrupted runs with `--resume` or `--rollback`.
 
 use crate::adapters::safe_fs::{read_optional_beneath, write_atomic_beneath};
 use crate::adapters::{
@@ -177,30 +177,20 @@ fn check_existing_migration(
     }
     let journal = crate::recovery::load_journal(&resolved_root)?;
     if journal.phase != crate::recovery::MigrationPhase::Completed {
-        check_migration_state(&resolved_root.join("kalari.db")).map_err(|err| err.to_string())?;
+        check_migration_state(&journal.destination_db).map_err(|err| err.to_string())?;
         return Err(format!(
             "migration '{}' is in phase '{:?}'; run 'kalari migrate-data --resume' or 'kalari migrate-data --rollback'",
             journal.operation_id, journal.phase
         ));
     }
-    if let Some(from) = request.from.as_deref() {
-        if !locations_match(&journal.source_db, from) {
-            return Err(format!(
-                "destination '{}' was already migrated from '{}' (operation '{}'), not '{}'",
-                journal.destination_db.display(),
-                journal.source_db.display(),
-                journal.operation_id,
-                from.display()
-            ));
-        }
-    } else if let Ok(legacy) = legacy_db_path()
-        && !locations_match(&journal.source_db, &legacy)
-    {
+    let expected_source = select_source(request.from.as_deref())?;
+    if !locations_match(&journal.source_db, &expected_source) {
         return Err(format!(
-            "destination '{}' was already migrated from '{}' (operation '{}')",
+            "destination '{}' was already migrated from '{}' (operation '{}'), not '{}'",
             journal.destination_db.display(),
             journal.source_db.display(),
-            journal.operation_id
+            journal.operation_id,
+            expected_source.display()
         ));
     }
     crate::recovery::verify_completed_migration(&journal)?;
@@ -257,7 +247,10 @@ pub fn run_migration(
                 .join(MIGRATION_JOURNAL_FILE)
                 .exists()
             {
-                let _ = remove_staged(&staged_root);
+                let _ = crate::recovery::remove_dir_beneath(
+                    parent_of(&plan.destination)?,
+                    &staged_root,
+                );
             }
             return Err(printable(&err));
         }

@@ -523,10 +523,8 @@ fn failed_verification_blocks_ordinary_opens_until_safe_recovery() {
     let profile = Profile::with_legacy();
     let (_plan, mut journal) = prepare_fixture(&profile, "op-verify-fail");
 
-    // Corrupt a staged target's after_revision expectation in the journal so
-    // switching succeeds on disk, then verification fails in `Verifying` phase.
-    // Even simpler: replace destination config.toml with invalid TOML and
-    // pause at BeforeVerify, then resume to hit verify_switched_state.
+    // Replace destination config.toml with invalid TOML and pause at
+    // BeforeVerify, then resume to exercise verify_switched_state.
     {
         let lease = lock_both(&profile);
         execute_switch(&lease, &mut journal, Some(&FaultPoint::BeforeVerify)).unwrap_err();
@@ -574,4 +572,17 @@ fn failed_verification_blocks_ordinary_opens_until_safe_recovery() {
     assert_eq!(outcome.phase, MigrationPhase::Completed);
     drop(Database::open(profile.new_db()).unwrap());
     assert!(Database::open(profile.legacy_db()).is_err());
+
+    // A completed destination paired with a non-completed source marker must
+    // not be reported as already migrated by `kalari migrate-data --yes`.
+    edit_json(
+        &profile.legacy_db().with_file_name(MIGRATION_JOURNAL_FILE),
+        |doc| {
+            doc["phase"] = json!("verifying");
+        },
+    );
+    let repeat = profile.kalari(&["migrate-data", "--yes"]);
+    assert!(!repeat.status.success(), "{repeat:?}");
+    let stderr = String::from_utf8_lossy(&repeat.stderr);
+    assert!(stderr.contains("source marker"), "{stderr}");
 }
