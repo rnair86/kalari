@@ -11,6 +11,146 @@ pub const LOCK_FILE: &str = "kalari.lock";
 /// Guards the whole installation for as long as a process uses it.
 pub const LEASE_FILE: &str = "kalari.lease";
 
+/// Durable journal/marker file tracking an offline migration in a root folder.
+pub const MIGRATION_JOURNAL_FILE: &str = "migration-journal.json";
+
+/// Current schema version for [`MIGRATION_JOURNAL_FILE`].
+pub const MIGRATION_JOURNAL_VERSION: u32 = 1;
+
+/// Verify that `db_path`'s installation folder is not blocked by an active,
+/// interrupted, retired, or corrupt migration journal.
+pub fn check_migration_state(db_path: &Path) -> Result<()> {
+    let root = lease_root(db_path)?;
+    let marker_path = root.join(MIGRATION_JOURNAL_FILE);
+    let metadata = match fs::symlink_metadata(&marker_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            return Err(KalariError::Storage(format!(
+                "cannot inspect recovery record '{}': {err}",
+                marker_path.display()
+            )));
+        }
+    };
+    if is_symlink_or_reparse(&metadata) {
+        return Err(KalariError::Storage(format!(
+            "corrupt recovery record '{}': links are not allowed",
+            marker_path.display()
+        )));
+    }
+    if !metadata.is_file() {
+        return Err(KalariError::Storage(format!(
+            "corrupt recovery record '{}': expected a regular file",
+            marker_path.display()
+        )));
+    }
+    let raw = fs::read_to_string(&marker_path).map_err(|err| {
+        KalariError::Storage(format!(
+            "cannot read recovery record '{}': {err}",
+            marker_path.display()
+        ))
+    })?;
+    let corrupt = |reason: &str| {
+        KalariError::Storage(format!(
+            "corrupt recovery record '{}': {reason}; resolve or inspect before reopening",
+            marker_path.display()
+        ))
+    };
+    let parsed: serde_json::Value =
+        serde_json::from_str(&raw).map_err(|_| corrupt("invalid JSON"))?;
+    let obj = parsed
+        .as_object()
+        .ok_or_else(|| corrupt("expected a JSON object"))?;
+
+    let version = obj
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| corrupt("missing or invalid version"))?;
+    if version != u64::from(MIGRATION_JOURNAL_VERSION) {
+        return Err(corrupt(&format!("unsupported version {version}")));
+    }
+
+    let operation_id = obj
+        .get("operation_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| corrupt("missing operation_id"))?;
+    if operation_id.is_empty()
+        || !operation_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(corrupt("invalid operation_id"));
+    }
+
+    let role = obj
+        .get("role")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| corrupt("missing role"))?;
+    if role != "destination" && role != "source" {
+        return Err(corrupt("invalid role"));
+    }
+
+    let phase = obj
+        .get("phase")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| corrupt("missing phase"))?;
+    match phase {
+        "completed" => {
+            if role == "destination" {
+                Ok(())
+            } else {
+                Err(KalariError::Storage(format!(
+                    "'{}' was migrated by operation '{operation_id}'; use the migrated installation instead",
+                    root.display()
+                )))
+            }
+        }
+        "prepared" | "switching_files" | "switching_targets" | "verifying" | "rolling_back" => {
+            Err(KalariError::Storage(format!(
+                "interrupted migration '{operation_id}' (phase '{phase}') in '{}'; run 'kalari migrate-data --resume' or 'kalari migrate-data --rollback'",
+                root.display()
+            )))
+        }
+        _ => Err(corrupt("unknown phase")),
+    }
+}
+
+fn is_symlink_or_reparse(metadata: &fs::Metadata) -> bool {
+    if metadata.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Flush parent directory metadata where supported by the OS.
+pub fn sync_parent_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent() {
+            let dir = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            File::open(dir)?.sync_all()?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
 /// Keeps an installation in place while a process uses it.
 ///
 /// Every ordinary user shares the lease of the database's folder, and a
@@ -237,6 +377,8 @@ pub fn write_atomic(target: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
         return Err(err.into());
     }
 
+    let _ = sync_parent_dir(target);
+
     Ok(())
 }
 
@@ -394,5 +536,76 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(final_val, 40);
+    }
+
+    #[test]
+    fn check_migration_state_allows_clear_and_completed_destination_and_blocks_interrupted_or_corrupt()
+     {
+        let dir = TempDir::new().unwrap();
+        let db = root(&dir, "inst");
+        let journal = db.with_file_name(MIGRATION_JOURNAL_FILE);
+
+        // No journal -> allowed.
+        check_migration_state(&db).unwrap();
+
+        // Active / interrupted phases -> blocked on both roles.
+        for role in ["destination", "source"] {
+            for phase in [
+                "prepared",
+                "switching_files",
+                "switching_targets",
+                "verifying",
+                "rolling_back",
+            ] {
+                fs::write(
+                    &journal,
+                    format!(
+                        r#"{{"version":1,"operation_id":"op-123","role":"{role}","phase":"{phase}"}}"#
+                    ),
+                )
+                .unwrap();
+                let err = check_migration_state(&db).unwrap_err().to_string();
+                assert!(err.contains("op-123"), "{err}");
+                assert!(err.contains("--resume"), "{err}");
+            }
+        }
+
+        // Completed destination -> allowed.
+        fs::write(
+            &journal,
+            r#"{"version":1,"operation_id":"op-123","role":"destination","phase":"completed"}"#,
+        )
+        .unwrap();
+        check_migration_state(&db).unwrap();
+
+        // Completed source -> blocked as retired/stale.
+        fs::write(
+            &journal,
+            r#"{"version":1,"operation_id":"op-123","role":"source","phase":"completed"}"#,
+        )
+        .unwrap();
+        let err = check_migration_state(&db).unwrap_err().to_string();
+        assert!(err.contains("op-123"), "{err}");
+
+        // Corrupt JSON, bad version, bad role, bad phase, bad operation_id -> blocked.
+        for bad in [
+            "not json",
+            "{}",
+            r#"{"version":2,"operation_id":"op-123","role":"destination","phase":"completed"}"#,
+            r#"{"version":1,"operation_id":"../escape","role":"destination","phase":"completed"}"#,
+            r#"{"version":1,"operation_id":"op-123","role":"other","phase":"completed"}"#,
+            r#"{"version":1,"operation_id":"op-123","role":"destination","phase":"unknown"}"#,
+        ] {
+            fs::write(&journal, bad).unwrap();
+            assert!(
+                check_migration_state(&db).is_err(),
+                "expected corrupt journal to fail: {bad}"
+            );
+        }
+
+        // Directory in place of journal -> blocked.
+        fs::remove_file(&journal).unwrap();
+        fs::create_dir(&journal).unwrap();
+        assert!(check_migration_state(&db).is_err());
     }
 }

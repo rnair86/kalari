@@ -21,6 +21,8 @@ use tempfile::TempDir;
 
 #[path = "migrate_data/rebind.rs"]
 mod rebind;
+#[path = "migrate_data/recovery.rs"]
+mod recovery;
 
 const CANARY: &str = "canary-secret-51d0e7";
 

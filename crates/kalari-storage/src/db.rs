@@ -128,7 +128,9 @@ impl Database {
     /// Shares the folder's lease until closed, and fails while it is migrated.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        Self::open_leased(path, Arc::new(Lease::shared(path)?))
+        let lease = Arc::new(Lease::shared(path)?);
+        crate::lock::check_migration_state(path)?;
+        Self::open_leased(path, lease)
     }
 
     pub(crate) fn open_leased(path: &Path, lease: Arc<Lease>) -> Result<Self> {
@@ -711,6 +713,43 @@ mod tests {
         let migration = MigrationLease::acquire(&db("a"), &db("b")).unwrap();
         assert!(migration.open_database(&db("c")).is_err());
         assert!(!db("c").exists());
+    }
+
+    #[test]
+    fn ordinary_database_open_blocks_on_interrupted_or_corrupt_journal_without_lease() {
+        let dir = TempDir::new().unwrap();
+        let (source, destination) = (
+            dir.path().join("a/kalari.db"),
+            dir.path().join("b/kalari.db"),
+        );
+        for db in [&source, &destination] {
+            std::fs::create_dir(db.parent().unwrap()).unwrap();
+        }
+        drop(Database::open(&source).unwrap());
+
+        let journal = source.with_file_name(crate::MIGRATION_JOURNAL_FILE);
+        std::fs::write(
+            &journal,
+            r#"{"version":1,"operation_id":"op-9","role":"source","phase":"switching_targets"}"#,
+        )
+        .unwrap();
+
+        // No MigrationLease is held (simulating a crash), yet ordinary open is blocked.
+        let err = Database::open(&source).err().unwrap().to_string();
+        assert!(err.contains("op-9"), "{err}");
+
+        // Recovery under MigrationLease can still open the database.
+        let lease = MigrationLease::acquire(&source, &destination).unwrap();
+        drop(lease.open_database(&source).unwrap());
+        drop(lease);
+
+        // Corrupt journal also blocks ordinary open.
+        std::fs::write(&journal, "{corrupt").unwrap();
+        assert!(Database::open(&source).is_err());
+
+        // Removing the journal after rollback reopens the legacy database.
+        std::fs::remove_file(&journal).unwrap();
+        drop(Database::open(&source).unwrap());
     }
 
     #[test]

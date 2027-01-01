@@ -6,8 +6,11 @@ use kalari_cli::cmd_doctor::{DoctorRequest, report_storage, run_doctor};
 use kalari_cli::cmd_skill::{
     AddSkillRequest, SkillAction, is_skill_source, run_add_skill, run_skill,
 };
-use kalari_cli::migration::{PreviewRequest, run_migration, run_preview};
-use kalari_cli::paths::{create_parent_dir, resolve_db_path, select_db};
+use kalari_cli::migration::{
+    PreviewRequest, check_interrupted_operation, run_migration, run_preview, run_resume,
+    run_rollback,
+};
+use kalari_cli::paths::{DbOrigin, create_parent_dir, select_db};
 use kalari_cli::{cmd_history, cmd_review};
 use kalari_core::{DEFAULT_RETENTION_DAYS, HistoryStore};
 use kalari_skills::github::GitHubFetcher;
@@ -137,11 +140,17 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Move an earlier installation to `~/.kalari` (only the preview works so far).
+    /// Move an earlier installation to `~/.kalari` (only preview and recovery work so far).
     MigrateData {
         /// List what would move and what blocks it, without changing anything.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["resume", "rollback"])]
         dry_run: bool,
+        /// Resume an interrupted migration from its durable journal.
+        #[arg(long, conflicts_with_all = ["dry_run", "rollback", "from"])]
+        resume: bool,
+        /// Roll back an interrupted migration and compensate verified edits.
+        #[arg(long, conflicts_with_all = ["dry_run", "resume", "from"])]
+        rollback: bool,
         /// Absolute path of the database to move (defaults to the location
         /// used by earlier releases).
         #[arg(long, value_name = "ABSOLUTE_DB")]
@@ -207,13 +216,25 @@ fn resolve_project_root(explicit: Option<PathBuf>) -> PathBuf {
     cwd
 }
 
-/// Choose the database and keep its folder from being migrated for as long as
-/// the returned lease lives. Commands that only open the database get the same
-/// protection from [`kalari_storage::Database`].
+/// Choose the database, verify no interrupted migration blocks it, and keep
+/// its folder from being migrated for as long as the returned lease lives.
 fn open_installation(db: Option<PathBuf>) -> Result<(PathBuf, Lease), String> {
-    let db_path = resolve_db_path(db).and_then(create_parent_dir)?;
+    let selection = select_db(db)?;
+    let explicit_override = matches!(selection.origin, DbOrigin::Flag | DbOrigin::Environment);
+    check_interrupted_operation(&selection.path, explicit_override)?;
+    let db_path = create_parent_dir(selection.path)?;
     let lease = Lease::shared(&db_path).map_err(|err| err.to_string())?;
+    check_interrupted_operation(&db_path, explicit_override)?;
     Ok((db_path, lease))
+}
+
+/// Resolve the database for read-oriented commands and reject interrupted or
+/// corrupt migration state before dispatching.
+fn select_ready_db(db: Option<PathBuf>) -> Result<kalari_cli::paths::DbSelection, String> {
+    let selection = select_db(db)?;
+    let explicit_override = matches!(selection.origin, DbOrigin::Flag | DbOrigin::Environment);
+    check_interrupted_operation(&selection.path, explicit_override)?;
+    Ok(selection)
 }
 
 #[tokio::main]
@@ -342,8 +363,8 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Review { server, db }) => {
-            let db_path = match resolve_db_path(db) {
-                Ok(path) => path,
+            let db_path = match select_ready_db(db) {
+                Ok(selection) => selection.path,
                 Err(msg) => {
                     eprintln!("kalari review: {msg}");
                     return ExitCode::FAILURE;
@@ -384,8 +405,8 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::History { tail, server, db }) => {
-            let db_path = match resolve_db_path(db) {
-                Ok(path) => path,
+            let db_path = match select_ready_db(db) {
+                Ok(selection) => selection.path,
                 Err(msg) => {
                     eprintln!("kalari history: {msg}");
                     return ExitCode::FAILURE;
@@ -478,7 +499,7 @@ async fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some(Commands::Doctor { project, db }) => {
-            let selection = match select_db(db) {
+            let selection = match select_ready_db(db) {
                 Ok(selection) => selection,
                 Err(msg) => {
                     eprintln!("kalari doctor: {msg}");
@@ -507,19 +528,30 @@ async fn main() -> ExitCode {
                 }
             }
         }
-        Some(Commands::MigrateData { dry_run, from }) => {
-            let home = adapters::home_dir_from_env();
-            let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
-            let request = PreviewRequest {
-                from,
-                home: home.as_deref(),
-                opencode_config_dir: opencode_dir.as_deref(),
-            };
+        Some(Commands::MigrateData {
+            dry_run,
+            resume,
+            rollback,
+            from,
+        }) => {
             let mut output = std::io::stdout().lock();
-            let result = if dry_run {
-                run_preview(&request, &mut output)
+            let result = if resume {
+                run_resume(&mut output)
+            } else if rollback {
+                run_rollback(&mut output)
             } else {
-                run_migration(&request)
+                let home = adapters::home_dir_from_env();
+                let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
+                let request = PreviewRequest {
+                    from,
+                    home: home.as_deref(),
+                    opencode_config_dir: opencode_dir.as_deref(),
+                };
+                if dry_run {
+                    run_preview(&request, &mut output)
+                } else {
+                    run_migration(&request)
+                }
             };
             if let Err(err) = result {
                 eprintln!("kalari migrate-data: {err}");
