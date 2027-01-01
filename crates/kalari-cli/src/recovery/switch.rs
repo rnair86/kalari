@@ -51,6 +51,7 @@ pub fn execute_switch(
 
     if journal.phase == MigrationPhase::Completed {
         verify_completed_state(journal, &destination_root)?;
+        verify_config_and_backups(&destination_root)?;
         reconcile_completed_source_marker(journal)?;
         return Ok(RecoveryOutcome {
             operation_id: journal.operation_id.clone(),
@@ -158,18 +159,6 @@ pub fn resume_migration(
     fault: Option<&FaultPoint>,
 ) -> Result<RecoveryOutcome, String> {
     let initial = load_journal(destination_root)?;
-    if initial.phase == MigrationPhase::Completed {
-        verify_completed_state(&initial, destination_root)?;
-        reconcile_completed_source_marker(&initial)?;
-        return Ok(RecoveryOutcome {
-            operation_id: initial.operation_id,
-            phase: MigrationPhase::Completed,
-            already_completed: true,
-            files_applied: 0,
-            targets_applied: 0,
-            targets_reverted: 0,
-        });
-    }
     let lease = MigrationLease::acquire(&initial.source_db, &initial.destination_db)
         .map_err(|err| err.to_string())?;
     let mut journal = load_journal(destination_root)?;
@@ -392,12 +381,25 @@ fn verify_switched_state(
             }
         }
     }
-    inspect_catalog(&journal.destination_db).map_err(|err| {
+    let dest_catalog = inspect_catalog(&journal.destination_db).map_err(|err| {
         format!(
             "verification failed: destination catalog '{}' is unreadable: {err}",
             journal.destination_db.display()
         )
     })?;
+    let source_catalog = inspect_catalog(&journal.source_db).map_err(|err| {
+        format!(
+            "verification failed: source catalog '{}' is unreadable: {err}",
+            journal.source_db.display()
+        )
+    })?;
+    if dest_catalog != source_catalog {
+        return Err(format!(
+            "verification failed: destination catalog '{}' does not match source '{}'",
+            journal.destination_db.display(),
+            journal.source_db.display()
+        ));
+    }
     for target in &journal.targets {
         let text = read_optional_beneath(&target.project_root, &target.path)?.ok_or_else(|| {
             format!(

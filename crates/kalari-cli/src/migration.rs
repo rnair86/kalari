@@ -284,6 +284,8 @@ pub fn lock_plan(
 ) -> Result<MigrationLease, String> {
     let lease =
         MigrationLease::acquire(&plan.source, &plan.destination).map_err(|err| err.to_string())?;
+    check_migration_state(&plan.source).map_err(|err| err.to_string())?;
+    check_migration_state(&plan.destination).map_err(|err| err.to_string())?;
     if plan_migration(request)? != *plan {
         return Err("the installation changed while preparing to move it; retry".to_string());
     }
@@ -557,6 +559,7 @@ pub fn plan_migration(request: &PreviewRequest<'_>) -> Result<MigrationPlan, Str
     let destination = home_db_path()?;
     let (source, destination) = resolve_roots(&source, &destination)?;
     require_source(&source, request.from.is_some())?;
+    check_migration_state(&source).map_err(|err| err.to_string())?;
     let source_root = parent_of(&source)?;
     require_unused(parent_of(&destination)?)?;
 

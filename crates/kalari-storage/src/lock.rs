@@ -346,6 +346,23 @@ fn cannot_resolve(path: &Path, err: &std::io::Error) -> KalariError {
 }
 
 fn open_lock_file(path: &Path) -> std::io::Result<File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_symlink_or_reparse(&meta) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "refusing to follow symlink or reparse point for lock file",
+            ));
+        }
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "lock file path is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
     OpenOptions::new()
         .create(true)
         .read(true)

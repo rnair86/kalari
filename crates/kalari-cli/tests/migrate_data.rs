@@ -743,6 +743,35 @@ fn migrating_an_idle_installation_applies_verifies_retires_and_is_idempotent() {
     assert!(restore.status.success(), "{restore:?}");
     let restored_claude = std::fs::read_to_string(profile.claude_config()).unwrap();
     assert!(restored_claude.contains("demo-server"), "{restored_claude}");
+
+    // Trying to migrate the already-retired legacy source into a different empty
+    // home directory is refused without overwriting its retired marker.
+    let other_home = profile.root.join("other-home");
+    std::fs::create_dir(&other_home).unwrap();
+    let marker_path = legacy_db
+        .parent()
+        .unwrap()
+        .join(kalari_storage::MIGRATION_JOURNAL_FILE);
+    let marker_before = std::fs::read(&marker_path).unwrap();
+    let second_home = profile
+        .command(
+            env!("CARGO_BIN_EXE_kalari"),
+            &[
+                "migrate-data",
+                "--from",
+                legacy_db.to_str().unwrap(),
+                "--yes",
+            ],
+        )
+        .env("HOME", &other_home)
+        .env("USERPROFILE", &other_home)
+        .output()
+        .unwrap();
+    assert!(!second_home.status.success(), "{second_home:?}");
+    let second_err = String::from_utf8_lossy(&second_home.stderr);
+    assert!(second_err.contains("migrated by operation"), "{second_err}");
+    assert_eq!(std::fs::read(&marker_path).unwrap(), marker_before);
+    assert!(!other_home.join(".kalari").join("kalari.db").exists());
 }
 
 #[test]
