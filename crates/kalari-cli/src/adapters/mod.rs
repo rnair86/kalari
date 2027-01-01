@@ -25,7 +25,7 @@ use scrub::{
     vector_strings,
 };
 use serde_json::{Map, Value};
-use sidecar::{backup_path_for, read_sidecar, write_sidecar};
+use sidecar::{read_sidecar, write_sidecar};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -37,8 +37,8 @@ pub use inventory::{Backup, ManagedTarget, RouteInventory, TargetStatus, inspect
 pub use opencode::OpenCodeAdapter;
 pub(crate) use rebind::plan_rebind;
 pub use rebind::{DatabaseEdit, Rebind, TargetPatch};
-pub(crate) use sidecar::parse_sidecar;
 pub use sidecar::{ManagedConfig, SIDECAR_FILE, sidecar_path};
+pub(crate) use sidecar::{backup_path_for, parse_sidecar};
 
 /// Server key Kalari inserts into project-local agent configs.
 pub const KALARI_SERVER_KEY: &str = "kalari";

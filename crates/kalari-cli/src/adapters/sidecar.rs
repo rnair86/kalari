@@ -53,7 +53,7 @@ pub fn sidecar_path(state_dir: &Path) -> PathBuf {
 }
 
 /// Expected backup path for an agent target under `state_dir/backups`.
-pub(super) fn backup_path_for(state_dir: &Path, agent: &str, target: &Path) -> PathBuf {
+pub(crate) fn backup_path_for(state_dir: &Path, agent: &str, target: &Path) -> PathBuf {
     let extension = target
         .extension()
         .and_then(|ext| ext.to_str())

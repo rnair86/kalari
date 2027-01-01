@@ -448,6 +448,18 @@ fn verify_config_and_backups(destination_root: &Path) -> Result<(), String> {
                         backup_path.display()
                     ));
                 }
+                let expected_backup = crate::adapters::backup_path_for(
+                    destination_root,
+                    &entry.agent,
+                    Path::new(&entry.target_path),
+                );
+                if !crate::adapters::locations_match(backup_path, &expected_backup) {
+                    return Err(format!(
+                        "verification failed: backup '{}' does not match expected restore path '{}'",
+                        backup_path.display(),
+                        expected_backup.display()
+                    ));
+                }
             }
         }
     }
