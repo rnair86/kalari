@@ -97,16 +97,51 @@ pub fn check_migration_state(db_path: &Path) -> Result<()> {
     match phase {
         "completed" => {
             if role == "destination" {
-                let has_valid_fields = obj.get("source_db").and_then(|v| v.as_str()).is_some()
-                    && obj.get("destination_db").and_then(|v| v.as_str()).is_some()
-                    && obj.get("staged_root").and_then(|v| v.as_str()).is_some()
-                    && obj
-                        .get("files")
+                let non_empty_str = |key: &str| {
+                    obj.get(key)
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.is_empty())
+                };
+                let dest_matches_root = obj
+                    .get("destination_db")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| Path::new(s).parent())
+                    .is_some_and(|p| {
+                        p == root || fs::canonicalize(p).ok() == fs::canonicalize(&root).ok()
+                    });
+                let valid_files =
+                    obj.get("files")
                         .and_then(|v| v.as_array())
-                        .is_some_and(|files| !files.is_empty())
-                    && obj.get("targets").and_then(|v| v.as_array()).is_some();
-                if !has_valid_fields {
-                    return Err(corrupt("incomplete destination journal"));
+                        .is_some_and(|files| {
+                            !files.is_empty()
+                                && files.iter().all(|f| {
+                                    f.as_object().is_some_and(|o| {
+                                        o.get("relative_path")
+                                            .and_then(|v| v.as_str())
+                                            .is_some_and(|s| !s.is_empty())
+                                            && o.get("status").and_then(|v| v.as_str())
+                                                == Some("applied")
+                                    })
+                                })
+                        });
+                let valid_targets =
+                    obj.get("targets")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|targets| {
+                            targets.iter().all(|t| {
+                                t.as_object().is_some_and(|o| {
+                                    o.get("status").and_then(|v| v.as_str()) == Some("applied")
+                                })
+                            })
+                        });
+                if !non_empty_str("source_db")
+                    || !dest_matches_root
+                    || !non_empty_str("staged_root")
+                    || !valid_files
+                    || !valid_targets
+                {
+                    return Err(corrupt("incomplete or invalid destination journal"));
                 }
                 Ok(())
             } else {
@@ -598,21 +633,26 @@ mod tests {
             assert!(!err.contains("--resume"), "{err}");
         }
 
-        // Completed destination -> allowed only when required journal fields are present.
+        // Completed destination -> allowed only when required journal fields are valid and bound to this root.
+        let dest_str = serde_json::to_string(&db).unwrap();
+        let staged_str = serde_json::to_string(&db.with_file_name(".staging-op-123")).unwrap();
         fs::write(
             &journal,
-            r#"{"version":1,"operation_id":"op-123","role":"destination","phase":"completed","source_db":"/a/kalari.db","destination_db":"/b/kalari.db","staged_root":"/b/.staging-op-123","files":[{"relative_path":"kalari.db","kind":"database"}],"targets":[]}"#,
+            format!(
+                r#"{{"version":1,"operation_id":"op-123","role":"destination","phase":"completed","source_db":"/a/kalari.db","destination_db":{dest_str},"staged_root":{staged_str},"files":[{{"relative_path":"kalari.db","kind":"database","status":"applied"}}],"targets":[]}}"#
+            ),
         )
         .unwrap();
         check_migration_state(&db).unwrap();
 
-        // Truncated completed destination missing required fields -> blocked.
-        fs::write(
-            &journal,
+        // Truncated or malformed completed destination -> blocked.
+        for bad_completed in [
             r#"{"version":1,"operation_id":"op-123","role":"destination","phase":"completed"}"#,
-        )
-        .unwrap();
-        assert!(check_migration_state(&db).is_err());
+            r#"{"version":1,"operation_id":"op-123","role":"destination","phase":"completed","source_db":"","destination_db":"","staged_root":"","files":[null],"targets":[]}"#,
+        ] {
+            fs::write(&journal, bad_completed).unwrap();
+            assert!(check_migration_state(&db).is_err());
+        }
 
         // Completed source -> blocked as retired/stale.
         fs::write(

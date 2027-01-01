@@ -272,10 +272,12 @@ pub fn prepare_journal(
     };
     validate_journal(&journal, destination_root)?;
     if let Err(err) = persist_markers(&journal) {
-        let _ = crate::adapters::safe_fs::remove_file_beneath(
-            source_root,
-            &source_root.join(MIGRATION_JOURNAL_FILE),
-        );
+        if !destination_root.join(MIGRATION_JOURNAL_FILE).exists() {
+            let _ = crate::adapters::safe_fs::remove_file_beneath(
+                source_root,
+                &source_root.join(MIGRATION_JOURNAL_FILE),
+            );
+        }
         return Err(err);
     }
     Ok(journal)
@@ -320,14 +322,22 @@ pub fn load_journal(destination_root: &Path) -> Result<MigrationJournal, String>
                 ));
             }
         }
-        None if journal.phase != MigrationPhase::RollingBack => {
+        None if journal.phase == MigrationPhase::RollingBack
+            && journal
+                .files
+                .iter()
+                .all(|f| f.status == StepStatus::Reverted)
+            && journal
+                .targets
+                .iter()
+                .all(|t| t.status == StepStatus::Reverted) => {}
+        None => {
             return Err(format!(
                 "missing source recovery marker '{}' for operation '{}'",
                 source_marker_path.display(),
                 journal.operation_id
             ));
         }
-        None => {}
     }
 
     Ok(journal)
