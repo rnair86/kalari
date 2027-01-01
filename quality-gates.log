@@ -1,0 +1,7 @@
+=== cargo fmt --all -- --check ===
+EXIT=0
+=== cargo clippy --workspace --all-targets -- -D warnings ===
+    Finished `dev` profile [optimized + debuginfo] target(s) in 3.95s
+EXIT=0
+=== cargo test -p kalari-cli --test migrate_data recovery ===
+EXIT=0

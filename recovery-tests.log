@@ -1,0 +1,16 @@
+    Finished `test` profile [optimized + debuginfo] target(s) in 1.17s
+     Running tests\migrate_data.rs (target\debug\build\kalari-cli/ff8009a35856a9ad\out\migrate_data-ff8009a35856a9ad.exe)
+
+running 9 tests
+test recovery::journal_load_rejects_missing_corrupt_and_path_escaping_records ... ok
+test recovery::resume_preserves_concurrently_edited_target_and_omitted_db_reports_interruption ... ok
+test recovery::rollback_is_refused_after_verified_completion ... ok
+test recovery::rolling_back_preserves_a_concurrently_edited_target_and_reports_a_conflict ... ok
+test recovery::rollback_resumes_cleanly_from_rolling_back_phase ... ok
+test recovery::cli_blocks_ordinary_commands_when_interrupted_and_recovers_with_rollback ... ok
+test recovery::cli_migrate_data_resume_completes_interrupted_migration_idempotently ... ok
+test recovery::rolling_back_a_partially_applied_operation_reopens_the_legacy_installation ... ok
+test recovery::resuming_twice_from_every_injected_interruption_point_produces_identical_verified_state ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 55 filtered out; finished in 10.20s
+
