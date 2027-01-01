@@ -166,9 +166,12 @@ fn check_regular_or_absent(
     }
 }
 
-/// Read an optional UTF-8 file beneath `root`, refusing links or missing
+/// Read an optional raw byte file beneath `root`, refusing links or missing
 /// intermediate directories.
-pub(crate) fn read_optional_beneath(root: &Path, path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_bytes_optional_beneath(
+    root: &Path,
+    path: &Path,
+) -> Result<Option<Vec<u8>>, String> {
     let (root_abs, file_name, ancestors) = split_target(root, path)?;
     let file_name_path = Path::new(&file_name);
     let parent = match open_parent_dir(&root_abs, &ancestors, false) {
@@ -191,10 +194,21 @@ pub(crate) fn read_optional_beneath(root: &Path, path: &Path) -> Result<Option<S
             ));
         }
     };
-    let mut text = String::new();
-    file.read_to_string(&mut text)
-        .map_err(|err| format!("cannot read '{}' as UTF-8: {err}", path.display()))?;
-    Ok(Some(text))
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|err| format!("cannot read '{}': {err}", path.display()))?;
+    Ok(Some(bytes))
+}
+
+/// Read an optional UTF-8 file beneath `root`, refusing links or missing
+/// intermediate directories.
+pub(crate) fn read_optional_beneath(root: &Path, path: &Path) -> Result<Option<String>, String> {
+    let Some(bytes) = read_bytes_optional_beneath(root, path)? else {
+        return Ok(None);
+    };
+    String::from_utf8(bytes)
+        .map(Some)
+        .map_err(|err| format!("cannot read '{}' as UTF-8: {err}", path.display()))
 }
 
 /// Atomically replace `path` beneath `root` using directory-relative
@@ -256,12 +270,18 @@ pub(crate) fn write_atomic_beneath(root: &Path, path: &Path, bytes: &[u8]) -> Re
         let _ = parent.remove_file(&tmp_path);
         return Err(format!("failed to replace '{}': {err}", path.display()));
     }
+    kalari_storage::sync_parent_dir(path).map_err(|err| {
+        format!(
+            "failed to sync parent directory of '{}': {err}",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
 /// Validate that an optional path beneath `root` has no linked components and
 /// is either a regular file or absent, without reading its contents.
-pub(super) fn validate_beneath(root: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn validate_beneath(root: &Path, path: &Path) -> Result<(), String> {
     let (root_abs, file_name, ancestors) = split_target(root, path)?;
     let file_name_path = Path::new(&file_name);
     let parent = match open_parent_dir(&root_abs, &ancestors, false) {
@@ -275,7 +295,7 @@ pub(super) fn validate_beneath(root: &Path, path: &Path) -> Result<(), String> {
 
 /// Remove a file beneath `root` using directory-relative operations. A missing
 /// file or parent directory succeeds, while links are refused.
-pub(super) fn remove_file_beneath(root: &Path, path: &Path) -> Result<(), String> {
+pub(crate) fn remove_file_beneath(root: &Path, path: &Path) -> Result<(), String> {
     let (root_abs, file_name, ancestors) = split_target(root, path)?;
     let file_name_path = Path::new(&file_name);
     let parent = match open_parent_dir(&root_abs, &ancestors, false) {
@@ -287,7 +307,15 @@ pub(super) fn remove_file_beneath(root: &Path, path: &Path) -> Result<(), String
         return Ok(());
     }
     match parent.remove_file(file_name_path) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            kalari_storage::sync_parent_dir(path).map_err(|err| {
+                format!(
+                    "failed to sync parent directory of '{}': {err}",
+                    path.display()
+                )
+            })?;
+            Ok(())
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(format!("failed to remove '{}': {err}", path.display())),
     }

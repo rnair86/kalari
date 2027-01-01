@@ -7,3 +7,4 @@ pub mod cmd_review;
 pub mod cmd_skill;
 pub mod migration;
 pub mod paths;
+pub mod recovery;

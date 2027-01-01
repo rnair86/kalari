@@ -17,7 +17,8 @@ use crate::paths::{
 use kalari_core::sha256_hex;
 use kalari_skills::store::SkillStore;
 use kalari_storage::{
-    CatalogInventory, ConfigSource, LEASE_FILE, LOCK_FILE, MigrationLease, inspect_catalog,
+    CatalogInventory, ConfigSource, LEASE_FILE, LOCK_FILE, MigrationLease, check_migration_state,
+    inspect_catalog,
 };
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -75,6 +76,81 @@ pub fn run_preview(request: &PreviewRequest<'_>, output: &mut dyn Write) -> Resu
     let plan = plan_migration(request).map_err(|err| printable(&err))?;
     report_plan(&plan, output)?;
     require_unblocked(&plan)
+}
+
+/// Resume an interrupted migration recorded in the home installation folder.
+pub fn run_resume(output: &mut dyn Write) -> Result<(), String> {
+    let destination_root = resolved_home_root().map_err(|err| printable(&err))?;
+    let outcome = crate::recovery::resume_migration(&destination_root, None)
+        .map_err(|err| printable(&err))?;
+    if outcome.already_completed {
+        say(
+            output,
+            &one_line(&format!(
+                "Migration '{}' is already completed.",
+                outcome.operation_id
+            )),
+        )
+    } else {
+        say(
+            output,
+            &one_line(&format!(
+                "Resumed migration '{}' to completion ({} published, {} updated).",
+                outcome.operation_id,
+                plural(outcome.files_applied as u64, "file"),
+                plural(outcome.targets_applied as u64, "agent target"),
+            )),
+        )
+    }
+}
+
+/// Roll back an interrupted migration recorded in the home installation folder.
+pub fn run_rollback(output: &mut dyn Write) -> Result<(), String> {
+    let destination_root = resolved_home_root().map_err(|err| printable(&err))?;
+    let outcome =
+        crate::recovery::rollback_migration(&destination_root).map_err(|err| printable(&err))?;
+    say(
+        output,
+        &one_line(&format!(
+            "Rolled back migration '{}' ({} reverted); legacy installation reopened.",
+            outcome.operation_id,
+            plural(outcome.targets_reverted as u64, "agent target"),
+        )),
+    )
+}
+
+/// Block ordinary CLI commands before dispatch when `db_path` (or the default
+/// home root, when no explicit `--db`/`KALARI_DB_PATH` override was used) has
+/// an interrupted, retired, or corrupt migration journal.
+pub fn check_interrupted_operation(db_path: &Path, explicit_override: bool) -> Result<(), String> {
+    check_migration_state(db_path).map_err(|err| printable(&err.to_string()))?;
+    if !explicit_override
+        && let Ok(home_db) = home_db_path()
+        && !locations_match(&home_db, db_path)
+    {
+        check_migration_state(&home_db).map_err(|err| printable(&err.to_string()))?;
+    }
+    Ok(())
+}
+
+/// Check the default home root for an interrupted migration before `select_db`
+/// runs when neither `--db` nor `KALARI_DB_PATH` is set.
+pub fn check_default_interrupted_operation(explicit_db: Option<&Path>) -> Result<(), String> {
+    if explicit_db.is_none()
+        && non_empty_var(DB_VAR).is_none()
+        && let Ok(home_db) = home_db_path()
+    {
+        check_migration_state(&home_db).map_err(|err| printable(&err.to_string()))?;
+    }
+    Ok(())
+}
+
+fn resolved_home_root() -> Result<PathBuf, String> {
+    let destination = home_db_path()?;
+    let root = parent_of(&destination)?;
+    resolve_location(root)
+        .map(without_verbatim_prefix)
+        .ok_or_else(|| format!("cannot resolve '{}'", root.display()))
 }
 
 /// Take exclusive use of both installations, as moving one requires, then stop.
