@@ -140,17 +140,20 @@ enum Commands {
         db: Option<PathBuf>,
     },
 
-    /// Move an earlier installation to `~/.kalari` (only preview and recovery work so far).
+    /// Move an earlier installation to `~/.kalari`.
     MigrateData {
         /// List what would move and what blocks it, without changing anything.
-        #[arg(long, conflicts_with_all = ["resume", "rollback"])]
+        #[arg(long, conflicts_with_all = ["resume", "rollback", "yes"])]
         dry_run: bool,
         /// Resume an interrupted migration from its durable journal.
-        #[arg(long, conflicts_with_all = ["dry_run", "rollback", "from"])]
+        #[arg(long, conflicts_with_all = ["dry_run", "rollback", "from", "yes"])]
         resume: bool,
         /// Roll back an interrupted migration and compensate verified edits.
-        #[arg(long, conflicts_with_all = ["dry_run", "resume", "from"])]
+        #[arg(long, conflicts_with_all = ["dry_run", "resume", "from", "yes"])]
         rollback: bool,
+        /// Apply the previewed migration without asking.
+        #[arg(long, conflicts_with_all = ["dry_run", "resume", "rollback"])]
+        yes: bool,
         /// Absolute path of the database to move (defaults to the location
         /// used by earlier releases).
         #[arg(long, value_name = "ABSOLUTE_DB")]
@@ -541,8 +544,10 @@ async fn main() -> ExitCode {
             dry_run,
             resume,
             rollback,
+            yes,
             from,
         }) => {
+            let mut input = std::io::stdin().lock();
             let mut output = std::io::stdout().lock();
             let result = if resume {
                 run_resume(&mut output)
@@ -559,7 +564,7 @@ async fn main() -> ExitCode {
                 if dry_run {
                     run_preview(&request, &mut output)
                 } else {
-                    run_migration(&request)
+                    run_migration(&request, yes, &mut input, &mut output)
                 }
             };
             if let Err(err) = result {

@@ -193,7 +193,7 @@ impl Profile {
     fn refused_to_migrate(&self) -> String {
         let before = tree(self.legacy_db().parent().unwrap());
         let project = tree(&self.root.join("project"));
-        let output = self.kalari(&["migrate-data"]);
+        let output = self.kalari(&["migrate-data", "--yes"]);
         assert!(!output.status.success(), "{output:?}");
         assert_eq!(tree(self.legacy_db().parent().unwrap()), before);
         assert_eq!(tree(&self.root.join("project")), project);
@@ -633,19 +633,122 @@ fn errors_cannot_control_the_terminal() {
 }
 
 #[test]
-fn migrating_an_idle_installation_stops_before_moving_anything() {
+fn migrating_an_idle_installation_applies_verifies_retires_and_is_idempotent() {
     let profile = Profile::with_legacy();
-    let message = profile.refused_to_migrate();
-    assert!(message.contains("--dry-run"), "{message}");
-    assert!(!message.contains("in use"), "{message}");
-    // What it leaves behind does not get in the way of a later attempt.
-    let (success, stdout, stderr) = profile.preview(&[]);
-    assert!(success, "{stdout}{stderr}");
+    install_skill(&profile);
+    let legacy_db = profile.legacy_db();
+    let new_db = profile.new_db();
+    let project = profile.root.join("project");
+
+    // Declining confirmation leaves both roots untouched.
+    let mut child = profile
+        .command(env!("CARGO_BIN_EXE_kalari"), &["migrate-data"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"n\n").unwrap();
+    let declined = child.wait_with_output().unwrap();
+    assert!(!declined.status.success(), "{declined:?}");
+    assert!(!new_db.exists());
+    assert!(
+        String::from_utf8_lossy(&declined.stderr).contains("cancelled"),
+        "{declined:?}"
+    );
+
+    // Confirming with --yes moves the installation and verifies it.
+    let applied = profile.kalari(&["migrate-data", "--yes"]);
+    let stdout = String::from_utf8_lossy(&applied.stdout);
+    let stderr = String::from_utf8_lossy(&applied.stderr);
+    assert!(applied.status.success(), "stdout={stdout}\nstderr={stderr}");
+    assert!(stdout.contains("completed"), "{stdout}");
+    assert!(new_db.is_file());
+
+    // Default history returns the migrated events before any serve pruning.
+    let history = profile.kalari(&["history"]);
+    assert!(history.status.success(), "{history:?}");
+    let history_out = String::from_utf8_lossy(&history.stdout);
+    assert!(
+        history_out.contains("TIMESTAMP") && history_out.contains("ok"),
+        "{history_out}"
+    );
+
+    // Default catalog listing via `kalari serve` serves the migrated tool.
+    let messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-11-25", "capabilities": {},
+            "clientInfo": { "name": "test", "version": "1" }
+        } }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    ];
+    let input: String = messages.iter().map(|m| format!("{m}\n")).collect();
+    let serve = profile.start(
+        &["serve", "--project", project.to_str().unwrap()],
+        &input,
+        "demo__a",
+    );
+    serve.finish();
+
+    // Default doctor reports the new home location and succeeds.
+    let doctor = profile.kalari(&["doctor", "--project", project.to_str().unwrap()]);
+    let doctor_out = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        doctor_out.contains(&new_db.to_string_lossy().into_owned()),
+        "{doctor_out}"
+    );
+
+    // Explicit stale launch against the retired legacy database is refused
+    // and clearly distinguished from a fresh database.
+    let stale = profile.kalari(&[
+        "serve",
+        "--project",
+        project.to_str().unwrap(),
+        "--db",
+        legacy_db.to_str().unwrap(),
+    ]);
+    assert!(!stale.status.success(), "{stale:?}");
+    let stale_err = String::from_utf8_lossy(&stale.stderr);
+    assert!(stale_err.contains("migrated by operation"), "{stale_err}");
+    assert!(Database::open(&legacy_db).is_err());
+
+    // A fresh database without a migration journal opens cleanly.
+    let fresh_db = profile.root.join("fresh").join("kalari.db");
+    std::fs::create_dir(fresh_db.parent().unwrap()).unwrap();
+    drop(Database::open(&fresh_db).unwrap());
+
+    // Repeated apply reports already migrated without modifying either root.
+    let legacy_before = tree(legacy_db.parent().unwrap());
+    let new_before = tree(&profile.new_root());
+    let repeat = profile.kalari(&["migrate-data", "--yes"]);
+    let repeat_out = String::from_utf8_lossy(&repeat.stdout);
+    let repeat_err = String::from_utf8_lossy(&repeat.stderr);
+    assert!(
+        repeat.status.success(),
+        "stdout={repeat_out}\nstderr={repeat_err}"
+    );
+    assert!(repeat_out.contains("Already migrated"), "{repeat_out}");
+    assert_eq!(tree(legacy_db.parent().unwrap()), legacy_before);
+    assert_eq!(tree(&profile.new_root()), new_before);
+
+    // Restore lookup works from the migrated destination.
+    let restore = profile.kalari(&[
+        "disconnect",
+        "claude-code",
+        "--restore",
+        "--project",
+        project.to_str().unwrap(),
+    ]);
+    assert!(restore.status.success(), "{restore:?}");
+    let restored_claude = std::fs::read_to_string(profile.claude_config()).unwrap();
+    assert!(restored_claude.contains("demo-server"), "{restored_claude}");
 }
 
 #[test]
 fn sessions_share_a_catalog_and_keep_a_migration_out() {
     let profile = Profile::with_legacy();
+    install_skill(&profile);
     let project = profile.root.join("project");
     let messages = [
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -672,12 +775,14 @@ fn sessions_share_a_catalog_and_keep_a_migration_out() {
         assert!(previewed, "{stderr}");
         session.finish();
     }
-    assert!(!profile.refused_to_migrate().contains("in use"));
+    let output = profile.kalari(&["migrate-data", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]
 fn a_command_waiting_for_an_answer_keeps_a_migration_out() {
     let profile = Profile::with_legacy();
+    install_skill(&profile);
     let other = profile.root.join("other");
     std::fs::create_dir(&other).unwrap();
     for (args, prompt) in [
@@ -692,7 +797,8 @@ fn a_command_waiting_for_an_answer_keeps_a_migration_out() {
         assert!(message.contains("in use"), "{args:?}: {message}");
         waiting.finish();
     }
-    assert!(!profile.refused_to_migrate().contains("in use"));
+    let output = profile.kalari(&["migrate-data", "--yes"]);
+    assert!(output.status.success(), "{output:?}");
 }
 
 #[test]

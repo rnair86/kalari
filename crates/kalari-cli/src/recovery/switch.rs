@@ -412,6 +412,48 @@ fn verify_switched_state(
             ));
         }
     }
+    verify_config_and_backups(destination_root)?;
+    Ok(())
+}
+
+fn verify_config_and_backups(destination_root: &Path) -> Result<(), String> {
+    let config_path = destination_root.join("config.toml");
+    validate_beneath(destination_root, &config_path)?;
+    if config_path.exists() && kalari_storage::ConfigSource::open(&config_path).is_err() {
+        return Err(format!(
+            "verification failed: '{}' is not a valid Kalari config",
+            config_path.display()
+        ));
+    }
+    let sidecar_path = crate::adapters::sidecar_path(destination_root);
+    if let Some(raw) = read_optional_beneath(destination_root, &sidecar_path)? {
+        let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+            format!(
+                "verification failed: '{}' is not valid JSON",
+                sidecar_path.display()
+            )
+        })?;
+        if let Some(entries) = doc.get("entries").and_then(|v| v.as_array()) {
+            for entry in entries {
+                if let Some(backup) = entry.get("backup_path").and_then(|v| v.as_str()) {
+                    let backup_path = Path::new(backup);
+                    validate_beneath(destination_root, backup_path).map_err(|_| {
+                        format!(
+                            "verification failed: backup '{}' is outside '{}'",
+                            backup_path.display(),
+                            destination_root.display()
+                        )
+                    })?;
+                    if !backup_path.is_file() {
+                        return Err(format!(
+                            "verification failed: backup '{}' is missing",
+                            backup_path.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -445,4 +487,12 @@ fn verify_completed_state(
         }
     }
     Ok(())
+}
+
+/// Read-only verification that a completed migration's destination catalog,
+/// companions, skills, config, and sidecar backups remain intact.
+pub fn verify_completed_migration(journal: &MigrationJournal) -> Result<(), String> {
+    let destination_root = parent_of(&journal.destination_db)?;
+    verify_completed_state(journal, destination_root)?;
+    verify_config_and_backups(destination_root)
 }

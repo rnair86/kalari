@@ -124,10 +124,10 @@ in this one. If Kalari cannot choose, `doctor` fails, explains why, and runs no
 further checks. To use a database you know, pass `--db <path>` or set
 `KALARI_DB_PATH`. `doctor` only reads; it never moves or repairs data.
 
-### Previewing a move to `~/.kalari`
+### Moving an earlier installation to `~/.kalari`
 
-Installations made by earlier releases stay where they are. To see what moving
-one would involve:
+Installations made by earlier releases stay where they are until you move them.
+Preview what moving one would involve first:
 
 ```powershell
 kalari migrate-data --dry-run
@@ -139,16 +139,45 @@ something blocks the move. It never writes a file, starts a server, or reads the
 keychain. Pass `--from <absolute-db>` if the installation is not in the location
 used by earlier releases.
 
-Moving the data is not available yet. Without `--dry-run` the command only checks
-that it could start: it asks for exclusive use of both folders, then stops. It is
-refused while an agent session, or a Kalari command that opens or changes the
-installation, is using either folder, and those are refused while a move is
-running. `kalari doctor` and the preview only read, so neither side blocks them.
-Kalari tracks this with a `kalari.lease` file beside the database, which holds no
-data.
+To apply the move once no blockers remain and all Kalari sessions are stopped:
 
-Releases without `kalari.lease` do not take part. Stop every agent session that
-was started by an older Kalari before moving an installation.
+```powershell
+kalari migrate-data
+```
+
+Kalari prints the plan and asks for confirmation before touching anything (pass
+`--yes` to skip the prompt). While moving, it holds exclusive `kalari.lease`
+locks on both folders, stages and verifies the catalog, config, backups, and
+skills, updates managed agent entries, verifies the result, and records a
+matching completion marker in both roots.
+
+After completion:
+
+- Running `kalari migrate-data` again reports that the installation is already
+  migrated without modifying either root.
+- The old installation is kept in place but retired; passing its path with `--db`
+  or `KALARI_DB_PATH` is refused so stale sessions cannot write to it.
+- `--dry-run`, `--yes`, `--resume`, and `--rollback` are mutually exclusive.
+
+If a move is interrupted or fails verification, ordinary commands remain blocked
+on both roots until recovery finishes:
+
+```powershell
+# Finish the interrupted move from its journal
+kalari migrate-data --resume
+
+# Or undo verified edits and reopen the legacy installation
+kalari migrate-data --rollback
+```
+
+Both recovery commands refuse missing, conflicting, or corrupt
+`migration-journal.json` records, and `--rollback` refuses to undo a completed
+migration or overwrite concurrently edited files. If a file was edited while a
+move was interrupted, preserve your changes, resolve the conflict reported in
+the error message, and rerun `--resume` or `--rollback`.
+
+Releases without `kalari.lease` do not take part in locking. Stop every agent
+session started by an older Kalari before moving an installation.
 
 ### Restoring an agent config
 

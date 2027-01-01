@@ -13,7 +13,7 @@ pub use journal::{
     TargetStep, load_journal, prepare_journal,
 };
 pub use rollback::rollback_migration;
-pub use switch::{FaultPoint, execute_switch, resume_migration};
+pub use switch::{FaultPoint, execute_switch, resume_migration, verify_completed_migration};
 
 /// Summary of a completed resume or rollback recovery operation.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -17,10 +17,10 @@ use crate::paths::{
 use kalari_core::sha256_hex;
 use kalari_skills::store::SkillStore;
 use kalari_storage::{
-    CatalogInventory, ConfigSource, LEASE_FILE, LOCK_FILE, MigrationLease, check_migration_state,
-    inspect_catalog,
+    CatalogInventory, ConfigSource, LEASE_FILE, LOCK_FILE, MIGRATION_JOURNAL_FILE, MigrationLease,
+    check_migration_state, inspect_catalog, stage_catalog,
 };
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::{Component, Path, PathBuf};
 
 const DB_VAR: &str = "KALARI_DB_PATH";
@@ -153,14 +153,134 @@ fn resolved_home_root() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("cannot resolve '{}'", root.display()))
 }
 
-/// Take exclusive use of both installations, as moving one requires, then stop.
-pub fn run_migration(request: &PreviewRequest<'_>) -> Result<(), String> {
+/// Check if `home_db` already has a migration journal. Returns `Ok(true)` and
+/// reports already migrated without touching either root when completed for the
+/// requested source. Returns `Err` when interrupted, corrupt, or from another source.
+fn check_existing_migration(
+    request: &PreviewRequest<'_>,
+    output: &mut dyn Write,
+) -> Result<bool, String> {
+    let Ok(destination) = home_db_path() else {
+        return Ok(false);
+    };
+    let root = parent_of(&destination)?;
+    let Ok(Some(resolved_root)) =
+        entry_metadata(root).map(|m| m.and_then(|_| resolve_location(root)))
+    else {
+        return Ok(false);
+    };
+    let resolved_root = without_verbatim_prefix(resolved_root);
+    if !resolved_root.join(MIGRATION_JOURNAL_FILE).exists()
+        && std::fs::symlink_metadata(resolved_root.join(MIGRATION_JOURNAL_FILE)).is_err()
+    {
+        return Ok(false);
+    }
+    let journal = crate::recovery::load_journal(&resolved_root)?;
+    if journal.phase != crate::recovery::MigrationPhase::Completed {
+        check_migration_state(&resolved_root.join("kalari.db")).map_err(|err| err.to_string())?;
+        return Err(format!(
+            "migration '{}' is in phase '{:?}'; run 'kalari migrate-data --resume' or 'kalari migrate-data --rollback'",
+            journal.operation_id, journal.phase
+        ));
+    }
+    if let Some(from) = request.from.as_deref() {
+        if !locations_match(&journal.source_db, from) {
+            return Err(format!(
+                "destination '{}' was already migrated from '{}' (operation '{}'), not '{}'",
+                journal.destination_db.display(),
+                journal.source_db.display(),
+                journal.operation_id,
+                from.display()
+            ));
+        }
+    } else if let Ok(legacy) = legacy_db_path()
+        && !locations_match(&journal.source_db, &legacy)
+    {
+        return Err(format!(
+            "destination '{}' was already migrated from '{}' (operation '{}')",
+            journal.destination_db.display(),
+            journal.source_db.display(),
+            journal.operation_id
+        ));
+    }
+    crate::recovery::verify_completed_migration(&journal)?;
+    say(
+        output,
+        &one_line(&format!(
+            "Already migrated by operation '{}'. Nothing was changed.",
+            journal.operation_id
+        )),
+    )?;
+    Ok(true)
+}
+
+fn new_operation_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("op-{nanos}-{}", std::process::id())
+}
+
+/// Preview, confirm, stage, journal, verify, and activate an offline migration.
+pub fn run_migration(
+    request: &PreviewRequest<'_>,
+    assume_yes: bool,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    if check_existing_migration(request, output).map_err(|err| printable(&err))? {
+        return Ok(());
+    }
     let plan = plan_migration(request).map_err(|err| printable(&err))?;
+    report_plan(&plan, output)?;
     require_unblocked(&plan).map_err(|err| format!("{err}; pass --dry-run to list them"))?;
-    create_parent_dir(plan.destination.clone())
-        .and_then(|_| lock_plan(request, &plan))
+    crate::cmd_add::confirm("Apply this migration?", assume_yes, input, output)
         .map_err(|err| printable(&err))?;
-    Err("this release cannot move data yet, and nothing was moved; pass --dry-run to preview the move".to_string())
+    create_parent_dir(plan.destination.clone()).map_err(|err| printable(&err))?;
+    let lease = lock_plan(request, &plan).map_err(|err| printable(&err))?;
+
+    let operation_id = new_operation_id();
+    let staged_db = stage_catalog(&lease, &plan.source, &plan.destination, &operation_id)
+        .map_err(|err| printable(&err.to_string()))?;
+    let staged_root = parent_of(&staged_db)?.to_path_buf();
+
+    let prepared = (|| -> Result<crate::recovery::MigrationJournal, String> {
+        stage_companions(&lease, &plan, &staged_root)?;
+        let rebind = prepare_rebind(&lease, &plan)?;
+        crate::recovery::prepare_journal(&lease, &plan, &rebind, &staged_root, &operation_id)
+    })();
+    let mut journal = match prepared {
+        Ok(journal) => journal,
+        Err(err) => {
+            if !parent_of(&plan.destination)?
+                .join(MIGRATION_JOURNAL_FILE)
+                .exists()
+            {
+                let _ = remove_staged(&staged_root);
+            }
+            return Err(printable(&err));
+        }
+    };
+
+    let outcome = crate::recovery::execute_switch(&lease, &mut journal, None)
+        .map_err(|err| printable(&err))?;
+    say(
+        output,
+        &one_line(&format!(
+            "Migration '{}' completed ({} published, {} updated).",
+            outcome.operation_id,
+            plural(outcome.files_applied as u64, "file"),
+            plural(outcome.targets_applied as u64, "agent target"),
+        )),
+    )?;
+    say(
+        output,
+        &one_line(&format!(
+            "Legacy installation at '{}' is retired.",
+            plan.source.display()
+        )),
+    )
 }
 
 /// Lock both folders of `plan`, then check that it still describes them. The

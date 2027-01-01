@@ -517,3 +517,61 @@ fn rollback_resumes_cleanly_from_rolling_back_phase() {
     );
     drop(Database::open(profile.legacy_db()).unwrap());
 }
+
+#[test]
+fn failed_verification_blocks_ordinary_opens_until_safe_recovery() {
+    let profile = Profile::with_legacy();
+    let (_plan, mut journal) = prepare_fixture(&profile, "op-verify-fail");
+
+    // Corrupt a staged target's after_revision expectation in the journal so
+    // switching succeeds on disk, then verification fails in `Verifying` phase.
+    // Even simpler: replace destination config.toml with invalid TOML and
+    // pause at BeforeVerify, then resume to hit verify_switched_state.
+    {
+        let lease = lock_both(&profile);
+        execute_switch(&lease, &mut journal, Some(&FaultPoint::BeforeVerify)).unwrap_err();
+    }
+
+    let config_path = profile.new_root().join("config.toml");
+    let valid_config = std::fs::read(&config_path).unwrap();
+    std::fs::write(&config_path, "invalid = [toml\n").unwrap();
+
+    // Update the journal's expected revision for config.toml so the failure
+    // specifically exercises config validation during verification rather than
+    // the file SHA check.
+    let bad_rev = sha256_hex(b"invalid = [toml\n");
+    edit_json(&profile.new_root().join(MIGRATION_JOURNAL_FILE), |doc| {
+        for file in doc["files"].as_array_mut().unwrap() {
+            if file["relative_path"] == "config.toml" {
+                file["expected_revision"] = json!(bad_rev);
+            }
+        }
+    });
+
+    let err = resume_migration(&profile.new_root(), None).unwrap_err();
+    assert!(
+        err.contains("verification failed") && err.contains("config.toml"),
+        "{err}"
+    );
+    let journal_after = load_journal(&profile.new_root()).unwrap();
+    assert_eq!(journal_after.phase, MigrationPhase::Verifying);
+
+    // Ordinary opens remain blocked on both roots until safe recovery.
+    assert!(Database::open(profile.legacy_db()).is_err());
+    assert!(Database::open(profile.new_db()).is_err());
+
+    // Restore valid config and its matching journal revision, then resume.
+    std::fs::write(&config_path, &valid_config).unwrap();
+    let good_rev = sha256_hex(&valid_config);
+    edit_json(&profile.new_root().join(MIGRATION_JOURNAL_FILE), |doc| {
+        for file in doc["files"].as_array_mut().unwrap() {
+            if file["relative_path"] == "config.toml" {
+                file["expected_revision"] = json!(good_rev);
+            }
+        }
+    });
+    let outcome = resume_migration(&profile.new_root(), None).unwrap();
+    assert_eq!(outcome.phase, MigrationPhase::Completed);
+    drop(Database::open(profile.new_db()).unwrap());
+    assert!(Database::open(profile.legacy_db()).is_err());
+}
