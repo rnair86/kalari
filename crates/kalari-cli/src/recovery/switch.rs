@@ -151,18 +151,18 @@ pub fn execute_switch(
     })
 }
 
-/// Load the journal in `destination_root`, acquire leases if needed, and
-/// idempotently resume the interrupted migration to verified completion.
+/// Load the journal in `destination_root`, acquire leases, reload under lock,
+/// and idempotently resume the interrupted migration to verified completion.
 pub fn resume_migration(
     destination_root: &Path,
     fault: Option<&FaultPoint>,
 ) -> Result<RecoveryOutcome, String> {
-    let mut journal = load_journal(destination_root)?;
-    if journal.phase == MigrationPhase::Completed {
-        verify_completed_state(&journal, destination_root)?;
-        reconcile_completed_source_marker(&journal)?;
+    let initial = load_journal(destination_root)?;
+    if initial.phase == MigrationPhase::Completed {
+        verify_completed_state(&initial, destination_root)?;
+        reconcile_completed_source_marker(&initial)?;
         return Ok(RecoveryOutcome {
-            operation_id: journal.operation_id,
+            operation_id: initial.operation_id,
             phase: MigrationPhase::Completed,
             already_completed: true,
             files_applied: 0,
@@ -170,14 +170,9 @@ pub fn resume_migration(
             targets_reverted: 0,
         });
     }
-    if journal.phase == MigrationPhase::RollingBack {
-        return Err(format!(
-            "migration '{}' is rolling back; run 'kalari migrate-data --rollback' to finish compensation",
-            journal.operation_id
-        ));
-    }
-    let lease = MigrationLease::acquire(&journal.source_db, &journal.destination_db)
+    let lease = MigrationLease::acquire(&initial.source_db, &initial.destination_db)
         .map_err(|err| err.to_string())?;
+    let mut journal = load_journal(destination_root)?;
     execute_switch(&lease, &mut journal, fault)
 }
 
@@ -274,7 +269,9 @@ fn reconcile_and_publish_file(
                     dest_path.display()
                 ));
             }
-            let _ = sync_parent_dir(&dest_path);
+            sync_parent_dir(&dest_path).map_err(|err| {
+                format!("failed to sync parent of '{}': {err}", dest_path.display())
+            })?;
             let _ = remove_dir_beneath(destination_root, &tmp_parent);
 
             SkillStore::new(dest_skills).verify(digest).map_err(|err| {
@@ -296,7 +293,8 @@ fn copy_package_dir(
         reject_link_chain(destination_root, dest_pkg)?;
         std::fs::create_dir_all(dest_pkg)
             .map_err(|err| format!("cannot create '{}': {err}", dest_pkg.display()))?;
-        let _ = sync_parent_dir(dest_pkg);
+        sync_parent_dir(dest_pkg)
+            .map_err(|err| format!("cannot sync parent of '{}': {err}", dest_pkg.display()))?;
         return Ok(());
     }
     for (relative, bytes) in files {

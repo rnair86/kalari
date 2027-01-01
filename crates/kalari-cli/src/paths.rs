@@ -88,15 +88,23 @@ fn select_without_flag() -> Result<DbSelection, String> {
 fn select_installation() -> Result<DbSelection, String> {
     let home_db = home_db_path()?;
     let legacy_db = legacy_db_path()?;
-    match (
-        has_installation(state_dir_for(&home_db))?,
-        has_installation(state_dir_for(&legacy_db))?,
-    ) {
-        (true, true) => Err(format!(
-            "both '{}' and '{}' exist",
-            home_db.display(),
-            legacy_db.display()
-        )),
+    let home_root = state_dir_for(&home_db);
+    let legacy_root = state_dir_for(&legacy_db);
+    match (has_installation(home_root)?, has_installation(legacy_root)?) {
+        (true, true) => {
+            if is_completed_migration_pair(legacy_root, home_root) {
+                Ok(DbSelection {
+                    path: home_db,
+                    origin: DbOrigin::Home,
+                })
+            } else {
+                Err(format!(
+                    "both '{}' and '{}' exist",
+                    home_db.display(),
+                    legacy_db.display()
+                ))
+            }
+        }
         (false, true) => Ok(DbSelection {
             path: legacy_db,
             origin: DbOrigin::Legacy,
@@ -106,6 +114,33 @@ fn select_installation() -> Result<DbSelection, String> {
             origin: DbOrigin::Home,
         }),
     }
+}
+
+/// Return true when `legacy_root` has a completed source migration marker
+/// matching `home_root`'s completed destination journal.
+fn is_completed_migration_pair(legacy_root: &Path, home_root: &Path) -> bool {
+    let Ok(src_raw) =
+        std::fs::read_to_string(legacy_root.join(kalari_storage::MIGRATION_JOURNAL_FILE))
+    else {
+        return false;
+    };
+    let Ok(dst_raw) =
+        std::fs::read_to_string(home_root.join(kalari_storage::MIGRATION_JOURNAL_FILE))
+    else {
+        return false;
+    };
+    let (Ok(src), Ok(dst)) = (
+        serde_json::from_str::<serde_json::Value>(&src_raw),
+        serde_json::from_str::<serde_json::Value>(&dst_raw),
+    ) else {
+        return false;
+    };
+    src.get("role").and_then(|v| v.as_str()) == Some("source")
+        && src.get("phase").and_then(|v| v.as_str()) == Some("completed")
+        && dst.get("role").and_then(|v| v.as_str()) == Some("destination")
+        && dst.get("phase").and_then(|v| v.as_str()) == Some("completed")
+        && src.get("operation_id").is_some()
+        && src.get("operation_id") == dst.get("operation_id")
 }
 
 /// Database of a new installation.

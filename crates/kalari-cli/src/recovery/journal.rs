@@ -271,7 +271,13 @@ pub fn prepare_journal(
         targets,
     };
     validate_journal(&journal, destination_root)?;
-    persist_markers(&journal)?;
+    if let Err(err) = persist_markers(&journal) {
+        let _ = crate::adapters::safe_fs::remove_file_beneath(
+            source_root,
+            &source_root.join(MIGRATION_JOURNAL_FILE),
+        );
+        return Err(err);
+    }
     Ok(journal)
 }
 
@@ -294,24 +300,34 @@ pub fn load_journal(destination_root: &Path) -> Result<MigrationJournal, String>
 
     let source_root = parent_of(&journal.source_db)?;
     let source_marker_path = source_root.join(MIGRATION_JOURNAL_FILE);
-    if let Some(marker_raw) = read_optional_beneath(source_root, &source_marker_path)? {
-        let marker: SourceMarker = serde_json::from_str(&marker_raw).map_err(|_| {
-            format!(
-                "corrupt recovery record '{}': invalid JSON",
-                source_marker_path.display()
-            )
-        })?;
-        if marker.version != MIGRATION_JOURNAL_VERSION
-            || marker.role != JournalRole::Source
-            || marker.operation_id != journal.operation_id
-            || !locations_match(&marker.journal_path, &journal_path)
-        {
+    match read_optional_beneath(source_root, &source_marker_path)? {
+        Some(marker_raw) => {
+            let marker: SourceMarker = serde_json::from_str(&marker_raw).map_err(|_| {
+                format!(
+                    "corrupt recovery record '{}': invalid JSON",
+                    source_marker_path.display()
+                )
+            })?;
+            if marker.version != MIGRATION_JOURNAL_VERSION
+                || marker.role != JournalRole::Source
+                || marker.operation_id != journal.operation_id
+                || !locations_match(&marker.journal_path, &journal_path)
+            {
+                return Err(format!(
+                    "recovery conflict: source marker '{}' does not match operation '{}'",
+                    source_marker_path.display(),
+                    journal.operation_id
+                ));
+            }
+        }
+        None if journal.phase != MigrationPhase::RollingBack => {
             return Err(format!(
-                "recovery conflict: source marker '{}' does not match operation '{}'",
+                "missing source recovery marker '{}' for operation '{}'",
                 source_marker_path.display(),
                 journal.operation_id
             ));
         }
+        None => {}
     }
 
     Ok(journal)
@@ -438,6 +454,46 @@ pub(super) fn validate_journal(
             return Err("corrupt recovery record: target has no edits".to_string());
         }
         let _ = target.to_patch()?;
+        let rel_target = target
+            .path
+            .strip_prefix(&target.project_root)
+            .map_err(|_| {
+                format!(
+                    "corrupt recovery record: target '{}' escapes project root",
+                    target.path.display()
+                )
+            })?;
+        for edit in &target.edits {
+            let valid_target = match edit.agent.as_str() {
+                "claude-code" => rel_target == Path::new(".mcp.json"),
+                "opencode" => {
+                    rel_target == Path::new("opencode.json")
+                        || rel_target == Path::new("opencode.jsonc")
+                }
+                _ => false,
+            };
+            if !valid_target {
+                return Err(format!(
+                    "corrupt recovery record: unsupported target '{}' for agent '{}'",
+                    target.path.display(),
+                    edit.agent
+                ));
+            }
+            let before_path: String = serde_json::from_str(&edit.before).map_err(|_| {
+                "corrupt recovery record: edit 'before' is not a JSON string".to_string()
+            })?;
+            let after_path: String = serde_json::from_str(&edit.after).map_err(|_| {
+                "corrupt recovery record: edit 'after' is not a JSON string".to_string()
+            })?;
+            if !locations_match(Path::new(&before_path), &journal.source_db)
+                || !locations_match(Path::new(&after_path), &journal.destination_db)
+            {
+                return Err(
+                    "corrupt recovery record: target edit does not match migration databases"
+                        .to_string(),
+                );
+            }
+        }
     }
     Ok(())
 }
@@ -593,7 +649,8 @@ pub(super) fn remove_dir_beneath(root: &Path, dir: &Path) -> Result<(), String> 
         Ok(_) => {
             std::fs::remove_dir_all(dir)
                 .map_err(|err| format!("cannot remove '{}': {err}", dir.display()))?;
-            let _ = kalari_storage::sync_parent_dir(dir);
+            kalari_storage::sync_parent_dir(dir)
+                .map_err(|err| format!("cannot sync parent of '{}': {err}", dir.display()))?;
             Ok(())
         }
     }

@@ -18,6 +18,16 @@ use std::path::Path;
 /// concurrently edited targets and reopening the legacy installation only
 /// after all applied edits and destination artifacts are cleanly undone.
 pub fn rollback_migration(destination_root: &Path) -> Result<RecoveryOutcome, String> {
+    let initial = load_journal(destination_root)?;
+    if initial.phase == MigrationPhase::Completed {
+        return Err(format!(
+            "migration '{}' is already completed; rollback is refused to avoid discarding newer data",
+            initial.operation_id
+        ));
+    }
+
+    let _lease = MigrationLease::acquire(&initial.source_db, &initial.destination_db)
+        .map_err(|err| err.to_string())?;
     let mut journal = load_journal(destination_root)?;
     if journal.phase == MigrationPhase::Completed {
         return Err(format!(
@@ -25,9 +35,6 @@ pub fn rollback_migration(destination_root: &Path) -> Result<RecoveryOutcome, St
             journal.operation_id
         ));
     }
-
-    let _lease = MigrationLease::acquire(&journal.source_db, &journal.destination_db)
-        .map_err(|err| err.to_string())?;
     let source_root = parent_of(&journal.source_db)?.to_path_buf();
 
     journal.phase = MigrationPhase::RollingBack;
@@ -64,7 +71,11 @@ pub fn rollback_migration(destination_root: &Path) -> Result<RecoveryOutcome, St
     remove_dir_beneath(destination_root, &tmp_skills)?;
 
     for index in (0..journal.files.len()).rev() {
-        match reconcile_and_remove_file(destination_root, &journal.files[index]) {
+        match reconcile_and_remove_file(
+            &journal.operation_id,
+            destination_root,
+            &journal.files[index],
+        ) {
             Ok(()) => {
                 journal.files[index].status = StepStatus::Reverted;
                 persist_markers(&journal)?;
@@ -130,7 +141,11 @@ fn reconcile_and_revert_target(target: &TargetStep) -> Result<bool, String> {
     Ok(true)
 }
 
-fn reconcile_and_remove_file(destination_root: &Path, step: &FileStep) -> Result<(), String> {
+fn reconcile_and_remove_file(
+    operation_id: &str,
+    destination_root: &Path,
+    step: &FileStep,
+) -> Result<(), String> {
     let dest_path = destination_root.join(&step.relative_path);
     match &step.kind {
         FileStepKind::Database | FileStepKind::Companion | FileStepKind::Sidecar => {
@@ -168,13 +183,27 @@ fn reconcile_and_remove_file(destination_root: &Path, step: &FileStep) -> Result
                 ));
             }
             let dest_skills = skills_root_for(destination_root, &step.relative_path)?;
-            SkillStore::new(dest_skills).verify(digest).map_err(|err| {
-                format!(
-                    "'{}' was modified concurrently (preserved): {err}",
-                    dest_path.display()
-                )
+            SkillStore::new(dest_skills.clone())
+                .verify(digest)
+                .map_err(|err| {
+                    format!(
+                        "'{}' was modified concurrently (preserved): {err}",
+                        dest_path.display()
+                    )
+                })?;
+            // Atomically move the verified package into an operation-owned cleanup directory
+            // before deleting, so a mid-delete crash never leaves a partial package at `dest_path`.
+            let tmp_parent = dest_skills.join(format!(".tmp-{operation_id}"));
+            remove_dir_beneath(destination_root, &tmp_parent)?;
+            std::fs::create_dir_all(&tmp_parent)
+                .map_err(|err| format!("cannot create '{}': {err}", tmp_parent.display()))?;
+            let tmp_pkg = tmp_parent.join(digest);
+            std::fs::rename(&dest_path, &tmp_pkg).map_err(|err| {
+                format!("cannot stage '{}' for cleanup: {err}", dest_path.display())
             })?;
-            remove_dir_beneath(destination_root, &dest_path)
+            kalari_storage::sync_parent_dir(&dest_path)
+                .map_err(|err| format!("cannot sync parent of '{}': {err}", dest_path.display()))?;
+            remove_dir_beneath(destination_root, &tmp_parent)
         }
     }
 }

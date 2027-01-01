@@ -97,6 +97,17 @@ pub fn check_migration_state(db_path: &Path) -> Result<()> {
     match phase {
         "completed" => {
             if role == "destination" {
+                let has_valid_fields = obj.get("source_db").and_then(|v| v.as_str()).is_some()
+                    && obj.get("destination_db").and_then(|v| v.as_str()).is_some()
+                    && obj.get("staged_root").and_then(|v| v.as_str()).is_some()
+                    && obj
+                        .get("files")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|files| !files.is_empty())
+                    && obj.get("targets").and_then(|v| v.as_array()).is_some();
+                if !has_valid_fields {
+                    return Err(corrupt("incomplete destination journal"));
+                }
                 Ok(())
             } else {
                 Err(KalariError::Storage(format!(
@@ -381,7 +392,7 @@ pub fn write_atomic(target: impl AsRef<Path>, bytes: &[u8]) -> Result<()> {
         return Err(err.into());
     }
 
-    let _ = sync_parent_dir(target);
+    sync_parent_dir(target)?;
 
     Ok(())
 }
@@ -587,13 +598,21 @@ mod tests {
             assert!(!err.contains("--resume"), "{err}");
         }
 
-        // Completed destination -> allowed.
+        // Completed destination -> allowed only when required journal fields are present.
+        fs::write(
+            &journal,
+            r#"{"version":1,"operation_id":"op-123","role":"destination","phase":"completed","source_db":"/a/kalari.db","destination_db":"/b/kalari.db","staged_root":"/b/.staging-op-123","files":[{"relative_path":"kalari.db","kind":"database"}],"targets":[]}"#,
+        )
+        .unwrap();
+        check_migration_state(&db).unwrap();
+
+        // Truncated completed destination missing required fields -> blocked.
         fs::write(
             &journal,
             r#"{"version":1,"operation_id":"op-123","role":"destination","phase":"completed"}"#,
         )
         .unwrap();
-        check_migration_state(&db).unwrap();
+        assert!(check_migration_state(&db).is_err());
 
         // Completed source -> blocked as retired/stale.
         fs::write(

@@ -202,6 +202,7 @@ fn journal_load_rejects_missing_corrupt_and_path_escaping_records() {
     let profile = Profile::with_legacy();
     let (_plan, _journal) = prepare_fixture(&profile, "op-bad");
     let journal_path = profile.new_root().join(MIGRATION_JOURNAL_FILE);
+    let valid = std::fs::read(&journal_path).unwrap();
 
     // Non-skills/<digest> SkillPackage relative_path is rejected.
     edit_json(&journal_path, |doc| {
@@ -213,13 +214,33 @@ fn journal_load_rejects_missing_corrupt_and_path_escaping_records() {
             }
         }
     });
-    assert!(load_journal(&profile.new_root()).is_err());
+    assert!(
+        load_journal(&profile.new_root())
+            .unwrap_err()
+            .contains("skill package path")
+    );
 
-    // Path escape in file relative_path.
+    // Path escape in file relative_path (restoring valid journal first).
+    std::fs::write(&journal_path, &valid).unwrap();
     edit_json(&journal_path, |doc| {
         doc["files"][0]["relative_path"] = json!("../escape.db");
     });
-    assert!(load_journal(&profile.new_root()).is_err());
+    assert!(
+        load_journal(&profile.new_root())
+            .unwrap_err()
+            .contains("escapes")
+    );
+
+    // Unsupported target filename is rejected.
+    std::fs::write(&journal_path, &valid).unwrap();
+    edit_json(&journal_path, |doc| {
+        doc["targets"][0]["path"] = json!(profile.root.join("project").join("arbitrary.json"));
+    });
+    assert!(
+        load_journal(&profile.new_root())
+            .unwrap_err()
+            .contains("unsupported target")
+    );
 
     // Corrupt JSON.
     std::fs::write(&journal_path, "{broken").unwrap();
@@ -425,9 +446,15 @@ fn cli_migrate_data_resume_completes_interrupted_migration_idempotently() {
         String::from_utf8_lossy(&second.stderr)
     );
 
-    // Destination opens cleanly via CLI; retired legacy is refused.
+    // Destination opens cleanly via CLI (both with --db and default selection); retired legacy is refused.
     let new_db = profile.new_db().to_string_lossy().into_owned();
     let legacy_db = profile.legacy_db().to_string_lossy().into_owned();
+    let hist_default = profile.kalari(&["history"]);
+    assert!(
+        hist_default.status.success(),
+        "default history without --db failed after resume: {}",
+        String::from_utf8_lossy(&hist_default.stderr)
+    );
     let hist_new = profile.kalari(&["history", "--db", &new_db]);
     assert!(
         hist_new.status.success(),

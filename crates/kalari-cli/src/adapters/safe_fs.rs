@@ -270,7 +270,12 @@ pub(crate) fn write_atomic_beneath(root: &Path, path: &Path, bytes: &[u8]) -> Re
         let _ = parent.remove_file(&tmp_path);
         return Err(format!("failed to replace '{}': {err}", path.display()));
     }
-    let _ = kalari_storage::sync_parent_dir(path);
+    kalari_storage::sync_parent_dir(path).map_err(|err| {
+        format!(
+            "failed to sync parent directory of '{}': {err}",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -303,7 +308,12 @@ pub(crate) fn remove_file_beneath(root: &Path, path: &Path) -> Result<(), String
     }
     match parent.remove_file(file_name_path) {
         Ok(()) => {
-            let _ = kalari_storage::sync_parent_dir(path);
+            kalari_storage::sync_parent_dir(path).map_err(|err| {
+                format!(
+                    "failed to sync parent directory of '{}': {err}",
+                    path.display()
+                )
+            })?;
             Ok(())
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
