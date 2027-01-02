@@ -767,7 +767,61 @@ fn shared_entry_disconnect_prefers_exact_project_root_over_alias_record() {
         let output = String::from_utf8(output).unwrap();
         result.unwrap_or_else(|err| panic!("via_alias={via_alias}: {err}\n{output}"));
         assert_eq!(AdapterFixture::ClaudeCode.read_config(&project), original);
+        let remaining = read_sidecar(&state);
+        let entries = remaining["entries"].as_array().unwrap();
+        assert_eq!(entries.len(), 1, "via_alias={via_alias}: {remaining}");
+        let expected_remaining = if via_alias {
+            project.path().to_string_lossy().into_owned()
+        } else {
+            alias.to_string_lossy().into_owned()
+        };
+        assert_eq!(
+            entries[0]["project_root"], expected_remaining,
+            "via_alias={via_alias}: wrong record released: {remaining}"
+        );
     }
+}
+
+#[test]
+fn shared_entry_audit_prefers_exact_project_root_over_alias_record() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+    let store = kalari_core::InMemorySecretStore::default();
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+    let Some((alias, _holder)) = project_path_alias(&project) else {
+        return;
+    };
+
+    let mut sidecar = read_sidecar(&state);
+    let exact_record = sidecar["entries"][0].clone();
+    let mut stale_alias = exact_record.clone();
+    stale_alias["project_root"] = json!(alias.to_str().unwrap());
+    stale_alias["target_path"] = json!(alias.join(".mcp.json").to_str().unwrap());
+    stale_alias["managed_entries"]["kalari"]["args"][2] = json!("other-project");
+    stale_alias.as_object_mut().unwrap().remove("backup_path");
+    sidecar["entries"] = json!([stale_alias, exact_record]);
+    write_sidecar_json(&state, &sidecar);
+
+    let db = state.join("kalari.db");
+    let exe_path = exe();
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: None,
+        opencode_config_dir: None,
+        db_path: Some(&db),
+        exe: Some(&exe_path),
+    };
+    let report = adapter_for("claude-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    assert!(report.bypasses.is_empty(), "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
 }
 
 #[test]
