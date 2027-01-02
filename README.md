@@ -193,26 +193,31 @@ keychain as plaintext (default: no).
 ### Manual restore (if the `kalari` binary cannot run)
 
 1. Open `managed-configs.json` in the Kalari data directory and
-   find the entry for your `project_root` and agent. Note `target_path`,
+   find the entry for your `project_root` where the agent is the record's
+   `agent` or appears in its `consumers` list. Note `target_path`,
    `backup_path`, and `managed_keys`.
-2. Edit the target file directly:
+2. If `consumers` lists any agent other than the one you are disconnecting,
+   remove only that agent's name from `consumers` and stop. The shared
+   `kalari` entry and backup stay for the remaining consumers, and clients
+   that read the shared file may still see the route.
+3. Otherwise, edit the target file directly:
    - Claude Code (`.mcp.json`): remove the server named `kalari` from
      `mcpServers`.
    - OpenCode (`opencode.json` or `.opencode/opencode.jsonc`): remove the
      server named `kalari` from `mcp.servers`.
-3. Re-add your original server entries (from the scrubbed `backup_path` file
+4. Re-add your original server entries (from the scrubbed `backup_path` file
    or the entry's `scrubbed_originals`). Values replaced by
    `keychain:<server>/<VAR>` were scrubbed; re-enter those secrets manually or
    copy them from your OS keychain. Keep any hand edits you made after
    connecting.
-4. Remove that entry from `managed-configs.json`, and move or delete the
+5. Remove that entry from `managed-configs.json`, and move or delete the
    backup file after recovering what you need from it (Kalari refuses to
    overwrite an unowned backup). If `managed-configs.pending.json` exists in
    the data directory from an interrupted connect or restore, compare the
    target file against its recorded revisions and backup path, ensure the
    target has the desired contents, and delete `managed-configs.pending.json`
    so a future `kalari connect` starts clean.
-5. Validate that the edited JSON/JSONC file parses before starting the agent.
+6. Validate that the edited JSON/JSONC file parses before starting the agent.
    For Claude Code, re-approve the project servers in Claude if prompted; for
    OpenCode, check the server connection with `opencode mcp list`.
 

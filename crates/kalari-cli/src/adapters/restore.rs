@@ -5,7 +5,7 @@ use super::inventory::same_location;
 use super::safe_fs::{read_optional_beneath, remove_file_beneath, validate_beneath};
 use super::sidecar::{
     EditMode, PENDING_SIDECAR_VERSION, PendingSidecarCommit, TargetSidecarCommit, backup_path_for,
-    commit_target_and_sidecar, ensure_no_pending_commit, read_sidecar, write_sidecar,
+    commit_target_and_sidecar, ensure_no_pending_commit, read_sidecar, sidecar_path, write_sidecar,
 };
 use super::{
     ApplyFault, Format, RestoreRequest, format_for, normalize_project_root, say,
@@ -174,6 +174,9 @@ pub(crate) fn disconnect_unregistered_consumer(
     input: &mut dyn BufRead,
     output: &mut dyn Write,
 ) -> Result<(), String> {
+    if !sidecar_path(request.state_dir).exists() {
+        return Err(unknown_agent_error(agent));
+    }
     restore_impl_with_fault(None, agent, request, None, input, output)
 }
 
@@ -204,7 +207,11 @@ fn restore_impl_with_fault(
         .entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| entry.project_root == project_root_str && entry.has_consumer(consumer))
+        .filter(|(_, entry)| {
+            entry.has_consumer(consumer)
+                && (entry.project_root == project_root_str
+                    || same_location(Path::new(&entry.project_root), &project_root))
+        })
         .map(|(index, _)| index)
         .collect();
     let format = match explicit_format {
@@ -245,15 +252,15 @@ fn restore_impl_with_fault(
     };
     let index = matching[0];
     let entry = sidecar.entries[index].clone();
-    let target = PathBuf::from(&entry.target_path);
+    let record_target = PathBuf::from(&entry.target_path);
     if !format
         .project_configs(&project_root)
         .iter()
-        .any(|candidate| candidate == &target)
+        .any(|candidate| candidate == &record_target || same_location(candidate, &record_target))
     {
         return Err(format!(
             "managed-configs.json target_path '{}' is not a supported {} project config; refusing to restore",
-            target.display(),
+            record_target.display(),
             format.name()
         ));
     }
@@ -266,13 +273,22 @@ fn restore_impl_with_fault(
             "managed-configs.json section '{}' does not match {} support for '{}'; refusing to restore",
             validated.section,
             format.name(),
-            target.display()
+            record_target.display()
         ));
     }
+    let relative_target = record_target
+        .strip_prefix(Path::new(&entry.project_root))
+        .map_err(|_| {
+            format!(
+                "managed-configs.json target_path '{}' is outside the recorded project; refusing to restore",
+                record_target.display()
+            )
+        })?;
+    let target = project_root.join(relative_target);
     let mut backup_path = None;
     if let Some(recorded) = &entry.backup_path {
         let actual = PathBuf::from(recorded);
-        let expected = backup_path_for(request.state_dir, &entry.agent, &target);
+        let expected = backup_path_for(request.state_dir, &entry.agent, &record_target);
         // A migration records the resolved folder, while the default database
         // can lead to it through a link. Only the expected path is ever used.
         if !same_location(&actual, &expected) {

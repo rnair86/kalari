@@ -523,7 +523,7 @@ pub(super) fn validate_managed_record(record: &ManagedConfig) -> Result<RecordVa
         .managed_keys
         .iter()
         .any(|key| key == KALARI_SERVER_KEY)
-        || !record.managed_entries.contains_key(KALARI_SERVER_KEY)
+        || (!record.consumers.is_empty() && !record.managed_entries.contains_key(KALARI_SERVER_KEY))
     {
         return Err(format!(
             "managed-configs.json record for '{}' does not own the '{}' entry",
@@ -677,10 +677,11 @@ pub(super) fn detect_bypasses_impl(
     let project_root = normalize_project_root(context.project_root)?;
     let project_root_str = project_root.to_string_lossy().into_owned();
     let sidecar = read_sidecar(context.state_dir)?;
-    let managed = sidecar
-        .entries
-        .iter()
-        .find(|entry| entry.project_root == project_root_str && entry.has_consumer(format.name()));
+    let managed = sidecar.entries.iter().find(|entry| {
+        (entry.agent == format.name() || entry.has_consumer(format.name()))
+            && (entry.project_root == project_root_str
+                || inventory::same_location(Path::new(&entry.project_root), &project_root))
+    });
 
     let mut targets: Vec<(PathBuf, BypassScope)> = Vec::new();
     for path in format.project_configs(&project_root) {

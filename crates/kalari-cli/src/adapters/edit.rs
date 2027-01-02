@@ -268,7 +268,7 @@ fn prepare_attach(
         return Err(format!(
             "{} is already connected for '{}'; run 'kalari disconnect {} --restore' first",
             format.name(),
-            project_root.display(),
+            record.project_root,
             format.name()
         ));
     }
@@ -340,6 +340,10 @@ fn preview_attach(
             KALARI_SERVER_KEY,
             candidate.existing_consumers.join(", ")
         ),
+    )?;
+    say(
+        output,
+        "Note: this shared file may be read by other clients, and clients that read it may still see the Kalari route after one consumer disconnects.",
     )
 }
 
@@ -428,6 +432,33 @@ fn plan_edit_for(
     };
     let section = format.servers_section();
     let original_servers = original_doc.servers(section, &target)?.unwrap_or_default();
+    let kalari_entry = format.kalari_entry(request.exe, &project_root, &db_path);
+    if let Some(existing) = original_servers.get(KALARI_SERVER_KEY) {
+        let looks_like_kalari_route = super::is_kalari_entry(format, existing)
+            || format
+                .kalari_command(existing)
+                .is_some_and(|(_, args)| args.first().map(String::as_str) == Some("serve"));
+        if looks_like_kalari_route && existing != &kalari_entry {
+            let owned_here = read_sidecar(request.state_dir)?
+                .entries
+                .iter()
+                .any(|record| {
+                    inventory::same_location(Path::new(&record.target_path), &target)
+                        && record
+                            .managed_keys
+                            .iter()
+                            .any(|key| key == KALARI_SERVER_KEY)
+                });
+            if !owned_here {
+                return Err(format!(
+                    "conflict: '{}' entry '{}' in '{}' already starts a different or unrecorded Kalari route; review and remove it or run the matching 'kalari disconnect --restore' before connecting",
+                    format.name(),
+                    KALARI_SERVER_KEY,
+                    target.display()
+                ));
+            }
+        }
+    }
     let normalized_entries: BTreeMap<String, Value> = original_servers
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -460,7 +491,6 @@ fn plan_edit_for(
         scrubbed_originals.insert(key.clone(), scrubbed.value);
     }
 
-    let kalari_entry = format.kalari_entry(request.exe, &project_root, &db_path);
     let mut changed_fields = Vec::new();
     for (key, value) in &scrubbed_originals {
         if key == KALARI_SERVER_KEY {

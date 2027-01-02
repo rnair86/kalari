@@ -212,7 +212,8 @@ fn find_manual_references(
         .chain(format.global_configs(context));
     for path in configs {
         let record = records.iter().find(|record| {
-            record.has_consumer(format.name()) && Path::new(&record.target_path) == path
+            (record.agent == format.name() || record.has_consumer(format.name()))
+                && Path::new(&record.target_path) == path
         });
         let text = match read_optional(&path) {
             Ok(Some(text)) => Ok(text),
