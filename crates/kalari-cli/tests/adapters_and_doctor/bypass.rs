@@ -1,7 +1,7 @@
 //! Doctor/serve bypass audit tests.
 
 use crate::support::*;
-use kalari_cli::adapters::{BypassContext, BypassScope, adapter_for};
+use kalari_cli::adapters::{BypassContext, BypassScope, adapter_for, inspect_routes};
 use kalari_cli::cmd_doctor::{DoctorRequest, run_doctor};
 use kalari_core::{InMemorySecretStore, LockedSecretStore};
 use serde_json::{Value, json};
@@ -1061,5 +1061,122 @@ fn doctor_reports_muse_trust_unknown_without_failing_health() {
     assert!(
         report.healthy,
         "trust note must not fail doctor health: {text}"
+    );
+}
+
+/// Stage-2 CS4/ST1: after Muse (original owner) disconnects and Claude
+/// Code remains the consumer, doctor must no longer print the Muse trust
+/// note — recorded ownership (`agent`) alone is not a live connection.
+#[test]
+fn doctor_drops_muse_trust_note_after_muse_releases_shared_entry() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::MuseCode.write_no_secret_config(&project);
+    let store = InMemorySecretStore::default();
+    let (result, _) = run_connect_with_store(&project, &state, "muse-code", true, "", &store);
+    result.unwrap();
+    let (result, _) = run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap();
+    let (result, _) = run_disconnect_with(&project, &state, "muse-code", &store, "n\n");
+    result.unwrap();
+
+    let db_path = state.join("kalari.db");
+    let request = DoctorRequest {
+        project_root: project.path(),
+        db_path: &db_path,
+        home: None,
+        opencode_config_dir: None,
+        muse_config_dir: None,
+    };
+    let mut output = Vec::new();
+    run_doctor(&request, &InMemorySecretStore::default(), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        !text.contains("Muse trust: unknown"),
+        "doctor kept muse trust note after muse released: {text}"
+    );
+}
+
+/// Stage-2 CS2: one direct entry in the shared `.mcp.json` is reported
+/// once by doctor, not once per client that shares the file.
+#[test]
+fn doctor_reports_shared_direct_entry_once() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+    let (result, _) = run_connect_with(&project, &state, "claude-code", true, "");
+    result.unwrap();
+    // Hand-add a second direct entry naming the same database.
+    let target = project.path().join(".mcp.json");
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    let db_path = state.join("kalari.db");
+    config["mcpServers"]["hand"] = json!({
+        "type": "stdio",
+        "command": "direct-server",
+        "args": ["--db", db_path.to_string_lossy()]
+    });
+    std::fs::write(&target, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+
+    let request = DoctorRequest {
+        project_root: project.path(),
+        db_path: &db_path,
+        home: None,
+        opencode_config_dir: None,
+        muse_config_dir: None,
+    };
+    let mut output = Vec::new();
+    run_doctor(&request, &InMemorySecretStore::default(), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let hand_lines = text.lines().filter(|line| line.contains("'hand'")).count();
+    assert_eq!(
+        hand_lines, 1,
+        "shared direct entry reported {hand_lines} times: {text}"
+    );
+}
+
+/// Stage-2 CS3: migration inventory lists a hand-written entry in the
+/// shared `.mcp.json` once, not once per sharing client.
+#[test]
+fn inventory_reports_shared_manual_reference_once() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+    let (result, _) = run_connect_with(&project, &state, "claude-code", true, "");
+    result.unwrap();
+    let target = project.path().join(".mcp.json");
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    let db_path = state.join("kalari.db");
+    config["mcpServers"]["hand"] = json!({
+        "type": "stdio",
+        "command": "direct-server",
+        "args": ["--db", db_path.to_string_lossy()]
+    });
+    std::fs::write(&target, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+
+    let exe = exe();
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: None,
+        opencode_config_dir: None,
+        muse_config_dir: None,
+        db_path: Some(&db_path),
+        exe: Some(&exe),
+    };
+    let inventory = inspect_routes(&context, &db_path).unwrap();
+    let hand = inventory
+        .manual_references
+        .iter()
+        .filter(|reference| reference.contains("hand"))
+        .count();
+    assert_eq!(
+        hand, 1,
+        "manual reference reported {hand} times: {:?}",
+        inventory.manual_references
     );
 }

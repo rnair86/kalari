@@ -211,13 +211,40 @@ pub(crate) fn connect_note_for(agent: &str) -> Option<&'static str> {
     format_for(agent).and_then(|format| format.connect_note())
 }
 
-/// Whether `agent` owns or consumes a managed record for this project.
+/// All registered agent names, in stable audit order.
+pub(crate) fn agent_names() -> &'static [&'static str] {
+    &ADAPTER_NAMES
+}
+
+/// Whether `agent` currently consumes a managed record for this project.
+/// Consumer-only (D-031): a released original owner no longer counts,
+/// while legacy records without a consumer list still resolve to the owner.
 pub(crate) fn agent_connected_for(agent: &str, project_root: &Path, state_dir: &Path) -> bool {
     read_sidecar(state_dir).is_ok_and(|sidecar| {
-        sidecar.entries.iter().any(|entry| {
-            record_matches_agent(entry, agent)
-                && inventory::same_location(Path::new(&entry.project_root), project_root)
-        })
+        !record_indices_for_consumer(
+            &sidecar.entries,
+            agent,
+            project_root,
+            &project_root.to_string_lossy(),
+        )
+        .is_empty()
+    })
+}
+
+/// The record covering `path` for `format`, if any: same physical target
+/// and a validated section matching the format. Shared by the bypass audit
+/// and migration inventory so sibling formats (Claude Code and Muse Code
+/// on `.mcp.json`) agree on who owns a shared entry.
+pub(super) fn record_covering<'a>(
+    records: &'a [ManagedConfig],
+    format: &dyn Format,
+    path: &Path,
+) -> Option<&'a ManagedConfig> {
+    records.iter().find(|record| {
+        inventory::same_location(Path::new(&record.target_path), path)
+            && (record_matches_agent(record, format.name())
+                || validate_managed_record(record)
+                    .is_ok_and(|validation| validation.section == format.servers_section()))
     })
 }
 
@@ -322,16 +349,26 @@ pub fn opencode_config_dir_from_env(home: Option<&Path>) -> Option<PathBuf> {
 /// Warning strings for bypassing direct server entries, best-effort for serve startup.
 pub fn bypass_warnings(context: &BypassContext<'_>) -> Vec<String> {
     let mut warnings = Vec::new();
+    // Formats sharing one physical file (Claude Code and Muse Code on
+    // `.mcp.json`) report the same entry once per client; warn once.
+    let mut seen_bypasses: BTreeSet<(PathBuf, String)> = BTreeSet::new();
+    let mut seen_errors: BTreeSet<String> = BTreeSet::new();
     for adapter in all_adapters() {
         match adapter.detect_bypasses(context) {
             Ok(report) => {
                 for bypass in report.bypasses {
+                    if !seen_bypasses.insert((bypass.path.clone(), bypass.server_key.clone())) {
+                        continue;
+                    }
                     warnings.push(format!(
                         "{}; direct entries bypass Kalari's rules and history",
                         bypass.describe()
                     ));
                 }
                 for error in report.errors {
+                    if !seen_errors.insert(error.clone()) {
+                        continue;
+                    }
                     warnings.push(format!(
                         "could not check one {} config for bypasses: {error}",
                         adapter.name()
@@ -839,11 +876,7 @@ pub(super) fn detect_bypasses_impl(
             // A sibling format sharing this physical target (Claude Code
             // and Muse Code on `.mcp.json`) manages the entry once; the
             // other client's audit must not flag its owner's entry.
-            (BypassScope::Project, _) => sidecar.entries.iter().find(|record| {
-                inventory::same_location(Path::new(&record.target_path), &path)
-                    && validate_managed_record(record)
-                        .is_ok_and(|validation| validation.section == format.servers_section())
-            }),
+            (BypassScope::Project, _) => record_covering(&sidecar.entries, format, &path),
             _ => None,
         };
         for (key, value) in servers {

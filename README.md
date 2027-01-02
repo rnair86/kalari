@@ -37,7 +37,7 @@ Kalari solves these in a single small binary that runs locally and works offline
 - **Change detection and review (`kalari review`)**: Fingerprints every approved server launch command and every tool definition. If a command or tool schema changes later, Kalari holds it and blocks execution until you inspect the diff and approve or reject it.
 - **Safe process launching and limits**: Kalari never invokes a shell (`cmd.exe` or `sh`) when starting upstream servers, resolving Windows `npx` and `uvx` shims directly. It enforces startup and call timeouts, rejects oversized tool responses above 4 MiB, and cleans up child processes when a session ends.
 - **Version-pinned skills (`kalari skill` and `load_skill`)**: Installs agent skills from GitHub pinned to an exact commit, lets you review updates or roll back to earlier versions, and serves them to agents through a single built-in `load_skill` tool.
-- **Safe agent setup and restore (`kalari connect`, `kalari disconnect --restore`, `kalari doctor`)**: Connects Claude Code (`.mcp.json`) and OpenCode (`opencode.json`) project configs to Kalari with secret-scrubbed backups, warns you if any direct server entries are bypassing Kalari, and lets you cleanly restore your original setup without losing later hand edits.
+- **Safe agent setup and restore (`kalari connect`, `kalari disconnect --restore`, `kalari doctor`)**: Connects Claude Code and Muse Code (`.mcp.json`) and OpenCode (`opencode.json`) project configs to Kalari with secret-scrubbed backups, warns you if any direct server entries are bypassing Kalari, and lets you cleanly restore your original setup without losing later hand edits. Muse loads `.mcp.json` only in trusted workspaces (trust the folder in Muse; Kalari never grants trust), and Muse cannot approve `ask` tools, so Muse projects are limited to `allow` rules.
 - **Local audit history (`kalari history`)**: Records every tool call, skill load, approval decision, latency, and outcome in a local SQLite database on your machine.
 
 > **Security note:** Kalari's permission rules are a practical guardrail, not an OS security boundary. A coding agent with unrestricted shell access runs as the same user on your machine.
@@ -87,8 +87,9 @@ kalari doctor
 kalari serve --project .
 ```
 
-`kalari connect` updates `.mcp.json` for Claude Code and `opencode.json` /
-`.opencode/opencode.jsonc` for OpenCode, keeps the original server definitions
+`kalari connect` updates `.mcp.json` for Claude Code and Muse Code and
+`opencode.json` / `.opencode/opencode.jsonc` for OpenCode, keeps the original
+server definitions
 in a secret-scrubbed backup, and records the managed entry and file hash in
 `managed-configs.json` beside `kalari.db`. Plaintext secrets are never written
 to backups or `managed-configs.json`.
@@ -201,8 +202,8 @@ keychain as plaintext (default: no).
    `kalari` entry and backup stay for the remaining consumers, and clients
    that read the shared file may still see the route.
 3. Otherwise, edit the target file directly:
-   - Claude Code (`.mcp.json`): remove the server named `kalari` from
-     `mcpServers`.
+   - Claude Code and Muse Code (`.mcp.json`): remove the server named `kalari`
+     from `mcpServers`.
    - OpenCode (`opencode.json` or `.opencode/opencode.jsonc`): remove the
      server named `kalari` from `mcp.servers`.
 4. Re-add your original server entries (from the scrubbed `backup_path` file
@@ -219,7 +220,8 @@ keychain as plaintext (default: no).
    so a future `kalari connect` starts clean.
 6. Validate that the edited JSON/JSONC file parses before starting the agent.
    For Claude Code, re-approve the project servers in Claude if prompted; for
-   OpenCode, check the server connection with `opencode mcp list`.
+   Muse Code, check the server connection with `muse mcp list` in a trusted
+   workspace; for OpenCode, check the server connection with `opencode mcp list`.
 
 ## Project Structure
 

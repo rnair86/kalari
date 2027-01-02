@@ -996,15 +996,41 @@ fn muse_connect_conflicts_with_incompatible_entry_without_global_fallback() {
         !contains_settings_file(project.path()),
         "connect fell back to muse user settings"
     );
-    // `connect` has no user-settings input at all (its only target is the
-    // project file), so the would-be Muse config dir must stay untouched.
+    // Stage-2 CS5: drive the real CLI with XDG_CONFIG_HOME pointed at the
+    // would-be Muse config dir; a global fallback would create
+    // `<dir>/muse/settings.json` there. Connect must conflict instead.
+    let cli_db = state.join("kalari.db");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kalari"))
+        .args([
+            "connect",
+            "muse-code",
+            "--project",
+            project.path().to_str().unwrap(),
+            "--db",
+            cli_db.to_str().unwrap(),
+            "--yes",
+        ])
+        .env("XDG_CONFIG_HOME", muse_config.path())
+        .env("HOME", muse_config.path())
+        .env("USERPROFILE", muse_config.path())
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "CLI connect unexpectedly succeeded: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(
         !muse_config
             .path()
             .join("muse")
             .join("settings.json")
             .exists(),
-        "connect created muse user settings"
+        "connect fell back to muse user settings"
+    );
+    assert!(
+        !contains_settings_file(muse_config.path()),
+        "connect wrote a settings.json under the muse config dir"
     );
     assert!(
         !sidecar_path(&state).exists(),

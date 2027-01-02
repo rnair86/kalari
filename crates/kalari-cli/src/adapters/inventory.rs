@@ -71,6 +71,18 @@ pub fn inspect_routes(
             find_manual_references(format, context, &records, source_db, &mut inventory);
         }
     }
+    // Formats sharing one physical file (Claude Code and Muse Code on
+    // `.mcp.json`) each report its manual entries; keep one report per
+    // location+path, dropping only the leading agent name.
+    let mut seen = BTreeSet::new();
+    inventory.manual_references.retain(|reference| {
+        seen.insert(
+            reference
+                .split_once(' ')
+                .map_or(reference.as_str(), |x| x.1)
+                .to_string(),
+        )
+    });
     Ok(inventory)
 }
 
@@ -215,12 +227,7 @@ fn find_manual_references(
         // the validated section (Claude Code and Muse Code on `.mcp.json`),
         // so a managed entry is never also reported as a manual reference
         // for the sibling client.
-        let record = records.iter().find(|record| {
-            same_location(Path::new(&record.target_path), &path)
-                && (super::record_matches_agent(record, format.name())
-                    || super::validate_managed_record(record)
-                        .is_ok_and(|validation| validation.section == format.servers_section()))
-        });
+        let record = super::record_covering(records, format, &path);
         let text = match read_optional(&path) {
             Ok(Some(text)) => Ok(text),
             Ok(None) => continue,
