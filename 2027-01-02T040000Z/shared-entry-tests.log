@@ -1,0 +1,23 @@
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.79s
+     Running tests\adapters_and_doctor.rs (target\debug\build\kalari-cli/dd7260456ca188cb\out\adapters_and_doctor-dd7260456ca188cb.exe)
+
+running 16 tests
+test shared::shared_entry_audit_matches_aliased_project_root_and_target ... ok
+test shared::shared_entry_after_owner_release_remains_managed_for_inventory_and_audit ... ok
+test shared::shared_entry_attach_preserves_target_backup_and_sidecar_metadata ... ok
+test shared::shared_entry_audit_prefers_exact_project_root_over_alias_record ... ok
+test shared::shared_entry_disconnect_rejects_changed_entry_for_review ... ok
+test shared::shared_entry_records_consumers_and_legacy_restore_keeps_backup_semantics ... ok
+test shared::shared_entry_stale_consumer_is_flagged_for_review_without_release ... ok
+test shared::shared_entry_disconnect_matches_project_root_physical_spelling ... ok
+test shared::shared_entry_legacy_record_without_managed_entries_keeps_restore_semantics ... ok
+test shared::shared_entry_attach_rejects_unowned_existing_kalari_route_in_another_state_dir ... ok
+test shared::shared_entry_refuses_duplicate_live_kalari_keys ... ok
+test shared::shared_entry_disconnect_prefers_exact_project_root_over_alias_record ... ok
+test shared::shared_entry_disconnect_in_either_order_keeps_route_until_final_release ... ok
+test shared::shared_entry_unknown_ownership_is_refused_before_changes ... ok
+test shared::shared_entry_invalid_consumer_lists_are_refused_for_review ... ok
+test shared::shared_entry_attach_rejects_conflicting_executable_shape_or_database_without_rewriting ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 77 filtered out; finished in 1.23s
+

@@ -1,0 +1,8 @@
+    Finished `test` profile [optimized + debuginfo] target(s) in 0.77s
+     Running tests\migrate_data.rs (target\debug\build\kalari-cli/ff8009a35856a9ad\out\migrate_data-ff8009a35856a9ad.exe)
+
+running 1 test
+test rebind::shared_consumers_rebind_once_per_physical_target_and_survive ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 65 filtered out; finished in 0.32s
+
