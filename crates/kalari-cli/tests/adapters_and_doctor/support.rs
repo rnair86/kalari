@@ -55,28 +55,37 @@ pub(crate) fn run_connect_with_store(
     (result, String::from_utf8(output).unwrap())
 }
 
-/// The two original project-local adapters, exposed through one fixture so
-/// shared contract tests run the same checks against both.
+/// The project-local adapters, exposed through one fixture so shared
+/// contract tests run the same checks against each. Muse Code shares the
+/// Claude Code `.mcp.json` shape, so its arms mirror `ClaudeCode` except
+/// for the registered agent name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// Variant names mirror the adapter structs (`ClaudeCodeAdapter`, ...).
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum AdapterFixture {
     ClaudeCode,
+    MuseCode,
     OpenCode,
 }
 
-pub(crate) const ADAPTER_FIXTURES: [AdapterFixture; 2] =
-    [AdapterFixture::ClaudeCode, AdapterFixture::OpenCode];
+pub(crate) const ADAPTER_FIXTURES: [AdapterFixture; 3] = [
+    AdapterFixture::ClaudeCode,
+    AdapterFixture::MuseCode,
+    AdapterFixture::OpenCode,
+];
 
 impl AdapterFixture {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
+            Self::MuseCode => "muse-code",
             Self::OpenCode => "opencode",
         }
     }
 
     pub(crate) fn target_path(self, project: &TempDir) -> PathBuf {
         let name = match self {
-            Self::ClaudeCode => ".mcp.json",
+            Self::ClaudeCode | Self::MuseCode => ".mcp.json",
             Self::OpenCode => "opencode.json",
         };
         project.path().join(name)
@@ -84,21 +93,21 @@ impl AdapterFixture {
 
     pub(crate) fn servers_section(self) -> &'static str {
         match self {
-            Self::ClaudeCode => "mcpServers",
+            Self::ClaudeCode | Self::MuseCode => "mcpServers",
             Self::OpenCode => "mcp.servers",
         }
     }
 
     pub(crate) fn servers_pointer(self) -> &'static str {
         match self {
-            Self::ClaudeCode => "/mcpServers",
+            Self::ClaudeCode | Self::MuseCode => "/mcpServers",
             Self::OpenCode => "/mcp/servers",
         }
     }
 
     fn base_config(self) -> Value {
         match self {
-            Self::ClaudeCode => json!({
+            Self::ClaudeCode | Self::MuseCode => json!({
                 "mcpServers": {
                     "demo": {
                         "type": "stdio",
@@ -142,7 +151,7 @@ impl AdapterFixture {
     /// environment, so there is nothing a future scrub rule could store.
     pub(crate) fn write_no_secret_config(self, project: &TempDir) {
         let config = match self {
-            Self::ClaudeCode => json!({
+            Self::ClaudeCode | Self::MuseCode => json!({
                 "mcpServers": {
                     "demo": {
                         "type": "stdio",
@@ -183,7 +192,7 @@ impl AdapterFixture {
     /// fixture config.
     pub(crate) fn secret_pairs(self) -> Vec<(&'static str, String)> {
         match self {
-            Self::ClaudeCode => vec![
+            Self::ClaudeCode | Self::MuseCode => vec![
                 ("demo/API_KEY", CANARY_ENV.to_string()),
                 ("demo/TOKEN", format!("--token={CANARY_ARG}")),
             ],
@@ -230,7 +239,7 @@ impl AdapterFixture {
                 .collect()
         };
         match self {
-            Self::ClaudeCode => {
+            Self::ClaudeCode | Self::MuseCode => {
                 let command = entry["command"]
                     .as_str()
                     .unwrap_or_else(|| panic!("{} 'command' must be a string", self.name()))
@@ -259,7 +268,7 @@ impl AdapterFixture {
         let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
         keys.sort_unstable();
         match self {
-            Self::ClaudeCode => {
+            Self::ClaudeCode | Self::MuseCode => {
                 assert_eq!(entry["type"], "stdio", "{}", self.name());
                 assert_eq!(keys, ["args", "command", "type"], "{}", self.name());
             }
@@ -294,21 +303,23 @@ impl AdapterFixture {
 
     fn unrelated_pointer(self) -> &'static str {
         match self {
-            Self::ClaudeCode => "/otherSetting",
+            Self::ClaudeCode | Self::MuseCode => "/otherSetting",
             Self::OpenCode => "/theme",
         }
     }
 
     fn unrelated_replacement(self) -> Value {
         match self {
-            Self::ClaudeCode => json!(false),
+            Self::ClaudeCode | Self::MuseCode => json!(false),
             Self::OpenCode => json!("light"),
         }
     }
 
     pub(crate) fn assert_unrelated_original(self, config: &Value) {
         match self {
-            Self::ClaudeCode => assert_eq!(config["otherSetting"], true, "claude otherSetting"),
+            Self::ClaudeCode | Self::MuseCode => {
+                assert_eq!(config["otherSetting"], true, "{} otherSetting", self.name())
+            }
             Self::OpenCode => {
                 assert_eq!(config["$schema"], "https://opencode.ai/config.json");
                 assert_eq!(config["theme"], "dark");
@@ -318,7 +329,7 @@ impl AdapterFixture {
 
     fn manual_server(self) -> Value {
         match self {
-            Self::ClaudeCode => {
+            Self::ClaudeCode | Self::MuseCode => {
                 json!({ "type": "stdio", "command": "manual-server", "args": ["--serve"] })
             }
             Self::OpenCode => json!({ "type": "local", "command": ["manual-server", "--serve"] }),
@@ -374,7 +385,7 @@ impl AdapterFixture {
             .pointer_mut(&format!("{}/kalari", self.servers_pointer()))
             .unwrap_or_else(|| panic!("{} has no managed entry", self.name()));
         match self {
-            Self::ClaudeCode => entry["command"] = json!(command),
+            Self::ClaudeCode | Self::MuseCode => entry["command"] = json!(command),
             Self::OpenCode => entry["command"][0] = json!(command),
         }
         self.write_config(project, &config);
@@ -386,7 +397,7 @@ impl AdapterFixture {
         let expected_demo = expected.pointer_mut(&pointer).unwrap();
         if !refilled {
             match self {
-                Self::ClaudeCode => {
+                Self::ClaudeCode | Self::MuseCode => {
                     expected_demo["env"]["API_KEY"] = json!("");
                     expected_demo["args"] = json!([""]);
                 }
@@ -416,7 +427,7 @@ impl AdapterFixture {
     /// synthetic secrets.
     pub(crate) fn invalid_configs(self) -> Vec<(&'static str, String)> {
         match self {
-            Self::ClaudeCode => vec![
+            Self::ClaudeCode | Self::MuseCode => vec![
                 (
                     "invalid JSON",
                     format!(
@@ -532,6 +543,7 @@ pub(crate) fn detect_fixture(
         state_dir: state,
         home,
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: Some(&db),
         exe: Some(&exe),
     };

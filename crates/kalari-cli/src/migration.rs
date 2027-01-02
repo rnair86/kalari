@@ -30,6 +30,7 @@ pub struct PreviewRequest<'a> {
     pub from: Option<PathBuf>,
     pub home: Option<&'a Path>,
     pub opencode_config_dir: Option<&'a Path>,
+    pub muse_config_dir: Option<&'a Path>,
 }
 
 /// A file or folder beside the catalog that would move with it.
@@ -590,6 +591,7 @@ pub fn plan_migration(request: &PreviewRequest<'_>) -> Result<MigrationPlan, Str
         state_dir: source_root,
         home: request.home,
         opencode_config_dir: request.opencode_config_dir,
+        muse_config_dir: request.muse_config_dir,
         db_path: None,
         exe: None,
     };

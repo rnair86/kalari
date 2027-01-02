@@ -104,6 +104,7 @@ impl TargetStep {
         for edit in &self.edits {
             let section: &'static str = match (edit.agent.as_str(), edit.section.as_str()) {
                 ("claude-code", "mcpServers") => "mcpServers",
+                ("muse-code", "mcpServers") => "mcpServers",
                 ("opencode", "mcp.servers") => "mcp.servers",
                 _ => {
                     return Err(format!(
@@ -475,7 +476,7 @@ pub(super) fn validate_journal(
             })?;
         for edit in &target.edits {
             let valid_target = match edit.agent.as_str() {
-                "claude-code" => rel_target == Path::new(".mcp.json"),
+                "claude-code" | "muse-code" => rel_target == Path::new(".mcp.json"),
                 "opencode" => {
                     rel_target == Path::new("opencode.json")
                         || rel_target == Path::new("opencode.jsonc")

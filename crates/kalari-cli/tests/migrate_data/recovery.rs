@@ -25,6 +25,7 @@ fn prepare_fixture(profile: &Profile, operation_id: &str) -> (MigrationPlan, Mig
         state_dir: &source_root,
         home: None,
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: None,
         exe: None,
     };
@@ -585,4 +586,63 @@ fn failed_verification_blocks_ordinary_opens_until_safe_recovery() {
     assert!(!repeat.status.success(), "{repeat:?}");
     let stderr = String::from_utf8_lossy(&repeat.stderr);
     assert!(stderr.contains("source marker"), "{stderr}");
+}
+
+/// A record owned by `muse-code` (connected first, so
+/// Muse is the recorded agent) must survive journal preparation and the
+/// switch; the recovery journal accepts `muse-code` + `mcpServers` +
+/// `.mcp.json` like the other `.mcp.json` client.
+#[test]
+fn muse_owned_record_prepares_journal_and_switches() {
+    let profile = Profile::with_legacy();
+    // Rewrite the `.mcp.json` record as Muse-owned, as if Muse connected
+    // first and Claude never attached.
+    let sidecar_path = profile
+        .legacy_db()
+        .parent()
+        .unwrap()
+        .join("managed-configs.json");
+    let mut sidecar: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&sidecar_path).unwrap()).unwrap();
+    let record = sidecar["entries"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|entry| entry["agent"] == "claude-code")
+        .expect("claude-owned .mcp.json record");
+    record["agent"] = json!("muse-code");
+    record["consumers"] = json!(["muse-code"]);
+    // Backup file names embed the owner agent; rename along with the record.
+    let old_backup = record["backup_path"].as_str().unwrap().to_string();
+    let new_backup = old_backup.replace("claude-code-", "muse-code-");
+    std::fs::rename(&old_backup, &new_backup).unwrap();
+    record["backup_path"] = json!(new_backup);
+    std::fs::write(
+        &sidecar_path,
+        serde_json::to_string_pretty(&sidecar).unwrap(),
+    )
+    .unwrap();
+
+    let (_plan, mut journal) = prepare_fixture(&profile, "op-muse");
+    assert!(
+        journal
+            .targets
+            .iter()
+            .flat_map(|target| &target.edits)
+            .any(|edit| edit.agent == "muse-code"),
+        "journal has no muse-code edit: {journal:?}"
+    );
+    // The journal also round-trips through strict load validation.
+    let loaded = load_journal(&profile.new_root()).unwrap();
+    assert_eq!(loaded.targets.len(), journal.targets.len());
+
+    let lease = lock_both(&profile);
+    let outcome = execute_switch(&lease, &mut journal, None).unwrap();
+    assert_eq!(outcome.phase, MigrationPhase::Completed);
+    let migrated = std::fs::read_to_string(profile.claude_config()).unwrap();
+    let new_db = profile.new_db().to_string_lossy().into_owned();
+    assert!(
+        migrated.contains(&new_db.replace('\\', "\\\\")) || migrated.contains(&new_db),
+        "migrated .mcp.json does not point at the new database: {migrated}"
+    );
 }

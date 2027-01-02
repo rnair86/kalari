@@ -112,7 +112,7 @@ enum Commands {
 
     /// Wire a project-local agent config to `kalari serve`.
     Connect {
-        /// Agent to connect: `claude-code` or `opencode`.
+        /// Agent to connect: `claude-code`, `muse-code` or `opencode`.
         agent: String,
         /// Project root directory (defaults to enclosing git root or cwd).
         #[arg(long)]
@@ -127,7 +127,7 @@ enum Commands {
 
     /// Restore a project-local agent config created by `kalari connect`.
     Disconnect {
-        /// Agent to restore: `claude-code` or `opencode`.
+        /// Agent to restore: `claude-code`, `muse-code` or `opencode`.
         agent: String,
         /// Restore the saved configuration.
         #[arg(long)]
@@ -335,6 +335,7 @@ async fn main() -> ExitCode {
             let project_root = project_path.to_string_lossy().into_owned();
             let home = adapters::home_dir_from_env();
             let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
+            let muse_dir = adapters::muse_config_dir_from_env(home.as_deref());
             let bypass_warnings = {
                 let trusted_exe = std::env::current_exe().ok();
                 let context = BypassContext {
@@ -342,6 +343,7 @@ async fn main() -> ExitCode {
                     state_dir: &state_dir,
                     home: home.as_deref(),
                     opencode_config_dir: opencode_dir.as_deref(),
+                    muse_config_dir: muse_dir.as_deref(),
                     db_path: Some(&db_path),
                     exe: trusted_exe.as_deref(),
                 };
@@ -520,11 +522,13 @@ async fn main() -> ExitCode {
             let project_root = resolve_project_root(project);
             let home = adapters::home_dir_from_env();
             let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
+            let muse_dir = adapters::muse_config_dir_from_env(home.as_deref());
             let request = DoctorRequest {
                 project_root: &project_root,
                 db_path: &selection.path,
                 home: home.as_deref(),
                 opencode_config_dir: opencode_dir.as_deref(),
+                muse_config_dir: muse_dir.as_deref(),
             };
             let stdout = std::io::stdout();
             let mut output = stdout.lock();
@@ -556,10 +560,12 @@ async fn main() -> ExitCode {
             } else {
                 let home = adapters::home_dir_from_env();
                 let opencode_dir = adapters::opencode_config_dir_from_env(home.as_deref());
+                let muse_dir = adapters::muse_config_dir_from_env(home.as_deref());
                 let request = PreviewRequest {
                     from,
                     home: home.as_deref(),
                     opencode_config_dir: opencode_dir.as_deref(),
+                    muse_config_dir: muse_dir.as_deref(),
                 };
                 if dry_run {
                     run_preview(&request, &mut output)
