@@ -222,7 +222,8 @@ Use `kalari migrate-data --dry-run` for inspection, `kalari migrate-data` to con
 
 * **`kalari.lease`:** Empty file whose OS lock tracks who uses the installation. Sessions, and commands that open or change the installation, share it for their lifetime; `doctor` and the migration preview only read and take none; a migration holds it exclusively. Neither waits. Older binaries do not take it and must be stopped.
 * **`config.toml`:** Human-readable servers, permission rules, retention, timeouts, and keychain references (`keychain:<server>/<var>`). Updated via `kalari.lock` + atomic rename. Never stores plaintext secrets.
-* **`managed-configs.json`:** Maps `(project_root, agent_name, target_file_path)` to managed server keys, scrubbed original server definitions, backup path, and last synced SHA-256 hash.
+* **`managed-configs.json`:** Maps `(project_root, agent_name, target_file_path)` to `owned_section`, `edit_mode` (`replace_servers` or `additive`), `target_existed`, managed server keys, exact installed entries, scrubbed original server definitions, optional backup path, and last synced SHA-256 hash.
+* **`managed-configs.pending.json`:** Secret-free in-flight commit marker written under `kalari.lock` before replacing an agent config target and cleared once `managed-configs.json` commits (or after clean compensation). Records operation, agent, target path, optional backup path, and pre/post revisions so an interrupted commit is reported as a conflict before any rewrite.
 * **`skills/<sha256>/`:** Immutable content-addressed skill directories.
 * **`kalari.db`:** SQLite with `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`.
 * **`.staging-<operation id>/`:** Private folder in which a migration builds and verifies its copy before publishing it. Removed when staging fails.

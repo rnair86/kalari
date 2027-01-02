@@ -38,6 +38,7 @@ pub use inventory::{Backup, ManagedTarget, RouteInventory, TargetStatus, inspect
 pub use opencode::OpenCodeAdapter;
 pub(crate) use rebind::plan_rebind;
 pub use rebind::{DatabaseEdit, Rebind, TargetPatch};
+pub use restore::disconnect_restore_with_fault;
 pub use sidecar::{
     EditMode, ManagedConfig, PENDING_SIDECAR_FILE, SIDECAR_FILE, pending_sidecar_path, sidecar_path,
 };
@@ -192,11 +193,18 @@ fn require_format(name: &str) -> Result<&'static dyn Format, String> {
     format_for(name).ok_or_else(|| "this release does not support the agent".to_string())
 }
 
+pub(super) fn unknown_agent_error(name: &str) -> String {
+    let expected = ADAPTER_NAMES
+        .iter()
+        .map(|agent| format!("'{agent}'"))
+        .collect::<Vec<_>>()
+        .join(" or ");
+    format!("unknown agent '{name}'; expected {expected}")
+}
+
 /// Look up an adapter by the CLI name (`claude-code` or `opencode`).
 pub fn adapter_for(name: &str) -> Result<Box<dyn AgentAdapter>, String> {
-    new_adapter(name).ok_or_else(|| {
-        format!("unknown agent '{name}'; expected '{CLAUDE_CODE_AGENT}' or '{OPENCODE_AGENT}'")
-    })
+    new_adapter(name).ok_or_else(|| unknown_agent_error(name))
 }
 
 /// All adapters in stable order for read-only audits.

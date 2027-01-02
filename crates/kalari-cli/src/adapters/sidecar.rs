@@ -15,7 +15,8 @@ pub const SIDECAR_FILE: &str = "managed-configs.json";
 /// Secret-free marker written while a target file and sidecar commit are in flight.
 pub const PENDING_SIDECAR_FILE: &str = "managed-configs.pending.json";
 
-pub(super) const SIDECAR_VERSION: u32 = 1;
+const SIDECAR_VERSION: u32 = 1;
+pub(super) const PENDING_SIDECAR_VERSION: u32 = 1;
 
 /// How Kalari edits a target configuration file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -93,6 +94,8 @@ pub(super) struct PendingSidecarCommit {
     pub target_path: String,
     pub section: String,
     pub managed_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
     pub before_revision: Option<String>,
     pub after_revision: Option<String>,
 }
@@ -104,17 +107,160 @@ pub(super) fn ensure_no_pending_commit(state_dir: &Path) -> Result<(), String> {
         return Ok(());
     };
     match serde_json::from_str::<PendingSidecarCommit>(&raw) {
+        Ok(pending) if pending.version == PENDING_SIDECAR_VERSION => {
+            let target_state = describe_pending_target_state(&pending);
+            let backup_note = match &pending.backup_path {
+                Some(backup) => format!("; backup path '{backup}'"),
+                None => String::new(),
+            };
+            Err(format!(
+                "conflict: incomplete sidecar commit detected for {} target '{}' (operation '{}', {target_state}{backup_note}); inspect the target and backup, restore or confirm the desired state, then remove '{}' before retrying",
+                pending.agent,
+                pending.target_path,
+                pending.operation,
+                path.display()
+            ))
+        }
         Ok(pending) => Err(format!(
-            "conflict: incomplete sidecar commit detected for {} target '{}' (operation '{}'); inspect and resolve '{}' before rewriting",
-            pending.agent,
-            pending.target_path,
-            pending.operation,
-            path.display()
+            "conflict: incomplete sidecar commit marker '{}' has unsupported version {} (expected {PENDING_SIDECAR_VERSION}); inspect and resolve it before rewriting",
+            path.display(),
+            pending.version
         )),
         Err(_) => Err(format!(
             "conflict: incomplete sidecar commit marker '{}' is present and unreadable; inspect and resolve it before rewriting",
             path.display()
         )),
+    }
+}
+
+fn describe_pending_target_state(pending: &PendingSidecarCommit) -> &'static str {
+    let project_root = Path::new(&pending.project_root);
+    let target = Path::new(&pending.target_path);
+    let current_rev = match read_optional_beneath(project_root, target) {
+        Ok(Some(text)) => Some(sha256_hex(text.as_bytes())),
+        Ok(None) => None,
+        Err(_) => return "target could not be inspected",
+    };
+    if current_rev == pending.after_revision {
+        "target matches post-edit revision"
+    } else if current_rev == pending.before_revision {
+        "target still matches pre-edit revision"
+    } else {
+        "target differs from both recorded revisions"
+    }
+}
+
+/// Parameters for the shared three-step commit protocol (pending marker, target write,
+/// sidecar write) with deterministic fault injection and safe compensation.
+pub(super) struct TargetSidecarCommit<'a> {
+    pub state_dir: &'a Path,
+    pub project_root: &'a Path,
+    pub target_path: &'a Path,
+    pub previous_text: Option<&'a str>,
+    pub new_text: Option<&'a str>,
+    pub new_backup: Option<(&'a Path, &'a str)>,
+    pub pending: PendingSidecarCommit,
+    pub sidecar: &'a SidecarFile,
+    pub fault: Option<super::ApplyFault>,
+}
+
+/// Result of `commit_target_and_sidecar` when an error occurs: indicates whether
+/// compensation restored the previous target (so callers may roll back keychain writes)
+/// or whether recovery artifacts and keychain secrets must be preserved.
+pub(super) struct CommitError {
+    pub message: String,
+    pub keep_secrets: bool,
+}
+
+/// Atomically persist the pending marker, optional new backup, target file, and sidecar.
+/// Compensates the target and cleans up newly created backup/marker only when compensation
+/// succeeds; preserves all recovery state if compensation fails or a crash is simulated.
+pub(super) fn commit_target_and_sidecar(
+    commit: TargetSidecarCommit<'_>,
+) -> Result<(), CommitError> {
+    let fail = |message: String, keep_secrets: bool| CommitError {
+        message,
+        keep_secrets,
+    };
+
+    if let Some((backup_path, _)) = commit.new_backup
+        && backup_path.exists()
+    {
+        return Err(fail(
+            format!(
+                "refusing to overwrite existing unowned backup '{}'; inspect or remove it before retrying",
+                backup_path.display()
+            ),
+            false,
+        ));
+    }
+
+    write_pending_commit(commit.state_dir, &commit.pending).map_err(|err| fail(err, false))?;
+
+    if let Some((path, text)) = commit.new_backup
+        && let Err(err) = write_atomic_beneath(commit.state_dir, path, text.as_bytes())
+    {
+        let _ = clear_pending_commit(commit.state_dir);
+        return Err(fail(
+            format!("failed to write backup '{}': {err}", path.display()),
+            false,
+        ));
+    }
+
+    let target_result = match commit.new_text {
+        Some(text) => {
+            write_atomic_beneath(commit.project_root, commit.target_path, text.as_bytes())
+                .map_err(|err| format!("failed to write '{}': {err}", commit.target_path.display()))
+        }
+        None => remove_file_beneath(commit.project_root, commit.target_path),
+    };
+    if let Err(err) = target_result {
+        // `write_atomic_beneath` can fail after rename (e.g. directory sync), so
+        // compensate before removing any backup or marker.
+        return Err(compensate_after_target_mutation(&commit, err));
+    }
+
+    if commit.fault == Some(super::ApplyFault::CrashAfterTargetWrite) {
+        return Err(fail(
+            "simulated crash after target write (incomplete sidecar commit)".to_string(),
+            true,
+        ));
+    }
+
+    let sidecar_result = match commit.fault {
+        Some(super::ApplyFault::SidecarWrite) => Err("simulated sidecar write failure".to_string()),
+        _ => write_sidecar(commit.state_dir, commit.sidecar),
+    };
+    if let Err(err) = sidecar_result {
+        return Err(compensate_after_target_mutation(&commit, err));
+    }
+
+    clear_pending_commit(commit.state_dir).map_err(|err| fail(err, true))?;
+    Ok(())
+}
+
+fn compensate_after_target_mutation(commit: &TargetSidecarCommit<'_>, err: String) -> CommitError {
+    match super::restore_previous_target(
+        commit.project_root,
+        commit.target_path,
+        commit.previous_text,
+    ) {
+        Ok(()) => {
+            if let Some((path, _)) = commit.new_backup {
+                let _ = remove_file_beneath(commit.state_dir, path);
+            }
+            let _ = clear_pending_commit(commit.state_dir);
+            CommitError {
+                message: err,
+                keep_secrets: false,
+            }
+        }
+        Err(restore_err) => CommitError {
+            message: format!(
+                "{err}; compensation also failed ({restore_err}); backup and pending commit marker were preserved"
+            ),
+            keep_secrets: true,
+        },
     }
 }
 

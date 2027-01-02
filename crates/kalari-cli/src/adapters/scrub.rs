@@ -208,7 +208,9 @@ fn is_placeholder(value: &str) -> bool {
     if let Some((flag, rest)) = value.split_once('=')
         && flag.starts_with('-')
     {
-        return is_placeholder_body(rest, false);
+        return rest.is_empty()
+            || rest.starts_with("keychain:")
+            || is_placeholder_body(rest, false);
     }
     false
 }
@@ -255,7 +257,30 @@ pub(super) fn scrub_env_map(
 /// without leaking the secret value in the error message.
 pub(super) fn ensure_scrubbed_entry(server_key: &str, value: &Value) -> Result<(), String> {
     let server = scrub_server_name(server_key);
-    check_scrubbed_value(&server, server_key, "", None, value)
+    check_scrubbed_value(&server, server_key, "", None, value, false)
+}
+
+/// Verify that a full rendered backup document contains no plaintext secrets outside
+/// the scrubbed server section (both in parsed JSON fields and in JSONC comments).
+pub(super) fn ensure_scrubbed_backup(
+    parsed: Option<&Value>,
+    rendered_text: &str,
+    path_display: &str,
+) -> Result<(), String> {
+    let server = scrub_server_name("backup");
+    if let Some(root) = parsed {
+        check_scrubbed_value(&server, "backup", "", None, root, false).map_err(|_| {
+            format!(
+                "refusing unsafe backup for '{path_display}': file contains a non-scrubbable secret outside the managed server section"
+            )
+        })?;
+    }
+    if comments_contain_secret(&server, rendered_text) {
+        return Err(format!(
+            "refusing unsafe backup for '{path_display}': comments contain a non-scrubbable secret"
+        ));
+    }
+    Ok(())
 }
 
 fn check_scrubbed_value(
@@ -264,22 +289,29 @@ fn check_scrubbed_value(
     path: &str,
     field_name: Option<&str>,
     value: &Value,
+    in_array: bool,
 ) -> Result<(), String> {
     match value {
         Value::String(text) => {
             if text.is_empty() || is_placeholder(text) {
                 return Ok(());
             }
-            let env_key = field_name.unwrap_or("VALUE").to_string();
-            let (_, env_secrets) =
-                scrub_env_map(server, &BTreeMap::from([(env_key, text.clone())]));
+            let is_flag = in_array && text.starts_with('-');
+            let env_has_secret = if is_flag {
+                false
+            } else {
+                let env_key = field_name.unwrap_or("VALUE").to_string();
+                let (_, env_secrets) =
+                    scrub_env_map(server, &BTreeMap::from([(env_key, text.clone())]));
+                !env_secrets.is_empty()
+            };
             let spec = ServerLaunchSpec {
                 command: String::new(),
                 args: vec![text.clone()],
                 env: BTreeMap::new(),
             };
             let (_, arg_secrets) = scrub_launch_spec(server, &spec);
-            if !env_secrets.is_empty() || !arg_secrets.is_empty() {
+            if env_has_secret || !arg_secrets.is_empty() {
                 let location = if path.is_empty() { "<root>" } else { path };
                 return Err(format!(
                     "server '{server_key}' contains a non-scrubbable secret in field '{location}'; remove or externalize it before connecting"
@@ -294,19 +326,133 @@ fn check_scrubbed_value(
                 } else {
                     format!("{path}.{key}")
                 };
-                check_scrubbed_value(server, server_key, &child, Some(key.as_str()), item)?;
+                check_scrubbed_value(server, server_key, &child, Some(key.as_str()), item, false)?;
             }
             Ok(())
         }
         Value::Array(items) => {
+            // Check string elements together as a CLI argument list so flag+value pairs
+            // like ["--token", "<secret>"] are caught even in unrecognized fields.
+            let string_args: Vec<String> = items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect();
+            if !string_args.is_empty() {
+                let spec = ServerLaunchSpec {
+                    command: String::new(),
+                    args: string_args,
+                    env: BTreeMap::new(),
+                };
+                let (_, arg_secrets) = scrub_launch_spec(server, &spec);
+                if !arg_secrets.is_empty() {
+                    let location = if path.is_empty() { "<root>" } else { path };
+                    return Err(format!(
+                        "server '{server_key}' contains a non-scrubbable secret in field '{location}'; remove or externalize it before connecting"
+                    ));
+                }
+            }
             for (index, item) in items.iter().enumerate() {
                 let child = format!("{path}[{index}]");
-                check_scrubbed_value(server, server_key, &child, field_name, item)?;
+                check_scrubbed_value(server, server_key, &child, field_name, item, true)?;
             }
             Ok(())
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
     }
+}
+
+fn comments_contain_secret(server: &ServerName, text: &str) -> bool {
+    let mut comments = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            let start = i + 2;
+            i = start;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            comments.push(&text[start..i]);
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            let start = i + 2;
+            i = start;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            comments.push(&text[start..i]);
+            i = (i + 2).min(bytes.len());
+        } else {
+            i += 1;
+        }
+    }
+    for comment in comments {
+        if comment_fragment_has_secret(server, comment) {
+            return true;
+        }
+    }
+    false
+}
+
+fn comment_fragment_has_secret(server: &ServerName, comment: &str) -> bool {
+    // Check key=value or "key": "value" patterns inside comments.
+    for segment in comment.split([',', ';', '\n', '\r']) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some((raw_key, raw_val)) =
+            trimmed.split_once(':').or_else(|| trimmed.split_once('='))
+        {
+            let key = raw_key
+                .trim()
+                .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
+            let val = raw_val
+                .trim()
+                .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
+            if !key.is_empty() && !val.is_empty() && !is_placeholder(val) {
+                let (_, secrets) = scrub_env_map(
+                    server,
+                    &BTreeMap::from([(key.to_string(), val.to_string())]),
+                );
+                if !secrets.is_empty() {
+                    return true;
+                }
+            }
+        }
+        for token in trimmed.split_whitespace() {
+            let cleaned = token.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+            if cleaned.is_empty() || is_placeholder(cleaned) {
+                continue;
+            }
+            let spec = ServerLaunchSpec {
+                command: String::new(),
+                args: vec![cleaned.to_string()],
+                env: BTreeMap::new(),
+            };
+            let (_, secrets) = scrub_launch_spec(server, &spec);
+            if !secrets.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn map_strings_to_btree(

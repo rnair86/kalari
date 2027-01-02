@@ -5,15 +5,15 @@ use super::inventory;
 use super::safe_fs::{
     read_optional_beneath, remove_file_beneath, validate_beneath, write_atomic_beneath,
 };
-use super::scrub::ensure_scrubbed_entry;
+use super::scrub::{ensure_scrubbed_backup, ensure_scrubbed_entry};
 use super::sidecar::{
-    EditMode, ManagedConfig, PendingSidecarCommit, SIDECAR_VERSION, SidecarFile, backup_path_for,
-    clear_pending_commit, ensure_no_pending_commit, read_sidecar, write_pending_commit,
-    write_sidecar,
+    EditMode, ManagedConfig, PENDING_SIDECAR_VERSION, PendingSidecarCommit, SidecarFile,
+    TargetSidecarCommit, backup_path_for, commit_target_and_sidecar, ensure_no_pending_commit,
+    read_sidecar,
 };
 use super::{
-    CLAUDE_CODE_AGENT, ConnectRequest, Format, KALARI_SERVER_KEY, OPENCODE_AGENT, format_for,
-    normalize_project_root, pretty, say,
+    ConnectRequest, Format, KALARI_SERVER_KEY, format_for, normalize_project_root, pretty, say,
+    unknown_agent_error,
 };
 use crate::cmd_add::confirm;
 use kalari_core::{KalariError, SecretRef, SecretStore, sha256_hex};
@@ -114,7 +114,7 @@ pub struct EditPlan {
     pub target_path: PathBuf,
     pub section: &'static str,
     pub mode: EditMode,
-    /// Normalized server entries currently decoded from the target.
+    /// Normalized server entries decoded from the target (unscrubbed; redacted by `Debug`).
     pub normalized_entries: BTreeMap<String, Value>,
     /// SHA-256 of the target file before editing (`None` if the file did not exist).
     pub original_revision: Option<String>,
@@ -180,9 +180,7 @@ pub fn plan_edit(
     request: &ConnectRequest<'_>,
     mode: EditMode,
 ) -> Result<EditPlan, String> {
-    let format = format_for(agent).ok_or_else(|| {
-        format!("unknown agent '{agent}'; expected '{CLAUDE_CODE_AGENT}' or '{OPENCODE_AGENT}'")
-    })?;
+    let format = format_for(agent).ok_or_else(|| unknown_agent_error(agent))?;
     plan_edit_for(format, request, mode)
 }
 
@@ -308,7 +306,14 @@ fn plan_edit_for(
         (EditMode::ReplaceServers, Some(original)) => {
             let backup_doc = ConfigDocument::parse(format.document_format(), original, &target)?;
             backup_doc.scrub_servers_in_place(section, &scrubbed_originals, &target)?;
-            Some(backup_doc.render_and_verify(section, &target, &scrubbed_originals, &[])?)
+            let rendered =
+                backup_doc.render_and_verify(section, &target, &scrubbed_originals, &[])?;
+            ensure_scrubbed_backup(
+                backup_doc.to_serde_value().as_ref(),
+                &rendered,
+                &target.display().to_string(),
+            )?;
+            Some(rendered)
         }
         _ => None,
     };
@@ -477,45 +482,19 @@ fn apply_plan_locked(
     }
 
     let pending = PendingSidecarCommit {
-        version: SIDECAR_VERSION,
+        version: PENDING_SIDECAR_VERSION,
         operation: "connect".to_string(),
         agent: plan.agent.to_string(),
         project_root: project_root_str.clone(),
         target_path: plan.target_path.to_string_lossy().into_owned(),
         section: plan.section.to_string(),
         managed_keys: vec![KALARI_SERVER_KEY.to_string()],
+        backup_path: validated_backup
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
         before_revision: plan.original_revision.clone(),
         after_revision: Some(plan.after_revision.clone()),
     };
-    write_pending_commit(request.state_dir, &pending)?;
-
-    if let (Some(path), Some(text)) = (&validated_backup, &plan.rendered_backup)
-        && let Err(err) = write_atomic_beneath(request.state_dir, path, text.as_bytes())
-    {
-        let _ = clear_pending_commit(request.state_dir);
-        return Err(format!(
-            "failed to write backup '{}': {err}",
-            path.display()
-        ));
-    }
-    if let Err(err) = write_atomic_beneath(
-        &plan.project_root,
-        &plan.target_path,
-        plan.rendered_target.as_bytes(),
-    ) {
-        if let Some(path) = &validated_backup {
-            let _ = remove_file_beneath(request.state_dir, path);
-        }
-        let _ = clear_pending_commit(request.state_dir);
-        return Err(format!(
-            "failed to write '{}': {err}",
-            plan.target_path.display()
-        ));
-    }
-
-    if fault == Some(ApplyFault::CrashAfterTargetWrite) {
-        return Err("simulated crash after target write (incomplete sidecar commit)".to_string());
-    }
 
     let record = ManagedConfig {
         project_root: project_root_str,
@@ -537,35 +516,28 @@ fn apply_plan_locked(
         synced_sha256: plan.after_revision.clone(),
     };
     sidecar.entries.push(record);
-    let sidecar_result = match fault {
-        Some(ApplyFault::SidecarWrite) => Err("simulated sidecar write failure".to_string()),
-        _ => write_sidecar(request.state_dir, &sidecar),
+
+    let new_backup = match (&validated_backup, &plan.rendered_backup) {
+        (Some(path), Some(text)) => Some((path.as_path(), text.as_str())),
+        _ => None,
     };
-    if let Err(err) = sidecar_result {
-        match restore_previous_target(
-            &plan.project_root,
-            &plan.target_path,
-            current_text.as_deref(),
-        ) {
-            Ok(()) => {
-                if let Some(path) = &validated_backup {
-                    let _ = remove_file_beneath(request.state_dir, path);
-                }
-                let _ = clear_pending_commit(request.state_dir);
-                return Err(err);
-            }
-            Err(restore_err) => {
-                // Compensation failed: preserve backup, keychain secrets, and pending
-                // commit marker so no credentials or recovery data are lost.
-                stored_secrets.keep();
-                return Err(format!(
-                    "{err}; compensation also failed ({restore_err}); backup and pending commit marker were preserved"
-                ));
-            }
+    if let Err(err) = commit_target_and_sidecar(TargetSidecarCommit {
+        state_dir: request.state_dir,
+        project_root: &plan.project_root,
+        target_path: &plan.target_path,
+        previous_text: current_text.as_deref(),
+        new_text: Some(plan.rendered_target.as_str()),
+        new_backup,
+        pending,
+        sidecar: &sidecar,
+        fault,
+    }) {
+        if err.keep_secrets {
+            stored_secrets.keep();
         }
+        return Err(err.message);
     }
     stored_secrets.keep();
-    clear_pending_commit(request.state_dir)?;
 
     say(
         output,

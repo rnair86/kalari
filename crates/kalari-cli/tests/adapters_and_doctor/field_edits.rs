@@ -2,11 +2,13 @@
 
 use crate::support::*;
 use kalari_cli::adapters::{
-    ApplyFault, BypassContext, ConnectRequest, EditMode, apply_plan, apply_plan_with_fault,
-    inspect_routes, pending_sidecar_path, plan_edit, preview_plan,
+    ApplyFault, BypassContext, ConnectRequest, EditMode, RestoreRequest, apply_plan,
+    apply_plan_with_fault, disconnect_restore_with_fault, inspect_routes, pending_sidecar_path,
+    plan_edit, preview_plan,
 };
 use kalari_core::{InMemorySecretStore, sha256_hex};
 use serde_json::Value;
+use std::io::Cursor;
 use tempfile::TempDir;
 
 #[test]
@@ -429,6 +431,40 @@ fn plan_edit_refuses_non_scrubbable_secret_fields_without_leaking_credentials() 
                 }
             }),
         ),
+        (
+            "claude-code",
+            ".mcp.json",
+            serde_json::json!({
+                "mcpServers": {
+                    "demo": {
+                        "type": "stdio",
+                        "command": "demo-server",
+                        "extraArgs": ["--token", CANARY_ARG]
+                    }
+                }
+            }),
+        ),
+        (
+            "opencode",
+            "opencode.json",
+            serde_json::json!({
+                "provider": {
+                    "openai": {
+                        "options": {
+                            "apiKey": format!("sk-{CANARY_ENV}")
+                        }
+                    }
+                },
+                "mcp": {
+                    "servers": {
+                        "demo": {
+                            "type": "local",
+                            "command": ["demo-server"]
+                        }
+                    }
+                }
+            }),
+        ),
     ];
 
     for (agent, rel_path, config) in cases {
@@ -454,13 +490,72 @@ fn plan_edit_refuses_non_scrubbable_secret_fields_without_leaking_credentials() 
         let err = plan_edit(agent, &request, EditMode::ReplaceServers)
             .expect_err("non-scrubbable nested secret field must be refused");
         assert!(
-            err.contains("non-scrubbable") || err.contains("secret"),
+            err.contains("non-scrubbable")
+                || err.contains("secret")
+                || err.contains("unsafe backup"),
             "{agent}: unexpected error: {err}"
         );
         assert_no_canary(&err, &format!("{agent} non-scrubbable error"));
         assert_eq!(std::fs::read_to_string(&target).unwrap(), raw);
         assert!(!sidecar_path(&state).exists());
     }
+
+    // Commented-out secrets in JSONC must also be refused before writing a full backup.
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let target = project.path().join(".opencode").join("opencode.jsonc");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let raw = format!(
+        "{{\n  // \"API_KEY\": \"{CANARY_ENV}\"\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+    );
+    std::fs::write(&target, &raw).unwrap();
+    let db = state.join("kalari.db");
+    let exe = exe();
+    let store = InMemorySecretStore::default();
+    let request = ConnectRequest {
+        project_root: project.path(),
+        state_dir: &state,
+        db_path: &db,
+        exe: &exe,
+        store: &store,
+        assume_yes: true,
+    };
+    let err = plan_edit("opencode", &request, EditMode::ReplaceServers)
+        .expect_err("commented secret must be refused before writing a backup");
+    assert!(err.contains("unsafe backup"), "{err}");
+    assert_no_canary(&err, "commented secret error");
+
+    // Empty and keychain-reference flag assignments must remain accepted.
+    let safe_project = TempDir::new().unwrap();
+    let safe_state = state_dir(&safe_project);
+    std::fs::create_dir_all(&safe_state).unwrap();
+    let safe_target = safe_project.path().join(".mcp.json");
+    std::fs::write(
+        &safe_target,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "mcpServers": {
+                "demo": {
+                    "type": "stdio",
+                    "command": "demo-server",
+                    "args": ["--password=", "--password=keychain:demo/P"]
+                }
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let safe_db = safe_state.join("kalari.db");
+    let safe_request = ConnectRequest {
+        project_root: safe_project.path(),
+        state_dir: &safe_state,
+        db_path: &safe_db,
+        exe: &exe,
+        store: &store,
+        assume_yes: true,
+    };
+    plan_edit("claude-code", &safe_request, EditMode::ReplaceServers)
+        .expect("empty and keychain flag assignments must be accepted");
 }
 
 #[test]
@@ -529,103 +624,212 @@ fn apply_plan_compensates_failed_sidecar_write_without_exposing_credentials() {
 #[test]
 fn incomplete_sidecar_commit_is_detected_on_restart_as_conflict_before_rewriting() {
     for fixture in ADAPTER_FIXTURES {
+        for mode in [EditMode::ReplaceServers, EditMode::Additive] {
+            let project = TempDir::new().unwrap();
+            let state = state_dir(&project);
+            std::fs::create_dir_all(&state).unwrap();
+            fixture.write_populated(&project);
+            let target = fixture.target_path(&project);
+            let db = state.join("kalari.db");
+            let exe = exe();
+            let store = InMemorySecretStore::default();
+            let request = ConnectRequest {
+                project_root: project.path(),
+                state_dir: &state,
+                db_path: &db,
+                exe: &exe,
+                store: &store,
+                assume_yes: true,
+            };
+
+            let plan = plan_edit(fixture.name(), &request, mode).unwrap();
+            let mut output = Vec::new();
+            let crash_err = apply_plan_with_fault(
+                &plan,
+                &request,
+                Some(ApplyFault::CrashAfterTargetWrite),
+                &mut output,
+            )
+            .expect_err("simulated crash must return an error");
+            assert_no_canary(&crash_err, "crash error");
+
+            let pending_file = pending_sidecar_path(&state);
+            assert!(
+                pending_file.is_file(),
+                "{} {mode:?}: pending sidecar commit marker must exist after crash",
+                fixture.name()
+            );
+            let pending_text = std::fs::read_to_string(&pending_file).unwrap();
+            assert_no_canary(&pending_text, "pending sidecar commit marker");
+
+            if mode == EditMode::ReplaceServers {
+                fixture.assert_store_seeded(&store);
+                let backup = plan.backup_path.as_ref().unwrap();
+                assert!(
+                    backup.is_file(),
+                    "{}: scrubbed backup must survive crash",
+                    fixture.name()
+                );
+            }
+
+            let target_after_crash = std::fs::read(&target).unwrap();
+
+            // On restart, planning, applying, connecting, restoring, and inspect_routes must
+            // detect the incomplete sidecar commit and report a conflict without rewriting.
+            let plan_err = plan_edit(fixture.name(), &request, mode)
+                .expect_err("plan_edit must report conflict on incomplete sidecar commit");
+            assert!(
+                plan_err.contains("conflict")
+                    && plan_err.contains("incomplete sidecar commit")
+                    && plan_err.contains("target matches post-edit revision"),
+                "{} {mode:?}: {plan_err}",
+                fixture.name()
+            );
+            if mode == EditMode::ReplaceServers {
+                assert!(
+                    plan_err.contains("backup path"),
+                    "{}: conflict must name backup path: {plan_err}",
+                    fixture.name()
+                );
+            }
+
+            let mut out2 = Vec::new();
+            let apply_err = apply_plan(&plan, &request, &mut out2)
+                .expect_err("apply_plan must report conflict on incomplete sidecar commit");
+            assert!(
+                apply_err.contains("conflict") && apply_err.contains("incomplete sidecar commit"),
+                "{} {mode:?}: {apply_err}",
+                fixture.name()
+            );
+
+            let (connect_res, _) =
+                run_connect_with_store(&project, &state, fixture.name(), true, "", &store);
+            let connect_err =
+                connect_res.expect_err("connect must report conflict on incomplete sidecar commit");
+            assert!(
+                connect_err.contains("conflict")
+                    && connect_err.contains("incomplete sidecar commit"),
+                "{} {mode:?}: {connect_err}",
+                fixture.name()
+            );
+
+            let (restore_res, _) =
+                run_disconnect_with(&project, &state, fixture.name(), &store, "n\n");
+            let restore_err =
+                restore_res.expect_err("restore must report conflict on incomplete sidecar commit");
+            assert!(
+                restore_err.contains("conflict")
+                    && restore_err.contains("incomplete sidecar commit"),
+                "{} {mode:?}: {restore_err}",
+                fixture.name()
+            );
+
+            let routes_ctx = BypassContext {
+                project_root: project.path(),
+                state_dir: &state,
+                home: None,
+                opencode_config_dir: None,
+                db_path: Some(&db),
+                exe: Some(&exe),
+            };
+            let routes_err = inspect_routes(&routes_ctx, &db)
+                .expect_err("inspect_routes must report conflict on incomplete sidecar commit");
+            assert!(
+                routes_err.contains("conflict") && routes_err.contains("incomplete sidecar commit"),
+                "{} {mode:?}: {routes_err}",
+                fixture.name()
+            );
+
+            assert_eq!(
+                std::fs::read(&target).unwrap(),
+                target_after_crash,
+                "{} {mode:?}: target was rewritten despite incomplete sidecar commit",
+                fixture.name()
+            );
+
+            // In ReplaceServers mode, even if the user deletes the pending marker without
+            // clearing the orphaned backup, a subsequent connect must refuse to overwrite it.
+            if mode == EditMode::ReplaceServers {
+                std::fs::remove_file(&pending_file).unwrap();
+                let backup = plan.backup_path.as_ref().unwrap();
+                let backup_before = std::fs::read(backup).unwrap();
+                let (reconn_res, _) =
+                    run_connect_with_store(&project, &state, fixture.name(), true, "", &store);
+                let reconn_err = reconn_res
+                    .expect_err("reconnecting over an existing unowned backup must be refused");
+                assert!(
+                    reconn_err.contains("unowned backup"),
+                    "{}: {reconn_err}",
+                    fixture.name()
+                );
+                assert_eq!(std::fs::read(backup).unwrap(), backup_before);
+            }
+        }
+    }
+}
+
+#[test]
+fn restore_compensates_failed_sidecar_write_and_detects_crash_marker() {
+    for fixture in ADAPTER_FIXTURES {
         let project = TempDir::new().unwrap();
-        let state = state_dir(&project);
-        std::fs::create_dir_all(&state).unwrap();
-        fixture.write_populated(&project);
+        let (state, store) = connect_populated_fixture(fixture, &project);
         let target = fixture.target_path(&project);
-        let db = state.join("kalari.db");
-        let exe = exe();
-        let store = InMemorySecretStore::default();
-        let request = ConnectRequest {
+        let connected_before = std::fs::read(&target).unwrap();
+        let sidecar_before = std::fs::read(sidecar_path(&state)).unwrap();
+
+        let request = RestoreRequest {
             project_root: project.path(),
             state_dir: &state,
-            db_path: &db,
-            exe: &exe,
             store: &store,
-            assume_yes: true,
         };
-
-        let plan = plan_edit(fixture.name(), &request, EditMode::Additive).unwrap();
-        let mut output = Vec::new();
-        let crash_err = apply_plan_with_fault(
-            &plan,
+        let mut out = Vec::new();
+        let err = disconnect_restore_with_fault(
+            fixture.name(),
             &request,
-            Some(ApplyFault::CrashAfterTargetWrite),
-            &mut output,
+            Some(ApplyFault::SidecarWrite),
+            &mut Cursor::new("n\n"),
+            &mut out,
         )
-        .expect_err("simulated crash must return an error");
-        assert_no_canary(&crash_err, "crash error");
-
-        let pending_file = pending_sidecar_path(&state);
-        assert!(
-            pending_file.is_file(),
-            "{}: pending sidecar commit marker must exist after crash",
-            fixture.name()
-        );
-        let pending_text = std::fs::read_to_string(&pending_file).unwrap();
-        assert_no_canary(&pending_text, "pending sidecar commit marker");
-
-        let target_after_crash = std::fs::read(&target).unwrap();
-
-        // On restart, planning, applying, connecting, or restoring must detect the
-        // incomplete sidecar commit and report a conflict without rewriting the target.
-        let plan_err = plan_edit(fixture.name(), &request, EditMode::Additive)
-            .expect_err("plan_edit must report conflict on incomplete sidecar commit");
-        assert!(
-            plan_err.contains("conflict") && plan_err.contains("incomplete sidecar commit"),
-            "{}: {plan_err}",
-            fixture.name()
-        );
-
-        let mut out2 = Vec::new();
-        let apply_err = apply_plan(&plan, &request, &mut out2)
-            .expect_err("apply_plan must report conflict on incomplete sidecar commit");
-        assert!(
-            apply_err.contains("conflict") && apply_err.contains("incomplete sidecar commit"),
-            "{}: {apply_err}",
-            fixture.name()
-        );
-
-        let (connect_res, _) =
-            run_connect_with_store(&project, &state, fixture.name(), true, "", &store);
-        let connect_err =
-            connect_res.expect_err("connect must report conflict on incomplete sidecar commit");
-        assert!(
-            connect_err.contains("conflict") && connect_err.contains("incomplete sidecar commit"),
-            "{}: {connect_err}",
-            fixture.name()
-        );
-
-        let (restore_res, _) = run_disconnect_with(&project, &state, fixture.name(), &store, "n\n");
-        let restore_err =
-            restore_res.expect_err("restore must report conflict on incomplete sidecar commit");
-        assert!(
-            restore_err.contains("conflict") && restore_err.contains("incomplete sidecar commit"),
-            "{}: {restore_err}",
-            fixture.name()
-        );
-
-        let routes_ctx = BypassContext {
-            project_root: project.path(),
-            state_dir: &state,
-            home: None,
-            opencode_config_dir: None,
-            db_path: Some(&db),
-            exe: Some(&exe),
-        };
-        let routes_err = inspect_routes(&routes_ctx, &db)
-            .expect_err("inspect_routes must report conflict on incomplete sidecar commit");
-        assert!(
-            routes_err.contains("conflict") && routes_err.contains("incomplete sidecar commit"),
-            "{}: {routes_err}",
-            fixture.name()
-        );
-
+        .expect_err("simulated restore sidecar failure must return an error");
+        assert!(err.contains("sidecar"), "{}: {err}", fixture.name());
+        assert_no_canary(&err, "restore sidecar failure error");
         assert_eq!(
             std::fs::read(&target).unwrap(),
-            target_after_crash,
-            "{}: target was rewritten despite incomplete sidecar commit",
+            connected_before,
+            "{}: target not compensated on restore sidecar failure",
+            fixture.name()
+        );
+        assert_eq!(
+            std::fs::read(sidecar_path(&state)).unwrap(),
+            sidecar_before,
+            "{}: sidecar changed despite write failure",
+            fixture.name()
+        );
+        assert!(!pending_sidecar_path(&state).exists());
+
+        // Crash after target write during restore leaves pending marker and blocks retries.
+        let mut out2 = Vec::new();
+        let crash_err = disconnect_restore_with_fault(
+            fixture.name(),
+            &request,
+            Some(ApplyFault::CrashAfterTargetWrite),
+            &mut Cursor::new("n\n"),
+            &mut out2,
+        )
+        .expect_err("simulated restore crash must return an error");
+        assert_no_canary(&crash_err, "restore crash error");
+        assert!(pending_sidecar_path(&state).is_file());
+        let retry_err = disconnect_restore_with_fault(
+            fixture.name(),
+            &request,
+            None,
+            &mut Cursor::new("n\n"),
+            &mut Vec::new(),
+        )
+        .expect_err("retry after restore crash must report conflict");
+        assert!(
+            retry_err.contains("conflict") && retry_err.contains("incomplete sidecar commit"),
+            "{}: {retry_err}",
             fixture.name()
         );
     }
