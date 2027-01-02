@@ -13,14 +13,14 @@
   - `verify-cli.ps1` driving `target/debug/kalari.exe` through AC1 both orders, AC2 database conflict, AC3 legacy restore
   - `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace`
 - Artifacts:
-  - `C:\Users\rohit\AppData\Local\Temp\opencode\proof\46\2027-01-02T040000Z\shared-entry-tests.log`
-  - `C:\Users\rohit\AppData\Local\Temp\opencode\proof\46\2027-01-02T040000Z\unknown-consumer-test.log`
-  - `C:\Users\rohit\AppData\Local\Temp\opencode\proof\46\2027-01-02T040000Z\shared-rebind-test.log`
-  - `C:\Users\rohit\AppData\Local\Temp\opencode\proof\46\2027-01-02T040000Z\cli-scenarios.log`
-  - `C:\Users\rohit\AppData\Local\Temp\opencode\proof\46\2027-01-02T040000Z\verify-cli.ps1`
-  - `C:\Users\rohit\AppData\Local\Temp\opencode\proof\46\2027-01-02T040000Z\workspace-test.log`
-  - `C:\Users\rohit\AppData\Local\Temp\opencode\proof\46\2027-01-02T040000Z\fmt-check.log`
-  - `C:\Users\rohit\AppData\Local\Temp\opencode\proof\46\2027-01-02T040000Z\clippy.log`
+  - `https://github.com/rnair86/kalari/blob/755d7548ffeb859fa924c30e2f7e038f326b0dee/2027-01-02T040000Z/shared-entry-tests.log`
+  - `https://github.com/rnair86/kalari/blob/755d7548ffeb859fa924c30e2f7e038f326b0dee/2027-01-02T040000Z/unknown-consumer-test.log`
+  - `https://github.com/rnair86/kalari/blob/755d7548ffeb859fa924c30e2f7e038f326b0dee/2027-01-02T040000Z/shared-rebind-test.log`
+  - `https://github.com/rnair86/kalari/blob/755d7548ffeb859fa924c30e2f7e038f326b0dee/2027-01-02T040000Z/cli-scenarios.log`
+  - `https://github.com/rnair86/kalari/blob/755d7548ffeb859fa924c30e2f7e038f326b0dee/2027-01-02T040000Z/verify-cli.ps1`
+  - `https://github.com/rnair86/kalari/blob/755d7548ffeb859fa924c30e2f7e038f326b0dee/2027-01-02T040000Z/workspace-test.log`
+  - `https://github.com/rnair86/kalari/blob/755d7548ffeb859fa924c30e2f7e038f326b0dee/2027-01-02T040000Z/fmt-check.log`
+  - `https://github.com/rnair86/kalari/blob/755d7548ffeb859fa924c30e2f7e038f326b0dee/2027-01-02T040000Z/clippy.log`
 
 ### Earlier runs (preserved)
 - `2027-01-02T000000Z` at `8d991eecc8448ef29cb515ce4d1d93b80f6d5532` (initial implementation)
