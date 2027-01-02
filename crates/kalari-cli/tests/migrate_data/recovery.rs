@@ -25,6 +25,7 @@ fn prepare_fixture(profile: &Profile, operation_id: &str) -> (MigrationPlan, Mig
         state_dir: &source_root,
         home: None,
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: None,
         exe: None,
     };

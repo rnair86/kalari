@@ -15,6 +15,7 @@ pub struct DoctorRequest<'a> {
     pub db_path: &'a Path,
     pub home: Option<&'a Path>,
     pub opencode_config_dir: Option<&'a Path>,
+    pub muse_config_dir: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +84,7 @@ pub fn run_doctor(
         state_dir,
         home: request.home,
         opencode_config_dir: request.opencode_config_dir,
+        muse_config_dir: request.muse_config_dir,
         db_path: Some(request.db_path),
         exe: trusted_exe.as_deref(),
     };

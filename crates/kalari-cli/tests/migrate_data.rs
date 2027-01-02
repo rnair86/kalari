@@ -899,6 +899,7 @@ fn change_the_source_before_locking_in_child() {
         from: None,
         home: None,
         opencode_config_dir: None,
+        muse_config_dir: None,
     };
     let plan = plan_migration(&request).unwrap();
     std::fs::create_dir(plan.destination.parent().unwrap()).unwrap();
@@ -1230,6 +1231,7 @@ fn dump_companions_in_child() {
         from: None,
         home: None,
         opencode_config_dir: None,
+        muse_config_dir: None,
     })
     .unwrap();
     for companion in &plan.companions {

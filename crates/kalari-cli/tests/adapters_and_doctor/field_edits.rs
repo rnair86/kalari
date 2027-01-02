@@ -796,6 +796,7 @@ fn incomplete_sidecar_commit_is_detected_on_restart_as_conflict_before_rewriting
                 state_dir: &state,
                 home: None,
                 opencode_config_dir: None,
+                muse_config_dir: None,
                 db_path: Some(&db),
                 exe: Some(&exe),
             };

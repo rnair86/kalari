@@ -14,6 +14,7 @@ fn planned_routes(profile: &Profile) -> MigrationPlan {
         state_dir: &source_root,
         home: None,
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: None,
         exe: None,
     };

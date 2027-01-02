@@ -294,7 +294,7 @@ fn unlisted_consumer_name_is_not_inferred_as_an_owner() {
     let target_before = std::fs::read(project.path().join(".mcp.json")).unwrap();
     let sidecar_before = std::fs::read(sidecar_path(&state)).unwrap();
 
-    let (result, output) = run_disconnect_with(&project, &state, "muse-code", &store, "n\n");
+    let (result, output) = run_disconnect_with(&project, &state, "future-agent", &store, "n\n");
     let error = result.expect_err("an agent not listed on the record must stay unknown");
     assert!(error.contains("unknown agent"), "{error}\n{output}");
     assert_eq!(
@@ -652,6 +652,7 @@ fn shared_entry_after_owner_release_remains_managed_for_inventory_and_audit() {
         state_dir: &state,
         home: None,
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: Some(&db),
         exe: Some(&exe),
     };
@@ -717,7 +718,7 @@ fn unknown_consumer_without_sidecar_does_not_create_state() {
     let project = TempDir::new().unwrap();
     let state = project.path().join("state");
     let store = kalari_core::InMemorySecretStore::default();
-    let (result, output) = run_disconnect_with(&project, &state, "muse-code", &store, "n\n");
+    let (result, output) = run_disconnect_with(&project, &state, "future-agent", &store, "n\n");
     let error = result.expect_err("unknown consumer without sidecar must stay unknown");
     assert!(error.contains("unknown agent"), "{error}\n{output}");
     assert!(!state.exists(), "unknown agent must not create state files");
@@ -813,6 +814,7 @@ fn shared_entry_audit_prefers_exact_project_root_over_alias_record() {
         state_dir: &state,
         home: None,
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: Some(&db),
         exe: Some(&exe_path),
     };
@@ -859,6 +861,7 @@ fn shared_entry_audit_matches_aliased_project_root_and_target() {
             state_dir: &state,
             home: None,
             opencode_config_dir: None,
+            muse_config_dir: None,
             db_path: Some(&db),
             exe: Some(&exe_path),
         };
@@ -869,4 +872,129 @@ fn shared_entry_audit_matches_aliased_project_root_and_target() {
         assert!(report.bypasses.is_empty(), "{root:?}: {report:?}");
         assert!(report.errors.is_empty(), "{root:?}: {report:?}");
     }
+}
+
+/// Issue #47 AC3: Muse attaches to the route Claude Code owns without
+/// rewriting the target or its backup, and disconnecting Muse leaves the
+/// shared entry usable until Claude Code releases it last.
+#[test]
+fn muse_connect_attaches_to_claude_owned_entry_and_disconnect_retains_it() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+    let original = AdapterFixture::ClaudeCode.read_config(&project);
+    let store = kalari_core::InMemorySecretStore::default();
+
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("claude connect failed: {err}\n{output}"));
+    let target = project.path().join(".mcp.json");
+    let connected = std::fs::read(&target).unwrap();
+    let backup_before = read_backup(&state);
+
+    let (result, output) = run_connect_with_store(&project, &state, "muse-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("muse attach failed: {err}\n{output}"));
+    assert!(
+        output.contains("Attaching muse-code to shared target"),
+        "{output}"
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        connected,
+        "muse attach rewrote the shared target"
+    );
+    assert_eq!(
+        read_backup(&state),
+        backup_before,
+        "muse attach rewrote the backup"
+    );
+    let sidecar = read_sidecar(&state);
+    assert_eq!(
+        sidecar["entries"][0]["consumers"],
+        json!(["claude-code", "muse-code"]),
+        "{sidecar}"
+    );
+
+    let (result, output) = run_disconnect_with(&project, &state, "muse-code", &store, "n\n");
+    result.unwrap_or_else(|err| panic!("muse disconnect failed: {err}\n{output}"));
+    assert!(
+        output.contains("shared") && output.contains("may still see"),
+        "{output}"
+    );
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        connected,
+        "disconnecting muse removed the entry claude-code still owns"
+    );
+    assert_eq!(
+        read_sidecar(&state)["entries"][0]["consumers"],
+        json!(["claude-code"])
+    );
+
+    let (result, output) = run_disconnect_with(&project, &state, "claude-code", &store, "n\n");
+    result.unwrap_or_else(|err| panic!("claude disconnect failed: {err}\n{output}"));
+    assert_eq!(
+        AdapterFixture::ClaudeCode.read_config(&project),
+        original,
+        "final release did not restore the original config"
+    );
+    assert!(
+        read_sidecar(&state)["entries"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "final release did not clear the record"
+    );
+}
+
+/// Issue #47 AC2: an incompatible user-owned `kalari` entry is reported as a
+/// conflict; connecting Muse never falls back to writing user settings.
+#[test]
+fn muse_connect_conflicts_with_incompatible_entry_without_global_fallback() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let target = project.path().join(".mcp.json");
+    let foreign = json!({
+        "mcpServers": {
+            "kalari": {
+                "type": "stdio",
+                "command": "someone-elses-kalari",
+                "args": ["serve", "--project", "/elsewhere", "--db", "/elsewhere/kalari.db"]
+            },
+            "demo": { "type": "stdio", "command": "demo-server" }
+        }
+    });
+    std::fs::write(&target, serde_json::to_string_pretty(&foreign).unwrap()).unwrap();
+    let before = std::fs::read(&target).unwrap();
+
+    let store = kalari_core::InMemorySecretStore::default();
+    let (result, output) = run_connect_with_store(&project, &state, "muse-code", true, "", &store);
+    let error = result.expect_err("incompatible entry must be refused");
+    assert!(error.contains("kalari"), "{error}\n{output}");
+    assert_eq!(
+        std::fs::read(&target).unwrap(),
+        before,
+        "conflict rewrote .mcp.json"
+    );
+    // No global fallback: no `settings.json` may appear anywhere in the
+    // project tree, and no ownership record may be created.
+    fn contains_settings_file(dir: &std::path::Path) -> bool {
+        std::fs::read_dir(dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let path = entry.path();
+                path.file_name().is_some_and(|name| name == "settings.json")
+                    || (path.is_dir() && contains_settings_file(&path))
+            })
+        })
+    }
+    assert!(
+        !contains_settings_file(project.path()),
+        "connect fell back to muse user settings"
+    );
+    assert!(
+        !sidecar_path(&state).exists(),
+        "conflict wrote a sidecar record"
+    );
 }

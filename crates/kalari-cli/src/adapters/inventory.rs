@@ -211,9 +211,15 @@ fn find_manual_references(
         .flat_map(|root| format.project_configs(root))
         .chain(format.global_configs(context));
     for path in configs {
+        // A record owns its physical target for every format that shares
+        // the validated section (Claude Code and Muse Code on `.mcp.json`),
+        // so a managed entry is never also reported as a manual reference
+        // for the sibling client.
         let record = records.iter().find(|record| {
-            super::record_matches_agent(record, format.name())
-                && same_location(Path::new(&record.target_path), &path)
+            same_location(Path::new(&record.target_path), &path)
+                && (super::record_matches_agent(record, format.name())
+                    || super::validate_managed_record(record)
+                        .is_ok_and(|validation| validation.section == format.servers_section()))
         });
         let text = match read_optional(&path) {
             Ok(Some(text)) => Ok(text),

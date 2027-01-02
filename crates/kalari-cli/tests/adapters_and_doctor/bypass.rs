@@ -19,6 +19,7 @@ fn bypass_context<'a>(
         state_dir: state,
         home,
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: None,
         exe: None,
     }
@@ -118,6 +119,7 @@ fn doctor_reports_keychain_config_and_project_and_global_bypasses_without_editin
         db_path: &db_path,
         home: Some(home.path()),
         opencode_config_dir: Some(&opencode_dir),
+        muse_config_dir: None,
     };
     let mut output = Vec::new();
     let report = run_doctor(&request, &LockedSecretStore, &mut output).unwrap();
@@ -149,6 +151,7 @@ fn doctor_reports_keychain_config_and_project_and_global_bypasses_without_editin
         db_path: &clean_db,
         home: Some(empty_home.path()),
         opencode_config_dir: None,
+        muse_config_dir: None,
     };
     let store = InMemorySecretStore::default();
     let mut output = Vec::new();
@@ -237,6 +240,7 @@ fn opencode_project_bypasses_are_flagged_for_root_and_dot_opencode_configs() {
             state_dir: &state,
             home: None,
             opencode_config_dir: None,
+            muse_config_dir: None,
             db_path: None,
             exe: None,
         };
@@ -257,6 +261,7 @@ fn opencode_project_bypasses_are_flagged_for_root_and_dot_opencode_configs() {
             db_path: &db_path,
             home: Some(empty_home.path()),
             opencode_config_dir: None,
+            muse_config_dir: None,
         };
         let mut output = Vec::new();
         let report = run_doctor(&request, &store, &mut output).unwrap();
@@ -303,6 +308,7 @@ fn doctor_does_not_report_bypass_ok_when_a_config_cannot_be_parsed() {
         db_path: &db_path,
         home: Some(empty_home.path()),
         opencode_config_dir: None,
+        muse_config_dir: None,
     };
     let store = InMemorySecretStore::default();
     let mut output = Vec::new();
@@ -337,6 +343,7 @@ fn bypass_audit_keeps_scanning_after_a_malformed_config() {
         state_dir: &state,
         home: Some(home.path()),
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: None,
         exe: None,
     };
@@ -359,6 +366,7 @@ fn bypass_audit_keeps_scanning_after_a_malformed_config() {
         db_path: &db_path,
         home: Some(home.path()),
         opencode_config_dir: None,
+        muse_config_dir: None,
     };
     let store = InMemorySecretStore::default();
     let mut output = Vec::new();
@@ -419,6 +427,7 @@ fn bypass_detection_flags_modified_managed_entry_and_cmd_shim() {
         state_dir: &state,
         home: Some(home.path()),
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: None,
         exe: None,
     };
@@ -503,6 +512,7 @@ fn bypass_audit_requires_trusted_kalari_executable_and_matching_paths() {
         state_dir: &state,
         home: None,
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: Some(&db_path),
         exe: Some(&exe),
     };
@@ -651,6 +661,7 @@ fn bypass_audit_accepts_omitted_db_when_default_matches() {
         state_dir: &state,
         home: None,
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: Some(&default_db),
         exe: Some(&exe),
     };
@@ -702,6 +713,7 @@ fn bypass_audit_accepts_omitted_db_when_default_matches() {
         state_dir: &state,
         home: None,
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: Some(&default_db),
         exe: Some(&exe),
     };
@@ -797,6 +809,7 @@ fn bypass_audit_rejects_bare_and_relative_kalari_invocations() {
         state_dir: &state,
         home: Some(home.path()),
         opencode_config_dir: None,
+        muse_config_dir: None,
         db_path: Some(&db_path),
         exe: Some(&exe),
     };
@@ -821,4 +834,116 @@ fn bypass_audit_rejects_bare_and_relative_kalari_invocations() {
         "{report:?}"
     );
     assert!(!keys.contains(&"trusted"), "{report:?}");
+}
+
+/// Issue #47: nonempty `XDG_CONFIG_HOME` overrides resolve against the
+/// actual home when relative (never the process working directory), and
+/// empty or absent values fall back to `<home>/.config/muse`.
+#[test]
+fn muse_config_dir_resolves_xdg_overrides_against_home() {
+    use kalari_cli::adapters::muse_config_dir;
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+
+    let home = TempDir::new().unwrap();
+    let xdg_abs = TempDir::new().unwrap();
+
+    assert_eq!(
+        muse_config_dir(Some(xdg_abs.path().as_os_str()), Some(home.path())),
+        Some(xdg_abs.path().join("muse")),
+        "absolute XDG_CONFIG_HOME wins over home"
+    );
+    assert_eq!(
+        muse_config_dir(
+            Some(OsString::from("relative-xdg").as_os_str()),
+            Some(home.path())
+        ),
+        Some(home.path().join("relative-xdg").join("muse")),
+        "relative XDG_CONFIG_HOME resolves against the actual home"
+    );
+    assert_eq!(
+        muse_config_dir(Some(OsString::new().as_os_str()), Some(home.path())),
+        Some(home.path().join(".config").join("muse")),
+        "empty XDG_CONFIG_HOME falls back to ~/.config/muse"
+    );
+    assert_eq!(
+        muse_config_dir(None, Some(home.path())),
+        Some(home.path().join(".config").join("muse")),
+        "absent XDG_CONFIG_HOME falls back to ~/.config/muse"
+    );
+    assert_eq!(
+        muse_config_dir(Some(OsString::from("relative-xdg").as_os_str()), None),
+        None,
+        "relative XDG_CONFIG_HOME without a home cannot be anchored"
+    );
+    assert_eq!(muse_config_dir(None, None), None);
+    assert_eq!(
+        muse_config_dir(Some(PathBuf::from("x").as_os_str()), Some(home.path())),
+        Some(home.path().join("x").join("muse"))
+    );
+}
+
+/// Issue #47: a direct entry in Muse user settings is reported as a global
+/// bypass for `muse-code`, and auditing/connecting never modifies the
+/// settings file (discovery is read-only; there is no global write path).
+#[test]
+fn muse_user_settings_direct_entries_are_reported_and_never_modified() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::MuseCode.write_no_secret_config(&project);
+
+    let muse_home = TempDir::new().unwrap();
+    let muse_dir = muse_home.path().join(".config").join("muse");
+    std::fs::create_dir_all(&muse_dir).unwrap();
+    let settings_path = muse_dir.join("settings.json");
+    std::fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&json!({
+            "mcpServers": {
+                "direct": { "type": "stdio", "command": "direct-server", "args": ["--serve"] }
+            },
+            "schema_version": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let settings_before = std::fs::read(&settings_path).unwrap();
+
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: Some(muse_home.path()),
+        opencode_config_dir: None,
+        muse_config_dir: None,
+        db_path: None,
+        exe: None,
+    };
+    let report = adapter_for("muse-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    assert!(
+        report.bypasses.iter().any(|bypass| {
+            bypass.agent == "muse-code"
+                && bypass.scope == BypassScope::Global
+                && bypass.server_key == "direct"
+                && bypass.path == settings_path
+        }),
+        "{report:?}"
+    );
+    assert_eq!(
+        std::fs::read(&settings_path).unwrap(),
+        settings_before,
+        "bypass audit modified muse user settings"
+    );
+
+    // Connecting the project must not touch user settings either.
+    let (result, _) = run_connect_with(&project, &state, "muse-code", true, "");
+    result.unwrap();
+    assert_eq!(
+        std::fs::read(&settings_path).unwrap(),
+        settings_before,
+        "project connect modified muse user settings"
+    );
 }

@@ -1,4 +1,4 @@
-//! Project-local agent config adapters for Claude Code and OpenCode.
+//! Project-local agent config adapters for Claude Code, Muse Code and OpenCode.
 //!
 //! Keeps the authoritative managed state in `managed-configs.json` beside
 //! `kalari.db`, guarded by `kalari.lock` and atomic replacement.
@@ -7,6 +7,7 @@ pub mod claude_code;
 mod document;
 mod edit;
 mod inventory;
+pub mod muse_code;
 pub mod opencode;
 mod rebind;
 mod restore;
@@ -36,6 +37,7 @@ pub use edit::{
     ApplyFault, EditPlan, FieldChange, apply_plan, apply_plan_with_fault, plan_edit, preview_plan,
 };
 pub use inventory::{Backup, ManagedTarget, RouteInventory, TargetStatus, inspect_routes};
+pub use muse_code::MuseCodeAdapter;
 pub use opencode::OpenCodeAdapter;
 pub(crate) use rebind::plan_rebind;
 pub use rebind::{DatabaseEdit, Rebind, TargetPatch};
@@ -49,8 +51,9 @@ pub(crate) use sidecar::{backup_path_for, parse_sidecar};
 pub const KALARI_SERVER_KEY: &str = "kalari";
 
 pub const CLAUDE_CODE_AGENT: &str = "claude-code";
+pub const MUSE_CODE_AGENT: &str = "muse-code";
 pub const OPENCODE_AGENT: &str = "opencode";
-const ADAPTER_NAMES: [&str; 2] = [CLAUDE_CODE_AGENT, OPENCODE_AGENT];
+const ADAPTER_NAMES: [&str; 3] = [CLAUDE_CODE_AGENT, MUSE_CODE_AGENT, OPENCODE_AGENT];
 
 /// Connection request shared by both adapters.
 pub struct ConnectRequest<'a> {
@@ -75,6 +78,8 @@ pub struct BypassContext<'a> {
     pub state_dir: &'a Path,
     pub home: Option<&'a Path>,
     pub opencode_config_dir: Option<&'a Path>,
+    /// Muse config directory holding `settings.json` (read-only inventory).
+    pub muse_config_dir: Option<&'a Path>,
     /// Database path used to verify unmanaged `kalari` entries.
     pub db_path: Option<&'a Path>,
     /// Trusted Kalari executable override for unmanaged entry verification
@@ -177,6 +182,7 @@ pub(super) struct ScrubbedServer {
 fn new_adapter(name: &str) -> Option<Box<dyn AgentAdapter>> {
     match name {
         CLAUDE_CODE_AGENT => Some(Box::new(ClaudeCodeAdapter)),
+        MUSE_CODE_AGENT => Some(Box::new(MuseCodeAdapter)),
         OPENCODE_AGENT => Some(Box::new(OpenCodeAdapter)),
         _ => None,
     }
@@ -185,6 +191,7 @@ fn new_adapter(name: &str) -> Option<Box<dyn AgentAdapter>> {
 fn format_for(name: &str) -> Option<&'static dyn Format> {
     match name {
         CLAUDE_CODE_AGENT => Some(&claude_code::ClaudeFormat),
+        MUSE_CODE_AGENT => Some(&muse_code::MuseCodeFormat),
         OPENCODE_AGENT => Some(&opencode::OpenCodeFormat),
         _ => None,
     }
@@ -203,7 +210,7 @@ pub(super) fn unknown_agent_error(name: &str) -> String {
     format!("unknown agent '{name}'; expected {expected}")
 }
 
-/// Look up an adapter by the CLI name (`claude-code` or `opencode`).
+/// Look up an adapter by the CLI name (`claude-code`, `muse-code` or `opencode`).
 pub fn adapter_for(name: &str) -> Result<Box<dyn AgentAdapter>, String> {
     new_adapter(name).ok_or_else(|| unknown_agent_error(name))
 }
@@ -244,6 +251,32 @@ pub fn home_dir_from_env() -> Option<PathBuf> {
         .filter_map(std::env::var_os)
         .find(|value| !value.is_empty())
         .map(PathBuf::from)
+}
+
+/// Resolve Muse's config directory from an `XDG_CONFIG_HOME` value and the
+/// user's home. A nonempty absolute override wins; a nonempty relative
+/// override is resolved against the actual home (never the process working
+/// directory, which differs per launch on Windows). Empty or absent values
+/// fall back to `<home>/.config/muse`.
+pub fn muse_config_dir(
+    xdg_config_home: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home
+        && !xdg.is_empty()
+    {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return Some(path.join("muse"));
+        }
+        return home.map(|home| home.join(&path).join("muse"));
+    }
+    home.map(|home| home.join(".config").join("muse"))
+}
+
+/// Locate Muse's config directory from the environment.
+pub fn muse_config_dir_from_env(home: Option<&Path>) -> Option<PathBuf> {
+    muse_config_dir(std::env::var_os("XDG_CONFIG_HOME").as_deref(), home)
 }
 
 /// Locate OpenCode's global config directory from the environment.

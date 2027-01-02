@@ -528,6 +528,7 @@ fn contract_migration_path_reports_ready_and_rebinds_only_database() {
             state_dir: &state,
             home: None,
             opencode_config_dir: None,
+            muse_config_dir: None,
             db_path: Some(&source_db),
             exe: Some(&exe()),
         };
