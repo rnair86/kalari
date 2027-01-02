@@ -55,44 +55,455 @@ pub(crate) fn run_connect_with_store(
     (result, String::from_utf8(output).unwrap())
 }
 
-pub(crate) fn write_claude_config(project: &TempDir) {
-    let config = json!({
-        "mcpServers": {
-            "demo": {
-                "type": "stdio",
-                "command": "demo-server",
-                "args": [format!("--token={CANARY_ARG}")],
-                "env": { "API_KEY": CANARY_ENV, "MODE": "fast" }
+/// The two original project-local adapters, exposed through one fixture so
+/// shared contract tests run the same checks against both.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AdapterFixture {
+    ClaudeCode,
+    OpenCode,
+}
+
+pub(crate) const ADAPTER_FIXTURES: [AdapterFixture; 2] =
+    [AdapterFixture::ClaudeCode, AdapterFixture::OpenCode];
+
+impl AdapterFixture {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "claude-code",
+            Self::OpenCode => "opencode",
+        }
+    }
+
+    pub(crate) fn target_path(self, project: &TempDir) -> PathBuf {
+        let name = match self {
+            Self::ClaudeCode => ".mcp.json",
+            Self::OpenCode => "opencode.json",
+        };
+        project.path().join(name)
+    }
+
+    pub(crate) fn servers_section(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "mcpServers",
+            Self::OpenCode => "mcp.servers",
+        }
+    }
+
+    pub(crate) fn servers_pointer(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "/mcpServers",
+            Self::OpenCode => "/mcp/servers",
+        }
+    }
+
+    fn base_config(self) -> Value {
+        match self {
+            Self::ClaudeCode => json!({
+                "mcpServers": {
+                    "demo": {
+                        "type": "stdio",
+                        "command": "demo-server",
+                        "args": [format!("--token={CANARY_ARG}")],
+                        "env": { "API_KEY": CANARY_ENV, "MODE": "fast" }
+                    }
+                },
+                "otherSetting": true
+            }),
+            Self::OpenCode => json!({
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {
+                    "servers": {
+                        "demo": {
+                            "type": "local",
+                            "command": ["demo-server", "--api-key", CANARY_ARG],
+                            "environment": { "API_KEY": CANARY_ENV, "MODE": "fast" }
+                        }
+                    }
+                },
+                "theme": "dark"
+            }),
+        }
+    }
+
+    fn write_config(self, project: &TempDir, config: &Value) {
+        std::fs::write(
+            self.target_path(project),
+            serde_json::to_string_pretty(config).unwrap(),
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn write_populated(self, project: &TempDir) {
+        self.write_config(project, &self.base_config());
+    }
+
+    /// A populated config without synthetic credentials, for CLI round trips
+    /// that use the host OS keychain.
+    pub(crate) fn write_no_secret_config(self, project: &TempDir) {
+        let config = match self {
+            Self::ClaudeCode => json!({
+                "mcpServers": {
+                    "demo": {
+                        "type": "stdio",
+                        "command": "demo-server",
+                        "env": { "MODE": "fast" }
+                    }
+                },
+                "otherSetting": true
+            }),
+            Self::OpenCode => json!({
+                "$schema": "https://opencode.ai/config.json",
+                "mcp": {
+                    "servers": {
+                        "demo": {
+                            "type": "local",
+                            "command": ["demo-server"],
+                            "environment": { "MODE": "fast" }
+                        }
+                    }
+                },
+                "theme": "dark"
+            }),
+        };
+        self.write_config(project, &config);
+    }
+
+    pub(crate) fn read_config(self, project: &TempDir) -> Value {
+        let path = self.target_path(project);
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|err| panic!("{} is not valid JSON: {err}", path.display()))
+    }
+
+    pub(crate) fn server_entry(self, project: &TempDir, key: &str) -> Option<Value> {
+        let config = self.read_config(project);
+        let pointer = format!("{}/{key}", self.servers_pointer());
+        config.pointer(&pointer).cloned()
+    }
+
+    /// `keychain:<account>` entries `connect` creates from the populated
+    /// fixture config.
+    pub(crate) fn secret_pairs(self) -> Vec<(&'static str, String)> {
+        match self {
+            Self::ClaudeCode => vec![
+                ("demo/API_KEY", CANARY_ENV.to_string()),
+                ("demo/TOKEN", format!("--token={CANARY_ARG}")),
+            ],
+            Self::OpenCode => vec![
+                ("demo/API_KEY", CANARY_ENV.to_string()),
+                ("demo/API_KEY_2", CANARY_ARG.to_string()),
+            ],
+        }
+    }
+
+    pub(crate) fn assert_store_seeded(self, store: &InMemorySecretStore) {
+        for (account, value) in self.secret_pairs() {
+            assert_eq!(
+                stored(store, account).as_deref(),
+                Some(value.as_str()),
+                "{} keychain account {account}",
+                self.name()
+            );
+        }
+    }
+
+    fn decode_entry(self, entry: &Value) -> (String, Vec<String>) {
+        let strings = |value: &Value, field: &str| -> Vec<String> {
+            value
+                .as_array()
+                .unwrap_or_else(|| panic!("{} '{field}' must be an array", self.name()))
+                .iter()
+                .map(|item| {
+                    item.as_str()
+                        .unwrap_or_else(|| panic!("{} '{field}' must hold strings", self.name()))
+                        .to_string()
+                })
+                .collect()
+        };
+        match self {
+            Self::ClaudeCode => {
+                let command = entry["command"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{} 'command' must be a string", self.name()))
+                    .to_string();
+                (command, strings(&entry["args"], "args"))
             }
-        },
-        "otherSetting": true
-    });
-    std::fs::write(
-        project.path().join(".mcp.json"),
-        serde_json::to_string_pretty(&config).unwrap(),
-    )
-    .unwrap();
+            Self::OpenCode => {
+                let mut command = strings(&entry["command"], "command");
+                let program = command.remove(0);
+                (program, command)
+            }
+        }
+    }
+
+    /// Decode the managed entry and check its exact executable, arguments and
+    /// format-specific shape.
+    pub(crate) fn assert_points_to_kalari(
+        self,
+        entry: &Value,
+        project_root: &Path,
+        db_path: &Path,
+    ) {
+        let object = entry
+            .as_object()
+            .unwrap_or_else(|| panic!("{} entry must be an object", self.name()));
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        match self {
+            Self::ClaudeCode => {
+                assert_eq!(entry["type"], "stdio", "{}", self.name());
+                assert_eq!(keys, ["args", "command", "type"], "{}", self.name());
+            }
+            Self::OpenCode => {
+                assert_eq!(entry["type"], "local", "{}", self.name());
+                assert_eq!(keys, ["command", "type"], "{}", self.name());
+            }
+        }
+        let (command, args) = self.decode_entry(entry);
+        let expected_exe = exe();
+        assert_eq!(
+            Path::new(&command),
+            expected_exe.as_path(),
+            "{} command",
+            self.name()
+        );
+        let project = std::path::absolute(project_root).unwrap();
+        let db = std::path::absolute(db_path).unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "serve".to_string(),
+                "--project".to_string(),
+                project.to_string_lossy().into_owned(),
+                "--db".to_string(),
+                db.to_string_lossy().into_owned(),
+            ],
+            "{} launch args",
+            self.name()
+        );
+    }
+
+    fn unrelated_pointer(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "/otherSetting",
+            Self::OpenCode => "/theme",
+        }
+    }
+
+    fn unrelated_replacement(self) -> Value {
+        match self {
+            Self::ClaudeCode => json!(false),
+            Self::OpenCode => json!("light"),
+        }
+    }
+
+    pub(crate) fn assert_unrelated_original(self, config: &Value) {
+        match self {
+            Self::ClaudeCode => assert_eq!(config["otherSetting"], true, "claude otherSetting"),
+            Self::OpenCode => {
+                assert_eq!(config["$schema"], "https://opencode.ai/config.json");
+                assert_eq!(config["theme"], "dark");
+            }
+        }
+    }
+
+    fn manual_server(self) -> Value {
+        match self {
+            Self::ClaudeCode => {
+                json!({ "type": "stdio", "command": "manual-server", "args": ["--serve"] })
+            }
+            Self::OpenCode => json!({ "type": "local", "command": ["manual-server", "--serve"] }),
+        }
+    }
+
+    /// Change an unrelated setting, add an unrelated top-level field and add a
+    /// direct server after `connect`.
+    pub(crate) fn apply_hand_edit(self, project: &TempDir) {
+        let mut config = self.read_config(project);
+        let pointer = self.unrelated_pointer();
+        *config.pointer_mut(pointer).unwrap() = self.unrelated_replacement();
+        config["userEdit"] = json!({ "keep": true });
+        config
+            .pointer_mut(self.servers_pointer())
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .insert("manual".to_string(), self.manual_server());
+        self.write_config(project, &config);
+    }
+
+    pub(crate) fn assert_hand_edit_survived(self, project: &TempDir) {
+        let config = self.read_config(project);
+        let unrelated = config.pointer(self.unrelated_pointer()).cloned();
+        assert_eq!(
+            unrelated,
+            Some(self.unrelated_replacement()),
+            "{} unrelated setting",
+            self.name()
+        );
+        assert_eq!(config["userEdit"]["keep"], true, "{}", self.name());
+        let manual = config
+            .pointer(&format!("{}/manual", self.servers_pointer()))
+            .cloned();
+        assert_eq!(
+            manual,
+            Some(self.manual_server()),
+            "{} manual server",
+            self.name()
+        );
+        assert!(
+            config
+                .pointer(&format!("{}/kalari", self.servers_pointer()))
+                .is_none(),
+            "{} kept managed entry",
+            self.name()
+        );
+    }
+
+    pub(crate) fn set_managed_command(self, project: &TempDir, command: &str) {
+        let mut config = self.read_config(project);
+        let entry = config
+            .pointer_mut(&format!("{}/kalari", self.servers_pointer()))
+            .unwrap_or_else(|| panic!("{} has no managed entry", self.name()));
+        match self {
+            Self::ClaudeCode => entry["command"] = json!(command),
+            Self::OpenCode => entry["command"][0] = json!(command),
+        }
+        self.write_config(project, &config);
+    }
+
+    pub(crate) fn assert_demo_restored(self, project: &TempDir, refilled: bool) {
+        let mut expected = self.base_config();
+        let pointer = format!("{}/demo", self.servers_pointer());
+        let expected_demo = expected.pointer_mut(&pointer).unwrap();
+        if !refilled {
+            match self {
+                Self::ClaudeCode => {
+                    expected_demo["env"]["API_KEY"] = json!("");
+                    expected_demo["args"] = json!([""]);
+                }
+                Self::OpenCode => {
+                    expected_demo["environment"]["API_KEY"] = json!("");
+                    expected_demo["command"][2] = json!("");
+                }
+            }
+        }
+        let config = self.read_config(project);
+        assert_eq!(
+            config.pointer(&pointer),
+            Some(&*expected_demo),
+            "{} restored demo server",
+            self.name()
+        );
+        if !refilled {
+            assert_no_canary(
+                &serde_json::to_string(&config).unwrap(),
+                &format!("{} restored config", self.name()),
+            );
+        }
+    }
+
+    /// Malformed or structurally invalid files paired with the error text each
+    /// adapter should report. Every case embeds synthetic secrets.
+    pub(crate) fn invalid_configs(self) -> Vec<(&'static str, String)> {
+        match self {
+            Self::ClaudeCode => vec![
+                (
+                    "invalid JSON",
+                    format!(
+                        "{{\"mcpServers\": {{\"demo\": {{\"command\": \"demo-server\", \"env\": {{\"API_KEY\": \"{CANARY_ENV}\"}}"
+                    ),
+                ),
+                (
+                    "must be an object",
+                    format!("{{\"mcpServers\": [\"{CANARY_ENV}\", \"{CANARY_ARG}\"]}}"),
+                ),
+            ],
+            Self::OpenCode => vec![
+                (
+                    "invalid JSON",
+                    format!(
+                        "{{\"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\", \"{CANARY_ARG}\"], \"environment\": {{\"API_KEY\": \"{CANARY_ENV}\"}}"
+                    ),
+                ),
+                (
+                    "must be an object",
+                    format!("{{\"mcp\": {{\"servers\": [\"{CANARY_ENV}\", \"{CANARY_ARG}\"]}}}}"),
+                ),
+            ],
+        }
+    }
+
+    /// Whether the fixture exposes its managed entry to the migration rebind
+    /// path. Both original adapters do.
+    pub(crate) fn supports_migration_rebind(self) -> bool {
+        matches!(self, Self::ClaudeCode | Self::OpenCode)
+    }
+}
+
+pub(crate) fn write_claude_config(project: &TempDir) {
+    AdapterFixture::ClaudeCode.write_populated(project);
 }
 
 pub(crate) fn write_opencode_config(project: &TempDir) {
-    let config = json!({
-        "$schema": "https://opencode.ai/config.json",
-        "mcp": {
-            "servers": {
-                "demo": {
-                    "type": "local",
-                    "command": ["demo-server", "--api-key", CANARY_ARG],
-                    "environment": { "API_KEY": CANARY_ENV, "MODE": "fast" }
-                }
-            }
-        },
-        "theme": "dark"
-    });
-    std::fs::write(
-        project.path().join("opencode.json"),
-        serde_json::to_string_pretty(&config).unwrap(),
-    )
-    .unwrap();
+    AdapterFixture::OpenCode.write_populated(project);
+}
+
+pub(crate) fn connect_fixture(
+    fixture: AdapterFixture,
+    project: &TempDir,
+    state: &Path,
+    assume_yes: bool,
+    input: &str,
+    store: &dyn SecretStore,
+) -> (Result<(), String>, String) {
+    run_connect_with_store(project, state, fixture.name(), assume_yes, input, store)
+}
+
+pub(crate) fn restore_fixture(
+    fixture: AdapterFixture,
+    project: &TempDir,
+    state: &Path,
+    store: &dyn SecretStore,
+    input: &str,
+) -> (Result<(), String>, String) {
+    run_disconnect_with(project, state, fixture.name(), store, input)
+}
+
+/// Common read-only bypass runner for an isolated fixture.
+pub(crate) fn detect_fixture(
+    fixture: AdapterFixture,
+    project: &TempDir,
+    state: &Path,
+    home: Option<&Path>,
+) -> kalari_cli::adapters::BypassReport {
+    let db = state.join("kalari.db");
+    let exe = exe();
+    let context = kalari_cli::adapters::BypassContext {
+        project_root: project.path(),
+        state_dir: state,
+        home,
+        opencode_config_dir: None,
+        db_path: Some(&db),
+        exe: Some(&exe),
+    };
+    kalari_cli::adapters::adapter_for(fixture.name())
+        .unwrap_or_else(|err| panic!("{} fixture adapter missing: {err}", fixture.name()))
+        .detect_bypasses(&context)
+        .unwrap_or_else(|err| panic!("{} bypass detection failed: {err}", fixture.name()))
+}
+
+/// Connect a populated fixture with a fresh isolated state directory and store.
+pub(crate) fn connect_populated_fixture(
+    fixture: AdapterFixture,
+    project: &TempDir,
+) -> (PathBuf, InMemorySecretStore) {
+    let state = state_dir(project);
+    std::fs::create_dir_all(&state).unwrap();
+    fixture.write_populated(project);
+    let store = InMemorySecretStore::default();
+    let (result, output) = connect_fixture(fixture, project, &state, true, "", &store);
+    result.unwrap_or_else(|err| panic!("{} connect failed: {err}\n{output}", fixture.name()));
+    assert_no_canary(&output, &format!("{} connect output", fixture.name()));
+    (state, store)
 }
 
 pub(crate) fn assert_no_canary(text: &str, what: &str) {
