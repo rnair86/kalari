@@ -996,7 +996,7 @@ fn muse_connect_conflicts_with_incompatible_entry_without_global_fallback() {
         !contains_settings_file(project.path()),
         "connect fell back to muse user settings"
     );
-    // drive the real CLI with XDG_CONFIG_HOME pointed at the
+    // Drive the real CLI with XDG_CONFIG_HOME pointed at the
     // would-be Muse config dir; a global fallback would create
     // `<dir>/muse/settings.json` there. Connect must conflict instead.
     let cli_db = state.join("kalari.db");
