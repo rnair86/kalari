@@ -104,6 +104,42 @@ fn add_owner(profile: &Profile, project: &Path) {
 }
 
 #[test]
+fn shared_consumers_rebind_once_per_physical_target_and_survive() {
+    let profile = Profile::with_legacy();
+    edit_json(
+        &profile.legacy_db().with_file_name("managed-configs.json"),
+        |sidecar| {
+            sidecar["entries"][0]["consumers"] = json!(["claude-code", "muse-code"]);
+        },
+    );
+    let plan = planned_routes(&profile);
+    let targets: Vec<_> = plan
+        .targets
+        .iter()
+        .filter(|target| target.agent == "claude-code")
+        .collect();
+    assert_eq!(targets.len(), 1, "{:?}", plan.targets);
+    let rebind = prepare(&profile, &plan).unwrap();
+    assert_eq!(rebind.patches.len(), 2, "one patch per physical target");
+    let patch = patch_for(&rebind, &profile.claude_config());
+    assert_eq!(patch.edits.len(), 1);
+    assert_eq!(patch.edits[0].agent, "claude-code");
+
+    let sidecar: Value = serde_json::from_str(&rebind.sidecar.unwrap()).unwrap();
+    let record = sidecar["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["agent"] == "claude-code")
+        .unwrap();
+    assert_eq!(record["consumers"], json!(["claude-code", "muse-code"]));
+    let managed = record["managed_entries"]["kalari"]["args"][4]
+        .as_str()
+        .unwrap();
+    assert_eq!(managed, profile.new_db().to_str().unwrap());
+}
+
+#[test]
 fn two_owners_of_an_identical_route_share_one_patch() {
     let profile = Profile::with_legacy();
     let alias = project_alias(&profile);

@@ -211,9 +211,10 @@ fn find_manual_references(
         .flat_map(|root| format.project_configs(root))
         .chain(format.global_configs(context));
     for path in configs {
-        let record = records
-            .iter()
-            .find(|record| record.agent == format.name() && Path::new(&record.target_path) == path);
+        let record = records.iter().find(|record| {
+            super::record_matches_agent(record, format.name())
+                && same_location(Path::new(&record.target_path), &path)
+        });
         let text = match read_optional(&path) {
             Ok(Some(text)) => Ok(text),
             Ok(None) => continue,

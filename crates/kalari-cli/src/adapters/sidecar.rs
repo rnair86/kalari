@@ -34,7 +34,12 @@ pub enum EditMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedConfig {
     pub project_root: String,
+    /// Original owner agent. Also names the backup file for this record.
     pub agent: String,
+    /// Connected consumers of the owned entry. Empty on legacy single-owner
+    /// records, where `agent` is the only consumer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consumers: Vec<String>,
     pub target_path: String,
     /// Dotted location of the owned server section (e.g. `"mcpServers"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,6 +60,38 @@ pub struct ManagedConfig {
     pub secret_refs: Vec<String>,
     pub backup_path: Option<String>,
     pub synced_sha256: String,
+}
+
+impl ManagedConfig {
+    /// Unique connected consumers, falling back to the legacy owner agent.
+    pub fn effective_consumers(&self) -> Vec<String> {
+        let mut consumers = Vec::new();
+        if self.consumers.is_empty() {
+            if !self.agent.is_empty() {
+                consumers.push(self.agent.clone());
+            }
+        } else {
+            for consumer in &self.consumers {
+                if !consumer.is_empty() && !consumers.contains(consumer) {
+                    consumers.push(consumer.clone());
+                }
+            }
+        }
+        consumers
+    }
+
+    pub fn has_consumer(&self, agent: &str) -> bool {
+        self.effective_consumers()
+            .iter()
+            .any(|consumer| consumer == agent)
+    }
+
+    /// Upgrade a verified legacy single-owner record to an explicit consumer list.
+    pub fn ensure_consumers_upgraded(&mut self) {
+        if self.consumers.is_empty() {
+            self.consumers = self.effective_consumers();
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

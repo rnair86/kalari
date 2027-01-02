@@ -1,6 +1,6 @@
 //! `kalari connect <agent>` and `kalari disconnect <agent> --restore`.
 
-use crate::adapters::{ConnectRequest, RestoreRequest, adapter_for};
+use crate::adapters::{ConnectRequest, RestoreRequest, adapter_for, disconnect_agent};
 use std::io::{BufRead, Write};
 
 pub fn run_connect(
@@ -24,5 +24,5 @@ pub fn run_disconnect(
             "pass --restore to restore the saved configuration for {agent}"
         ));
     }
-    adapter_for(agent)?.disconnect_restore(request, input, output)
+    disconnect_agent(agent, request, input, output)
 }

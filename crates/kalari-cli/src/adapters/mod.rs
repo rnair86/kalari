@@ -25,6 +25,7 @@ use scrub::{
 };
 use serde_json::{Map, Value};
 use sidecar::read_sidecar;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, Write};
@@ -207,6 +208,20 @@ pub fn adapter_for(name: &str) -> Result<Box<dyn AgentAdapter>, String> {
     new_adapter(name).ok_or_else(|| unknown_agent_error(name))
 }
 
+/// Disconnect a registered adapter, or release an unregistered consumer that
+/// is explicitly listed on a validated shared ownership record.
+pub(crate) fn disconnect_agent(
+    agent: &str,
+    request: &RestoreRequest<'_>,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    match new_adapter(agent) {
+        Some(adapter) => adapter.disconnect_restore(request, input, output),
+        None => restore::disconnect_unregistered_consumer(agent, request, input, output),
+    }
+}
+
 /// All adapters in stable order for read-only audits.
 pub fn all_adapters() -> Vec<Box<dyn AgentAdapter>> {
     ADAPTER_NAMES
@@ -354,6 +369,260 @@ fn is_kalari_entry(format: &dyn Format, value: &Value) -> bool {
     format.has_standard_kalari_shape(value) && parse_kalari_invocation(format, value).is_some()
 }
 
+/// Classify why a live or stored entry differs from another exact entry.
+pub(super) fn conflicting_entry_reason(
+    format: &dyn Format,
+    actual: &Value,
+    expected: &Value,
+) -> &'static str {
+    let (Some(actual_object), Some(expected_object)) = (actual.as_object(), expected.as_object())
+    else {
+        return "conflicting shape";
+    };
+    if !format.has_standard_kalari_shape(actual)
+        || actual_object.len() != expected_object.len()
+        || expected_object
+            .keys()
+            .any(|key| !actual_object.contains_key(key))
+    {
+        return "conflicting shape";
+    }
+    let (Some(actual_command), Some(expected_command)) = (
+        format.kalari_command(actual),
+        format.kalari_command(expected),
+    ) else {
+        return "conflicting shape";
+    };
+    if actual_command.0 != expected_command.0 {
+        return "conflicting executable";
+    }
+    match (
+        parse_kalari_invocation(format, actual),
+        parse_kalari_invocation(format, expected),
+    ) {
+        (Some(actual), Some(expected)) => {
+            if actual.project != expected.project {
+                "conflicting project"
+            } else if actual.db != expected.db {
+                "conflicting database"
+            } else {
+                "conflicting shape"
+            }
+        }
+        _ => "conflicting shape",
+    }
+}
+
+/// Verify that the live target file still contains the exact stored managed
+/// entry for this record, uniquely defined in the validated section.
+pub(super) fn verify_live_managed_entry(
+    format: &dyn Format,
+    record: &ManagedConfig,
+    target: &Path,
+    target_text: &str,
+) -> Result<(), String> {
+    let doc = ConfigDocument::parse(format.document_format(), target_text, target)?;
+    if doc
+        .find_unique_last_argument_raw(
+            format.servers_section(),
+            KALARI_SERVER_KEY,
+            format.arguments_field(),
+        )
+        .is_none()
+    {
+        return Err(format!(
+            "shared entry '{}' in '{}' is missing or defined more than once",
+            KALARI_SERVER_KEY,
+            escape_control_chars(&target.display().to_string())
+        ));
+    }
+    let servers = doc.servers(format.servers_section(), target)?;
+    let actual = servers
+        .as_ref()
+        .and_then(|servers| servers.get(KALARI_SERVER_KEY))
+        .ok_or_else(|| {
+            format!(
+                "shared entry '{}' in '{}' is missing",
+                KALARI_SERVER_KEY,
+                escape_control_chars(&target.display().to_string())
+            )
+        })?;
+    let stored = record
+        .managed_entries
+        .get(KALARI_SERVER_KEY)
+        .ok_or_else(|| {
+            format!(
+                "record for '{}' does not own the '{}' entry",
+                escape_control_chars(&target.display().to_string()),
+                KALARI_SERVER_KEY
+            )
+        })?;
+    if actual != stored {
+        let reason = conflicting_entry_reason(format, actual, stored);
+        return Err(format!(
+            "shared entry '{}' in '{}' has a {reason} compared with the stored managed entry",
+            KALARI_SERVER_KEY,
+            escape_control_chars(&target.display().to_string())
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn record_matches_agent(record: &ManagedConfig, agent: &str) -> bool {
+    record.agent == agent || record.has_consumer(agent)
+}
+
+/// Indices for records consumed by `agent`, preferring an exact recorded
+/// project root before falling back to a physical path match.
+pub(super) fn record_indices_for_consumer(
+    entries: &[ManagedConfig],
+    agent: &str,
+    project_root: &Path,
+    project_root_str: &str,
+) -> Vec<usize> {
+    let exact: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.has_consumer(agent) && entry.project_root == project_root_str)
+        .map(|(index, _)| index)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.has_consumer(agent)
+                && inventory::same_location(Path::new(&entry.project_root), project_root)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Matching record for read-only audit, preferring an exact project root.
+pub(super) fn find_record_for_audit<'a>(
+    entries: &'a [ManagedConfig],
+    agent: &str,
+    project_root: &Path,
+    project_root_str: &str,
+) -> Option<&'a ManagedConfig> {
+    entries
+        .iter()
+        .find(|entry| record_matches_agent(entry, agent) && entry.project_root == project_root_str)
+        .or_else(|| {
+            entries.iter().find(|entry| {
+                record_matches_agent(entry, agent)
+                    && inventory::same_location(Path::new(&entry.project_root), project_root)
+            })
+        })
+}
+
+/// Result of validating one sidecar ownership record.
+pub(super) struct RecordValidation {
+    pub section: String,
+    pub document_format: DocumentFormat,
+    /// Consumers this build cannot resolve; kept for review, never dropped.
+    pub unrecognized_consumers: Vec<String>,
+}
+
+/// Validate that a sidecar record describes a supported owned entry and that
+/// every recognized consumer still supports the same physical target/section.
+pub(super) fn validate_managed_record(record: &ManagedConfig) -> Result<RecordValidation, String> {
+    let owner = format_for(&record.agent).ok_or_else(|| {
+        format!(
+            "managed-configs.json record for '{}' names unknown owner agent '{}'",
+            escape_control_chars(&record.target_path),
+            escape_control_chars(&record.agent)
+        )
+    })?;
+    let project_root = Path::new(&record.project_root);
+    if !project_root.is_absolute() {
+        return Err(format!(
+            "managed-configs.json project_root '{}' is not absolute for '{}'",
+            escape_control_chars(&record.project_root),
+            escape_control_chars(&record.target_path)
+        ));
+    }
+    let target = Path::new(&record.target_path);
+    if !target.is_absolute()
+        || !owner
+            .project_configs(project_root)
+            .iter()
+            .any(|candidate| candidate == target)
+    {
+        return Err(format!(
+            "managed-configs.json target_path '{}' is not a supported {} project config",
+            escape_control_chars(&record.target_path),
+            owner.name()
+        ));
+    }
+    let section = match &record.owned_section {
+        Some(section) if section == owner.servers_section() => section.clone(),
+        Some(section) => {
+            return Err(format!(
+                "managed-configs.json owned_section '{}' does not match {} section '{}'",
+                escape_control_chars(section),
+                owner.name(),
+                owner.servers_section()
+            ));
+        }
+        None => owner.servers_section().to_string(),
+    };
+    if !record
+        .managed_keys
+        .iter()
+        .any(|key| key == KALARI_SERVER_KEY)
+        || (!record.consumers.is_empty() && !record.managed_entries.contains_key(KALARI_SERVER_KEY))
+    {
+        return Err(format!(
+            "managed-configs.json record for '{}' does not own the '{}' entry",
+            escape_control_chars(&record.target_path),
+            KALARI_SERVER_KEY
+        ));
+    }
+    if !record.consumers.is_empty() {
+        let mut seen = BTreeSet::new();
+        for consumer in &record.consumers {
+            if consumer.is_empty() || !seen.insert(consumer.as_str()) {
+                return Err(format!(
+                    "managed-configs.json record for '{}' has an invalid consumer list",
+                    escape_control_chars(&record.target_path)
+                ));
+            }
+        }
+    }
+    let mut unrecognized_consumers = Vec::new();
+    for consumer in record.effective_consumers() {
+        if consumer == record.agent {
+            continue;
+        }
+        match format_for(&consumer) {
+            Some(format) => {
+                if format.servers_section() != section
+                    || !format
+                        .project_configs(project_root)
+                        .iter()
+                        .any(|candidate| candidate == target)
+                {
+                    return Err(format!(
+                        "conflict: stale consumer '{}' does not support shared target '{}' section '{}'; review the shared ownership record",
+                        escape_control_chars(&consumer),
+                        escape_control_chars(&record.target_path),
+                        escape_control_chars(&section)
+                    ));
+                }
+            }
+            None => unrecognized_consumers.push(consumer),
+        }
+    }
+    Ok(RecordValidation {
+        section,
+        document_format: owner.document_format(),
+        unrecognized_consumers,
+    })
+}
+
 pub(crate) fn resolve_location(path: &Path) -> Option<PathBuf> {
     let absolute = std::path::absolute(path).ok()?;
     let mut existing = absolute.as_path();
@@ -458,10 +727,12 @@ pub(super) fn detect_bypasses_impl(
     let project_root = normalize_project_root(context.project_root)?;
     let project_root_str = project_root.to_string_lossy().into_owned();
     let sidecar = read_sidecar(context.state_dir)?;
-    let managed = sidecar
-        .entries
-        .iter()
-        .find(|entry| entry.project_root == project_root_str && entry.agent == format.name());
+    let managed = find_record_for_audit(
+        &sidecar.entries,
+        format.name(),
+        &project_root,
+        &project_root_str,
+    );
 
     let mut targets: Vec<(PathBuf, BypassScope)> = Vec::new();
     for path in format.project_configs(&project_root) {
@@ -498,7 +769,7 @@ pub(super) fn detect_bypasses_impl(
         };
         let managed_record = match (scope, managed) {
             (BypassScope::Project, Some(record))
-                if Path::new(&record.target_path) == path.as_path() =>
+                if inventory::same_location(Path::new(&record.target_path), &path) =>
             {
                 Some(record)
             }

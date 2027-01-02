@@ -9,7 +9,7 @@ use super::scrub::{ensure_scrubbed_backup, ensure_scrubbed_entry};
 use super::sidecar::{
     EditMode, ManagedConfig, PENDING_SIDECAR_VERSION, PendingSidecarCommit, SidecarFile,
     TargetSidecarCommit, backup_path_for, commit_target_and_sidecar, ensure_no_pending_commit,
-    read_sidecar,
+    read_sidecar, write_sidecar,
 };
 use super::{
     ConnectRequest, Format, KALARI_SERVER_KEY, format_for, normalize_project_root, pretty, say,
@@ -162,11 +162,11 @@ fn ensure_not_connected(
     project_root_str: &str,
     agent: &str,
 ) -> Result<(), String> {
-    if sidecar
-        .entries
-        .iter()
-        .any(|entry| entry.project_root == project_root_str && entry.agent == agent)
-    {
+    if sidecar.entries.iter().any(|entry| {
+        entry.has_consumer(agent)
+            && (entry.project_root == project_root_str
+                || inventory::same_location(Path::new(&entry.project_root), project_root))
+    }) {
         return Err(format!(
             "{agent} is already connected for '{}'; run 'kalari disconnect {agent} --restore' first",
             project_root.display(),
@@ -185,12 +185,7 @@ pub fn plan_edit(
     plan_edit_for(format, request, mode)
 }
 
-fn plan_edit_for(
-    format: &'static dyn Format,
-    request: &ConnectRequest<'_>,
-    mode: EditMode,
-) -> Result<EditPlan, String> {
-    ensure_no_pending_commit(request.state_dir)?;
+fn resolve_launch_paths(request: &ConnectRequest<'_>) -> Result<(PathBuf, PathBuf), String> {
     let project_root = normalize_project_root(request.project_root)?;
     let db_path = std::path::absolute(request.db_path).map_err(|err| {
         format!(
@@ -208,6 +203,207 @@ fn plan_edit_for(
             ));
         }
     }
+    Ok((project_root, db_path))
+}
+
+struct AttachCandidate {
+    record_index: usize,
+    project_root: PathBuf,
+    target: PathBuf,
+    target_sha256: String,
+    desired_entry: Value,
+    existing_consumers: Vec<String>,
+    warnings: Vec<String>,
+}
+
+fn find_shared_target_record(
+    sidecar: &SidecarFile,
+    format: &'static dyn Format,
+    target: &Path,
+) -> Result<Option<(usize, super::RecordValidation)>, String> {
+    let mut found = None;
+    for (index, record) in sidecar.entries.iter().enumerate() {
+        if !inventory::same_location(Path::new(&record.target_path), target) {
+            continue;
+        }
+        let validation = super::validate_managed_record(record).map_err(|err| {
+            format!(
+                "conflict: shared target '{}' has an invalid ownership record ({err}); review before attaching",
+                target.display()
+            )
+        })?;
+        if validation.section != format.servers_section()
+            || validation.document_format != format.document_format()
+        {
+            return Err(format!(
+                "conflict: shared target '{}' is managed for section '{}' with an incompatible format for {}; refusing to attach",
+                target.display(),
+                validation.section,
+                format.name()
+            ));
+        }
+        if found.replace((index, validation)).is_some() {
+            return Err(format!(
+                "conflict: multiple ownership records match shared target '{}'; review managed-configs.json before attaching",
+                target.display()
+            ));
+        }
+    }
+    Ok(found)
+}
+
+fn prepare_attach(
+    format: &'static dyn Format,
+    request: &ConnectRequest<'_>,
+    sidecar: &SidecarFile,
+) -> Result<Option<AttachCandidate>, String> {
+    let (project_root, db_path) = resolve_launch_paths(request)?;
+    let target = format.target_path(&project_root);
+    let Some((record_index, validation)) = find_shared_target_record(sidecar, format, &target)?
+    else {
+        return Ok(None);
+    };
+    let record = &sidecar.entries[record_index];
+    if record.has_consumer(format.name()) {
+        return Err(format!(
+            "{} is already connected for '{}'; run 'kalari disconnect {} --restore' first",
+            format.name(),
+            record.project_root,
+            format.name()
+        ));
+    }
+    let desired = format.kalari_entry(request.exe, &project_root, &db_path);
+    let stored = record
+        .managed_entries
+        .get(KALARI_SERVER_KEY)
+        .ok_or_else(|| {
+            format!(
+                "conflict: shared target '{}' has no stored '{}' entry; refusing to attach '{}'",
+                target.display(),
+                KALARI_SERVER_KEY,
+                format.name()
+            )
+        })?;
+    if stored != &desired {
+        let reason = super::conflicting_entry_reason(format, stored, &desired);
+        return Err(format!(
+            "conflict: shared target '{}' has a {reason} for '{}' (existing consumers: {}); refusing to attach '{}'",
+            target.display(),
+            KALARI_SERVER_KEY,
+            record.effective_consumers().join(", "),
+            format.name()
+        ));
+    }
+    let target_text = read_optional_beneath(&project_root, &target)?.ok_or_else(|| {
+        format!(
+            "conflict: shared target '{}' is missing; refusing to attach '{}'",
+            target.display(),
+            format.name()
+        )
+    })?;
+    let target_sha256 = sha256_hex(target_text.as_bytes());
+    super::verify_live_managed_entry(format, record, &target, &target_text)
+        .map_err(|err| format!("conflict: {err}; refusing to attach '{}'", format.name()))?;
+    let warnings = validation
+        .unrecognized_consumers
+        .into_iter()
+        .map(|consumer| {
+            format!(
+                "shared target '{}' lists unrecognized consumer '{}'; preserving it for review",
+                target.display(),
+                consumer
+            )
+        })
+        .collect();
+    Ok(Some(AttachCandidate {
+        record_index,
+        project_root,
+        target,
+        target_sha256,
+        desired_entry: desired,
+        existing_consumers: record.effective_consumers(),
+        warnings,
+    }))
+}
+
+fn preview_attach(
+    format: &dyn Format,
+    candidate: &AttachCandidate,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    say(
+        output,
+        &format!(
+            "Attaching {} to shared target '{}': '{}' is already managed for {} (no file or backup rewrite).",
+            format.name(),
+            candidate.target.display(),
+            KALARI_SERVER_KEY,
+            candidate.existing_consumers.join(", ")
+        ),
+    )?;
+    say(
+        output,
+        "Note: this shared file may be read by other clients, and clients that read it may still see the Kalari route after one consumer disconnects.",
+    )
+}
+
+fn write_attach(
+    format: &'static dyn Format,
+    request: &ConnectRequest<'_>,
+    candidate: &AttachCandidate,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    ensure_no_pending_commit(request.state_dir)?;
+    let mut sidecar = read_sidecar(request.state_dir)?;
+    let Some(fresh) = prepare_attach(format, request, &sidecar)? else {
+        return Err(
+            "shared ownership changed during confirmation; rerun 'kalari connect'".to_string(),
+        );
+    };
+    if fresh.project_root != candidate.project_root
+        || fresh.target != candidate.target
+        || fresh.target_sha256 != candidate.target_sha256
+        || fresh.desired_entry != candidate.desired_entry
+        || fresh.existing_consumers != candidate.existing_consumers
+    {
+        return Err(
+            "shared target changed during confirmation; rerun 'kalari connect'".to_string(),
+        );
+    }
+    let consumers = {
+        let record = &mut sidecar.entries[fresh.record_index];
+        record.ensure_consumers_upgraded();
+        if !record
+            .consumers
+            .iter()
+            .any(|consumer| consumer == format.name())
+        {
+            record.consumers.push(format.name().to_string());
+        }
+        record.effective_consumers()
+    };
+    write_sidecar(request.state_dir, &sidecar)?;
+    for warning in &fresh.warnings {
+        say(output, &format!("Warning: {warning}"))?;
+    }
+    say(
+        output,
+        &format!(
+            "Attached {} to shared target '{}'; consumers: {}.",
+            format.name(),
+            fresh.target.display(),
+            consumers.join(", ")
+        ),
+    )
+}
+
+fn plan_edit_for(
+    format: &'static dyn Format,
+    request: &ConnectRequest<'_>,
+    mode: EditMode,
+) -> Result<EditPlan, String> {
+    ensure_no_pending_commit(request.state_dir)?;
+    let (project_root, db_path) = resolve_launch_paths(request)?;
     let target = format.target_path(&project_root);
     for other in format.project_configs(&project_root) {
         if other == target {
@@ -236,6 +432,21 @@ fn plan_edit_for(
     };
     let section = format.servers_section();
     let original_servers = original_doc.servers(section, &target)?.unwrap_or_default();
+    let kalari_entry = format.kalari_entry(request.exe, &project_root, &db_path);
+    if let Some(existing) = original_servers.get(KALARI_SERVER_KEY) {
+        let looks_like_kalari_route = super::is_kalari_entry(format, existing)
+            || format
+                .kalari_command(existing)
+                .is_some_and(|(_, args)| args.first().map(String::as_str) == Some("serve"));
+        if looks_like_kalari_route && existing != &kalari_entry {
+            return Err(format!(
+                "conflict: '{}' entry '{}' in '{}' already starts a different or unrecorded Kalari route; review and remove it or run the matching 'kalari disconnect --restore' before connecting",
+                format.name(),
+                KALARI_SERVER_KEY,
+                target.display()
+            ));
+        }
+    }
     let normalized_entries: BTreeMap<String, Value> = original_servers
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
@@ -268,7 +479,6 @@ fn plan_edit_for(
         scrubbed_originals.insert(key.clone(), scrubbed.value);
     }
 
-    let kalari_entry = format.kalari_entry(request.exe, &project_root, &db_path);
     let mut changed_fields = Vec::new();
     for (key, value) in &scrubbed_originals {
         if key == KALARI_SERVER_KEY {
@@ -468,6 +678,23 @@ fn apply_plan_locked(
         );
     }
 
+    if let Some(format) = format_for(plan.agent)
+        && let Some(candidate) = prepare_attach(format, request, &sidecar)?
+    {
+        if candidate.project_root != plan.project_root
+            || candidate.target != plan.target_path
+            || candidate.desired_entry != plan.kalari_entry
+            || plan.section != format.servers_section()
+        {
+            return Err(
+                "shared ownership changed since the plan was prepared; rerun 'kalari connect'"
+                    .to_string(),
+            );
+        }
+        write_attach(format, request, &candidate, output)?;
+        return Ok(());
+    }
+
     let validated_backup = if let Some(backup_path) = &plan.backup_path {
         let expected = backup_path_for(request.state_dir, plan.agent, &plan.target_path);
         if !inventory::same_location(backup_path, &expected) {
@@ -512,6 +739,7 @@ fn apply_plan_locked(
     let record = ManagedConfig {
         project_root: project_root_str,
         agent: plan.agent.to_string(),
+        consumers: vec![plan.agent.to_string()],
         target_path: plan.target_path.to_string_lossy().into_owned(),
         owned_section: Some(plan.section.to_string()),
         edit_mode: plan.mode,
@@ -576,6 +804,16 @@ pub(super) fn connect_impl(
     ensure_no_pending_commit(request.state_dir)?;
     let sidecar = read_sidecar(request.state_dir)?;
     ensure_not_connected(&sidecar, &project_root, &project_root_str, format.name())?;
+    if let Some(candidate) = prepare_attach(format, request, &sidecar)? {
+        preview_attach(format, &candidate, output)?;
+        confirm(
+            "Attach this consumer to the shared configuration?",
+            request.assume_yes,
+            input,
+            output,
+        )?;
+        return write_attach(format, request, &candidate, output);
+    }
 
     let plan = plan_edit_for(format, request, EditMode::ReplaceServers)?;
     preview_plan(&plan, output)?;
