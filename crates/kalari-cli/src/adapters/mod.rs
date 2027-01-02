@@ -25,6 +25,7 @@ use scrub::{
 };
 use serde_json::{Map, Value};
 use sidecar::read_sidecar;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, Write};
@@ -39,6 +40,7 @@ pub use opencode::OpenCodeAdapter;
 pub(crate) use rebind::plan_rebind;
 pub use rebind::{DatabaseEdit, Rebind, TargetPatch};
 pub use restore::disconnect_restore_with_fault;
+pub(crate) use restore::disconnect_unregistered_consumer;
 pub use sidecar::{
     EditMode, ManagedConfig, PENDING_SIDECAR_FILE, SIDECAR_FILE, pending_sidecar_path, sidecar_path,
 };
@@ -354,6 +356,111 @@ fn is_kalari_entry(format: &dyn Format, value: &Value) -> bool {
     format.has_standard_kalari_shape(value) && parse_kalari_invocation(format, value).is_some()
 }
 
+/// Result of validating one sidecar ownership record.
+pub(super) struct RecordValidation {
+    pub section: String,
+    pub document_format: DocumentFormat,
+    /// Consumers this build cannot resolve; kept for review, never dropped.
+    pub unrecognized_consumers: Vec<String>,
+}
+
+/// Validate that a sidecar record describes a supported owned entry and that
+/// every recognized consumer still supports the same physical target/section.
+pub(super) fn validate_managed_record(record: &ManagedConfig) -> Result<RecordValidation, String> {
+    let owner = format_for(&record.agent).ok_or_else(|| {
+        format!(
+            "managed-configs.json record for '{}' names unknown owner agent '{}'",
+            escape_control_chars(&record.target_path),
+            escape_control_chars(&record.agent)
+        )
+    })?;
+    let project_root = Path::new(&record.project_root);
+    if !project_root.is_absolute() {
+        return Err(format!(
+            "managed-configs.json project_root '{}' is not absolute for '{}'",
+            escape_control_chars(&record.project_root),
+            escape_control_chars(&record.target_path)
+        ));
+    }
+    let target = Path::new(&record.target_path);
+    if !target.is_absolute()
+        || !owner
+            .project_configs(project_root)
+            .iter()
+            .any(|candidate| candidate == target)
+    {
+        return Err(format!(
+            "managed-configs.json target_path '{}' is not a supported {} project config",
+            escape_control_chars(&record.target_path),
+            owner.name()
+        ));
+    }
+    let section = match &record.owned_section {
+        Some(section) if section == owner.servers_section() => section.clone(),
+        Some(section) => {
+            return Err(format!(
+                "managed-configs.json owned_section '{}' does not match {} section '{}'",
+                escape_control_chars(section),
+                owner.name(),
+                owner.servers_section()
+            ));
+        }
+        None => owner.servers_section().to_string(),
+    };
+    if !record
+        .managed_keys
+        .iter()
+        .any(|key| key == KALARI_SERVER_KEY)
+        || !record.managed_entries.contains_key(KALARI_SERVER_KEY)
+    {
+        return Err(format!(
+            "managed-configs.json record for '{}' does not own the '{}' entry",
+            escape_control_chars(&record.target_path),
+            KALARI_SERVER_KEY
+        ));
+    }
+    if !record.consumers.is_empty() {
+        let mut seen = BTreeSet::new();
+        for consumer in &record.consumers {
+            if consumer.is_empty() || !seen.insert(consumer.as_str()) {
+                return Err(format!(
+                    "managed-configs.json record for '{}' has an invalid consumer list",
+                    escape_control_chars(&record.target_path)
+                ));
+            }
+        }
+    }
+    let mut unrecognized_consumers = Vec::new();
+    for consumer in record.effective_consumers() {
+        if consumer == record.agent {
+            continue;
+        }
+        match format_for(&consumer) {
+            Some(format) => {
+                if format.servers_section() != section
+                    || !format
+                        .project_configs(project_root)
+                        .iter()
+                        .any(|candidate| candidate == target)
+                {
+                    return Err(format!(
+                        "conflict: stale consumer '{}' does not support shared target '{}' section '{}'; review the shared ownership record",
+                        escape_control_chars(&consumer),
+                        escape_control_chars(&record.target_path),
+                        escape_control_chars(&section)
+                    ));
+                }
+            }
+            None => unrecognized_consumers.push(consumer),
+        }
+    }
+    Ok(RecordValidation {
+        section,
+        document_format: owner.document_format(),
+        unrecognized_consumers,
+    })
+}
+
 pub(crate) fn resolve_location(path: &Path) -> Option<PathBuf> {
     let absolute = std::path::absolute(path).ok()?;
     let mut existing = absolute.as_path();
@@ -461,7 +568,7 @@ pub(super) fn detect_bypasses_impl(
     let managed = sidecar
         .entries
         .iter()
-        .find(|entry| entry.project_root == project_root_str && entry.agent == format.name());
+        .find(|entry| entry.project_root == project_root_str && entry.has_consumer(format.name()));
 
     let mut targets: Vec<(PathBuf, BypassScope)> = Vec::new();
     for path in format.project_configs(&project_root) {

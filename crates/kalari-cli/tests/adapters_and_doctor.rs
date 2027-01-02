@@ -13,6 +13,8 @@ mod field_edits;
 mod restore;
 #[path = "adapters_and_doctor/scrub.rs"]
 mod scrub;
+#[path = "adapters_and_doctor/shared.rs"]
+mod shared;
 #[path = "adapters_and_doctor/storage.rs"]
 mod storage;
 #[path = "adapters_and_doctor/support.rs"]

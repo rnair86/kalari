@@ -24,5 +24,8 @@ pub fn run_disconnect(
             "pass --restore to restore the saved configuration for {agent}"
         ));
     }
-    adapter_for(agent)?.disconnect_restore(request, input, output)
+    match adapter_for(agent) {
+        Ok(adapter) => adapter.disconnect_restore(request, input, output),
+        Err(_) => crate::adapters::disconnect_unregistered_consumer(agent, request, input, output),
+    }
 }

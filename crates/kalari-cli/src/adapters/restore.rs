@@ -5,10 +5,10 @@ use super::inventory::same_location;
 use super::safe_fs::{read_optional_beneath, remove_file_beneath, validate_beneath};
 use super::sidecar::{
     EditMode, PENDING_SIDECAR_VERSION, PendingSidecarCommit, TargetSidecarCommit, backup_path_for,
-    commit_target_and_sidecar, ensure_no_pending_commit, read_sidecar,
+    commit_target_and_sidecar, ensure_no_pending_commit, read_sidecar, write_sidecar,
 };
 use super::{
-    ApplyFault, Format, RestoreRequest, format_for, normalize_project_root, say,
+    ApplyFault, Format, KALARI_SERVER_KEY, RestoreRequest, format_for, normalize_project_root, say,
     unknown_agent_error, write_failed,
 };
 use kalari_core::{SecretRef, SecretStore, sha256_hex};
@@ -163,20 +163,32 @@ pub fn disconnect_restore_with_fault(
     output: &mut dyn Write,
 ) -> Result<(), String> {
     let format = format_for(agent).ok_or_else(|| unknown_agent_error(agent))?;
-    restore_impl_with_fault(format, request, fault, input, output)
+    restore_impl_with_fault(Some(format), agent, request, fault, input, output)
 }
 
-pub(super) fn restore_impl(
-    format: &dyn Format,
+/// Release a consumer that has no registered adapter when it is listed on a
+/// validated shared ownership record. Unlisted names remain unknown agents.
+pub(crate) fn disconnect_unregistered_consumer(
+    agent: &str,
     request: &RestoreRequest<'_>,
     input: &mut dyn BufRead,
     output: &mut dyn Write,
 ) -> Result<(), String> {
-    restore_impl_with_fault(format, request, None, input, output)
+    restore_impl_with_fault(None, agent, request, None, input, output)
+}
+
+pub(super) fn restore_impl(
+    format: &'static dyn Format,
+    request: &RestoreRequest<'_>,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    restore_impl_with_fault(Some(format), format.name(), request, None, input, output)
 }
 
 fn restore_impl_with_fault(
-    format: &dyn Format,
+    explicit_format: Option<&'static dyn Format>,
+    consumer: &str,
     request: &RestoreRequest<'_>,
     fault: Option<ApplyFault>,
     input: &mut dyn BufRead,
@@ -188,17 +200,50 @@ fn restore_impl_with_fault(
         .map_err(|err| format!("failed to lock Kalari state: {err}"))?;
     ensure_no_pending_commit(request.state_dir)?;
     let mut sidecar = read_sidecar(request.state_dir)?;
-    let Some(index) = sidecar
+    let matching: Vec<usize> = sidecar
         .entries
         .iter()
-        .position(|entry| entry.project_root == project_root_str && entry.agent == format.name())
-    else {
-        return Err(format!(
-            "no managed {} config recorded for '{}'; nothing to disconnect",
-            format.name(),
-            project_root.display()
-        ));
+        .enumerate()
+        .filter(|(_, entry)| entry.project_root == project_root_str && entry.has_consumer(consumer))
+        .map(|(index, _)| index)
+        .collect();
+    let format = match explicit_format {
+        Some(format) => {
+            if matching.is_empty() {
+                return Err(format!(
+                    "no managed {} config recorded for '{}'; nothing to disconnect",
+                    format.name(),
+                    project_root.display()
+                ));
+            }
+            if matching.len() > 1 {
+                return Err(format!(
+                    "managed-configs.json has multiple {} records for '{}'; review before restoring",
+                    format.name(),
+                    project_root.display()
+                ));
+            }
+            format
+        }
+        None => {
+            if matching.is_empty() {
+                return Err(unknown_agent_error(consumer));
+            }
+            if matching.len() > 1 {
+                return Err(format!(
+                    "managed-configs.json has multiple shared records for '{}' in '{}'; review before restoring",
+                    consumer,
+                    project_root.display()
+                ));
+            }
+            let record = &sidecar.entries[matching[0]];
+            if record.consumers.is_empty() {
+                return Err(unknown_agent_error(consumer));
+            }
+            format_for(&record.agent).ok_or_else(|| unknown_agent_error(consumer))?
+        }
     };
+    let index = matching[0];
     let entry = sidecar.entries[index].clone();
     let target = PathBuf::from(&entry.target_path);
     if !format
@@ -212,10 +257,22 @@ fn restore_impl_with_fault(
             format.name()
         ));
     }
+    let validated = super::validate_managed_record(&entry)
+        .map_err(|err| format!("refusing to restore: {err}"))?;
+    if validated.section != format.servers_section()
+        || validated.document_format != format.document_format()
+    {
+        return Err(format!(
+            "managed-configs.json section '{}' does not match {} support for '{}'; refusing to restore",
+            validated.section,
+            format.name(),
+            target.display()
+        ));
+    }
     let mut backup_path = None;
     if let Some(recorded) = &entry.backup_path {
         let actual = PathBuf::from(recorded);
-        let expected = backup_path_for(request.state_dir, format.name(), &target);
+        let expected = backup_path_for(request.state_dir, &entry.agent, &target);
         // A migration records the resolved folder, while the default database
         // can lead to it through a link. Only the expected path is ever used.
         if !same_location(&actual, &expected) {
@@ -230,6 +287,77 @@ fn restore_impl_with_fault(
         backup_path = Some(expected);
     }
     let current_text = read_optional_beneath(&project_root, &target)?;
+    let consumers = entry.effective_consumers();
+    if consumers.len() > 1 {
+        let target_text = current_text.as_deref().ok_or_else(|| {
+            format!(
+                "conflict: shared target '{}' is missing; review before disconnecting '{}'",
+                target.display(),
+                consumer
+            )
+        })?;
+        let doc = ConfigDocument::parse(format.document_format(), target_text, &target)?;
+        if doc
+            .find_unique_last_argument_raw(
+                format.servers_section(),
+                KALARI_SERVER_KEY,
+                format.arguments_field(),
+            )
+            .is_none()
+        {
+            return Err(format!(
+                "conflict: shared entry '{}' in '{}' is missing or defined more than once; review before disconnecting '{}'",
+                KALARI_SERVER_KEY,
+                target.display(),
+                consumer
+            ));
+        }
+        let servers = doc
+            .servers(format.servers_section(), &target)?
+            .unwrap_or_default();
+        if servers.get(KALARI_SERVER_KEY) != entry.managed_entries.get(KALARI_SERVER_KEY) {
+            return Err(format!(
+                "conflict: shared entry '{}' in '{}' no longer matches the stored managed entry; review before disconnecting '{}'",
+                KALARI_SERVER_KEY,
+                target.display(),
+                consumer
+            ));
+        }
+        let remaining: Vec<String> = consumers
+            .into_iter()
+            .filter(|listed| listed != consumer)
+            .collect();
+        if remaining.is_empty() {
+            return Err(format!(
+                "conflict: shared record for '{}' has no remaining consumers; review before disconnecting '{}'",
+                target.display(),
+                consumer
+            ));
+        }
+        sidecar.entries[index].consumers = remaining.clone();
+        write_sidecar(request.state_dir, &sidecar)?;
+        for stale in &validated.unrecognized_consumers {
+            if remaining.contains(stale) {
+                say(
+                    output,
+                    &format!(
+                        "Warning: shared target '{}' lists unrecognized consumer '{}'; keeping it for review",
+                        target.display(),
+                        stale
+                    ),
+                )?;
+            }
+        }
+        return say(
+            output,
+            &format!(
+                "Disconnected {} from shared target '{}'; kept the Kalari entry for remaining consumer(s): {}. Clients that read this shared file may still see the Kalari route.",
+                consumer,
+                target.display(),
+                remaining.join(", ")
+            ),
+        );
+    }
     let current_sha = current_text
         .as_ref()
         .map(|text| sha256_hex(text.as_bytes()));
