@@ -1,0 +1,11 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Finished `test` profile [optimized + debuginfo] target(s) in 1.47s
+     Running tests\adapters_and_doctor.rs (target\debug\build\kalari-cli/dd7260456ca188cb\out\adapters_and_doctor-dd7260456ca188cb.exe)
+
+running 1 test
+test contract::contract_invalid_files_are_refused_without_changes_or_secret_leaks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 63 filtered out; finished in 0.05s
+

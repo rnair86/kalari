@@ -1,0 +1,17 @@
+    Finished `test` profile [optimized + debuginfo] target(s) in 4.37s
+     Running tests\adapters_and_doctor.rs (target\debug\build\kalari-cli/dd7260456ca188cb\out\adapters_and_doctor-dd7260456ca188cb.exe)
+
+running 10 tests
+test contract::contract_bypass_detection_flags_direct_and_tampered_entries ... ok
+test contract::contract_cli_connect_and_restore_survive_missing_home_variables ... ok
+test contract::contract_connect_writes_decoded_entry_backup_and_sidecar ... ok
+test contract::contract_hand_edited_restore_preserves_unrelated_edit ... ok
+test contract::contract_invalid_files_are_refused_without_changes_or_secret_leaks ... ok
+test contract::contract_migration_path_reports_ready_and_rebinds_only_database ... ok
+test contract::contract_preview_cancellation_leaves_fixture_untouched ... ok
+test contract::contract_repeated_connect_is_refused_without_changing_state ... ok
+test contract::contract_restore_untouched_and_opt_in_refill ... ok
+test contract::contract_wrong_paths_are_refused_before_touching_files ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 54 filtered out; finished in 3.37s
+
