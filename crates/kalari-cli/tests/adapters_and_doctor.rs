@@ -7,6 +7,8 @@ mod bypass;
 mod connect;
 #[path = "adapters_and_doctor/contract.rs"]
 mod contract;
+#[path = "adapters_and_doctor/field_edits.rs"]
+mod field_edits;
 #[path = "adapters_and_doctor/restore.rs"]
 mod restore;
 #[path = "adapters_and_doctor/scrub.rs"]

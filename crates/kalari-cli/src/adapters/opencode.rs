@@ -5,7 +5,6 @@ use super::{
     RestoreRequest, ScrubbedServer, absolute_path_string, btreemap_to_json, connect_impl,
     detect_bypasses_impl, map_strings_to_btree, restore_impl, scrub_launch_spec, scrub_server_name,
 };
-use jsonc_parser::cst::{CstInputValue, CstObject};
 use kalari_core::ServerLaunchSpec;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
@@ -83,31 +82,6 @@ impl Format for OpenCodeFormat {
 
     fn arguments_field(&self) -> &'static str {
         "command"
-    }
-
-    fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String> {
-        let mcp = match root_obj.get("mcp") {
-            Some(prop) => prop
-                .object_value()
-                .ok_or_else(|| "'mcp' must be an object".to_string())?,
-            None if create => root_obj
-                .append("mcp", CstInputValue::Object(Vec::new()))
-                .object_value()
-                .ok_or_else(|| "cannot create 'mcp'".to_string())?,
-            None => return Ok(None),
-        };
-        match mcp.get("servers") {
-            Some(prop) => prop
-                .object_value()
-                .map(Some)
-                .ok_or_else(|| "'mcp.servers' must be an object".to_string()),
-            None if create => mcp
-                .append("servers", CstInputValue::Object(Vec::new()))
-                .object_value()
-                .map(Some)
-                .ok_or_else(|| "cannot create 'mcp.servers'".to_string()),
-            None => Ok(None),
-        }
     }
 
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value {

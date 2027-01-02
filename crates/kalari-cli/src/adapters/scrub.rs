@@ -208,7 +208,9 @@ fn is_placeholder(value: &str) -> bool {
     if let Some((flag, rest)) = value.split_once('=')
         && flag.starts_with('-')
     {
-        return is_placeholder_body(rest, false);
+        return rest.is_empty()
+            || rest.starts_with("keychain:")
+            || is_placeholder_body(rest, false);
     }
     false
 }
@@ -248,6 +250,110 @@ pub(super) fn scrub_env_map(
     };
     let (scrubbed, secrets) = scrub_launch_spec(server, &spec);
     (scrubbed.env, secrets)
+}
+
+/// Verify that a scrubbed server entry contains no remaining un-scrubbed secrets
+/// in any field (including unknown or nested fields). Refuses non-scrubbable edits
+/// without leaking the secret value in the error message.
+pub(super) fn ensure_scrubbed_entry(server_key: &str, value: &Value) -> Result<(), String> {
+    let server = scrub_server_name(server_key);
+    if let Err(location) = check_scrubbed_value(&server, "", None, value, false) {
+        return Err(format!(
+            "server '{server_key}' contains a non-scrubbable secret in field '{location}'; remove or externalize it before connecting"
+        ));
+    }
+    Ok(())
+}
+
+/// Verify that a full rendered backup document contains no plaintext secrets outside
+/// the scrubbed server section. Comments are stripped from backups before writing so
+/// commented-out credentials can never reach `state/backups`.
+pub(super) fn ensure_scrubbed_backup(
+    parsed: Option<&Value>,
+    path_display: &str,
+) -> Result<(), String> {
+    let server = scrub_server_name("backup");
+    if let Some(root) = parsed
+        && let Err(location) = check_scrubbed_value(&server, "", None, root, false)
+    {
+        return Err(format!(
+            "refusing unsafe backup for '{path_display}': field '{location}' contains a non-scrubbable secret outside the managed server section"
+        ));
+    }
+    Ok(())
+}
+
+fn check_scrubbed_value(
+    server: &ServerName,
+    path: &str,
+    field_name: Option<&str>,
+    value: &Value,
+    in_array: bool,
+) -> Result<(), String> {
+    match value {
+        Value::String(text) => {
+            if text.is_empty() || is_placeholder(text) {
+                return Ok(());
+            }
+            let is_flag = in_array && text.starts_with('-');
+            let env_has_secret = if is_flag {
+                false
+            } else {
+                let env_key = field_name.unwrap_or("VALUE").to_string();
+                let (_, env_secrets) =
+                    scrub_env_map(server, &BTreeMap::from([(env_key, text.clone())]));
+                !env_secrets.is_empty()
+            };
+            let spec = ServerLaunchSpec {
+                command: String::new(),
+                args: vec![text.clone()],
+                env: BTreeMap::new(),
+            };
+            let (_, arg_secrets) = scrub_launch_spec(server, &spec);
+            if env_has_secret || !arg_secrets.is_empty() {
+                let location = if path.is_empty() { "<root>" } else { path };
+                return Err(location.to_string());
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                check_scrubbed_value(server, &child, Some(key.as_str()), item, false)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            // Check string elements together as a CLI argument list so flag+value pairs
+            // like ["--token", "<secret>"] are caught even in unrecognized fields.
+            let string_args: Vec<String> = items
+                .iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect();
+            if !string_args.is_empty() {
+                let spec = ServerLaunchSpec {
+                    command: String::new(),
+                    args: string_args,
+                    env: BTreeMap::new(),
+                };
+                let (_, arg_secrets) = scrub_launch_spec(server, &spec);
+                if !arg_secrets.is_empty() {
+                    let location = if path.is_empty() { "<root>" } else { path };
+                    return Err(location.to_string());
+                }
+            }
+            for (index, item) in items.iter().enumerate() {
+                let child = format!("{path}[{index}]");
+                check_scrubbed_value(server, &child, field_name, item, true)?;
+            }
+            Ok(())
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+    }
 }
 
 pub(super) fn map_strings_to_btree(

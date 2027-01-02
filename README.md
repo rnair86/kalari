@@ -205,8 +205,13 @@ keychain as plaintext (default: no).
    `keychain:<server>/<VAR>` were scrubbed; re-enter those secrets manually or
    copy them from your OS keychain. Keep any hand edits you made after
    connecting.
-4. Remove that entry from `managed-configs.json` (and optionally delete the
-   backup file) so a future `kalari connect` starts clean.
+4. Remove that entry from `managed-configs.json`, and move or delete the
+   backup file after recovering what you need from it (Kalari refuses to
+   overwrite an unowned backup). If `managed-configs.pending.json` exists in
+   the data directory from an interrupted connect or restore, compare the
+   target file against its recorded revisions and backup path, ensure the
+   target has the desired contents, and delete `managed-configs.pending.json`
+   so a future `kalari connect` starts clean.
 5. Validate that the edited JSON/JSONC file parses before starting the agent.
    For Claude Code, re-approve the project servers in Claude if prompted; for
    OpenCode, check the server connection with `opencode mcp list`.

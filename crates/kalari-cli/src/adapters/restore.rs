@@ -1,15 +1,16 @@
 //! `disconnect --restore`: backup restore, hand-edit merge, and keychain refill.
 
+use super::document::ConfigDocument;
 use super::inventory::same_location;
-use super::safe_fs::{
-    read_optional_beneath, remove_file_beneath, validate_beneath, write_atomic_beneath,
+use super::safe_fs::{read_optional_beneath, remove_file_beneath, validate_beneath};
+use super::sidecar::{
+    EditMode, PENDING_SIDECAR_VERSION, PendingSidecarCommit, TargetSidecarCommit, backup_path_for,
+    commit_target_and_sidecar, ensure_no_pending_commit, read_sidecar,
 };
-use super::sidecar::{backup_path_for, read_sidecar, write_sidecar};
 use super::{
-    Format, RestoreRequest, normalize_project_root, parse_root, restore_previous_target,
-    root_object, say, value_to_input, write_failed,
+    ApplyFault, Format, RestoreRequest, format_for, normalize_project_root, say,
+    unknown_agent_error, write_failed,
 };
-use jsonc_parser::cst::CstNode;
 use kalari_core::{SecretRef, SecretStore, sha256_hex};
 use kalari_storage::{AdvisoryLock, LOCK_FILE};
 use serde_json::Value;
@@ -58,28 +59,6 @@ fn rewrite_value_refs(value: &mut Value, replacements: &BTreeMap<String, String>
             }
         }
         _ => {}
-    }
-}
-
-fn rewrite_cst_refs(node: &CstNode, replacements: &BTreeMap<String, String>) {
-    if let Some(literal) = node.as_string_lit() {
-        if let Ok(decoded) = literal.decoded_value()
-            && let Ok(Some(reference)) = SecretRef::parse(&decoded)
-            && let Some(new_value) = replacements.get(&reference.account())
-            && let Ok(raw) = serde_json::to_string(new_value)
-        {
-            literal.set_raw_value(raw);
-        }
-    } else if let Some(object) = node.as_object() {
-        for prop in object.properties() {
-            if let Some(value) = prop.value() {
-                rewrite_cst_refs(&value, replacements);
-            }
-        }
-    } else if let Some(array) = node.as_array() {
-        for element in array.elements() {
-            rewrite_cst_refs(&element, replacements);
-        }
     }
 }
 
@@ -168,9 +147,38 @@ fn managed_refs(
         .collect()
 }
 
+enum RestoreStrategy {
+    RestoreBackup,
+    RemoveCreatedFile,
+    EditInPlace,
+}
+
+/// Restore an agent config with an optional deterministic fault point for
+/// verifying restore sidecar compensation and crash-restart conflict detection.
+pub fn disconnect_restore_with_fault(
+    agent: &str,
+    request: &RestoreRequest<'_>,
+    fault: Option<ApplyFault>,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    let format = format_for(agent).ok_or_else(|| unknown_agent_error(agent))?;
+    restore_impl_with_fault(format, request, fault, input, output)
+}
+
 pub(super) fn restore_impl(
     format: &dyn Format,
     request: &RestoreRequest<'_>,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    restore_impl_with_fault(format, request, None, input, output)
+}
+
+fn restore_impl_with_fault(
+    format: &dyn Format,
+    request: &RestoreRequest<'_>,
+    fault: Option<ApplyFault>,
     input: &mut dyn BufRead,
     output: &mut dyn Write,
 ) -> Result<(), String> {
@@ -178,6 +186,7 @@ pub(super) fn restore_impl(
     let project_root_str = project_root.to_string_lossy().into_owned();
     let _lock = AdvisoryLock::acquire(request.state_dir.join(LOCK_FILE))
         .map_err(|err| format!("failed to lock Kalari state: {err}"))?;
+    ensure_no_pending_commit(request.state_dir)?;
     let mut sidecar = read_sidecar(request.state_dir)?;
     let Some(index) = sidecar
         .entries
@@ -227,127 +236,151 @@ pub(super) fn restore_impl(
     let untouched = current_sha.as_deref() == Some(entry.synced_sha256.as_str());
     let mut conflicts: Vec<String> = Vec::new();
 
-    let (restored_text, summary) = if untouched {
-        match &backup_path {
-            Some(backup_path) => {
-                let backup_text = read_optional_beneath(request.state_dir, backup_path)?
-                    .ok_or_else(|| {
-                        format!(
-                            "backup file '{}' is missing; cannot restore untouched config",
-                            backup_path.display()
-                        )
-                    })?;
-                let root = parse_root(&backup_text, backup_path)?;
-                let _ = root_object(&root, backup_path)?;
-                let mut all_refs = BTreeMap::new();
-                if let Some(value) = root.to_serde_value() {
-                    collect_refs_value(&value, &mut all_refs);
-                }
-                let refs = managed_refs(all_refs, &entry.secret_refs);
-                let replacements = prompt_refill(&refs, &target, request.store, input, output)?;
-                if refs.is_empty() {
-                    (Some(backup_text), "restored untouched backup")
-                } else {
-                    if let Some(value) = root.value() {
-                        rewrite_cst_refs(&value, &replacements);
-                    }
-                    (Some(root.to_string()), "restored untouched backup")
-                }
-            }
-            None => (None, "removed Kalari-created config"),
-        }
+    let strategy = if untouched
+        && backup_path.is_none()
+        && (entry.target_existed == Some(false)
+            || (entry.edit_mode != EditMode::Additive && entry.target_existed.is_none()))
+    {
+        RestoreStrategy::RemoveCreatedFile
+    } else if current_text.is_none() && backup_path.is_some() {
+        RestoreStrategy::RestoreBackup
     } else {
-        let current = current_text.as_deref().unwrap_or("{}\n");
-        let root = parse_root(current, &target)?;
-        let root_obj = root_object(&root, &target)?;
-        let current_servers = format.servers_cst(&root_obj, false)?;
-        let managed_ours: BTreeSet<String> = current_servers
-            .as_ref()
-            .map(|servers| {
-                entry
-                    .managed_keys
-                    .iter()
-                    .filter(|key| {
-                        servers
-                            .get(key)
-                            .and_then(|prop| prop.to_serde_value())
-                            .is_some_and(|current| match entry.managed_entries.get(*key) {
-                                Some(expected) => *expected == current,
-                                None => super::is_kalari_entry(format, &current),
-                            })
-                    })
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        conflicts = entry
-            .managed_keys
-            .iter()
-            .filter(|key| {
-                current_servers
-                    .as_ref()
-                    .is_some_and(|servers| servers.get(key).is_some())
-                    && !managed_ours.contains(*key)
-            })
-            .cloned()
-            .collect();
-        let existing_keys: BTreeSet<String> = current_servers
-            .as_ref()
-            .map(|servers| {
-                servers
-                    .properties()
-                    .iter()
-                    .filter_map(|prop| prop.decoded_name())
-                    .filter(|key| !managed_ours.contains(key))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let originals_to_add: BTreeMap<String, Value> = entry
-            .scrubbed_originals
-            .iter()
-            .filter(|(key, _)| !existing_keys.contains(*key))
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
-        let mut all_refs = BTreeMap::new();
-        for value in originals_to_add.values() {
-            collect_refs_value(value, &mut all_refs);
+        // Edit the live config in place (whether untouched or hand-edited) so
+        // comments, key order, BOM, and unrelated formatting are preserved while
+        // the comment-free backup remains available for manual recovery.
+        RestoreStrategy::EditInPlace
+    };
+
+    let (restored_text, summary) = match strategy {
+        RestoreStrategy::RestoreBackup => {
+            let backup_path = backup_path
+                .as_ref()
+                .expect("RestoreBackup strategy requires backup_path");
+            let backup_text =
+                read_optional_beneath(request.state_dir, backup_path)?.ok_or_else(|| {
+                    format!(
+                        "backup file '{}' is missing; cannot restore untouched config",
+                        backup_path.display()
+                    )
+                })?;
+            let doc = ConfigDocument::parse(format.document_format(), &backup_text, backup_path)?;
+            let mut all_refs = BTreeMap::new();
+            if let Some(value) = doc.to_serde_value() {
+                collect_refs_value(&value, &mut all_refs);
+            }
+            let refs = managed_refs(all_refs, &entry.secret_refs);
+            let replacements = prompt_refill(&refs, &target, request.store, input, output)?;
+            if refs.is_empty() {
+                (Some(backup_text), "restored untouched backup")
+            } else {
+                doc.rewrite_secret_refs(&replacements);
+                let rendered = doc.render();
+                ConfigDocument::parse(format.document_format(), &rendered, &target).map_err(
+                    |err| {
+                        format!(
+                            "reparse check failed for restored '{}': {err}",
+                            target.display()
+                        )
+                    },
+                )?;
+                (Some(rendered), "restored untouched backup")
+            }
         }
-        let refs = managed_refs(all_refs, &entry.secret_refs);
-        let replacements = prompt_refill(&refs, &target, request.store, input, output)?;
-        let originals: BTreeMap<String, Value> = originals_to_add
-            .into_iter()
-            .map(|(key, mut value)| {
-                rewrite_value_refs(&mut value, &replacements);
-                (key, value)
-            })
-            .collect();
-        if current_servers.is_none() && originals.is_empty() {
-            match &current_text {
-                Some(text) => (
-                    Some(text.clone()),
-                    "removed Kalari entries and preserved hand edits",
-                ),
-                None => (None, "removed Kalari-created config"),
-            }
-        } else {
-            let servers = match current_servers {
-                Some(servers) => servers,
-                None => format.servers_cst(&root_obj, true)?.ok_or_else(|| {
-                    format!("cannot create server section in '{}'", target.display())
-                })?,
+        RestoreStrategy::RemoveCreatedFile => (None, "removed Kalari-created config"),
+        RestoreStrategy::EditInPlace => {
+            let doc = match &current_text {
+                Some(current) => ConfigDocument::parse(format.document_format(), current, &target)?,
+                None => ConfigDocument::empty(format.document_format(), &target)?,
             };
-            for key in &managed_ours {
-                if let Some(prop) = servers.get(key) {
-                    prop.remove();
+            let section = format.servers_section();
+            let current_servers = doc.servers(section, &target)?;
+            let managed_ours: BTreeSet<String> = current_servers
+                .as_ref()
+                .map(|servers| {
+                    entry
+                        .managed_keys
+                        .iter()
+                        .filter(|key| {
+                            servers.get(*key).is_some_and(|current| {
+                                match entry.managed_entries.get(*key) {
+                                    Some(expected) => expected == current,
+                                    None => super::is_kalari_entry(format, current),
+                                }
+                            })
+                        })
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            conflicts = entry
+                .managed_keys
+                .iter()
+                .filter(|key| {
+                    current_servers
+                        .as_ref()
+                        .is_some_and(|servers| servers.contains_key(*key))
+                        && !managed_ours.contains(*key)
+                })
+                .cloned()
+                .collect();
+            let existing_keys: BTreeSet<String> = current_servers
+                .as_ref()
+                .map(|servers| {
+                    servers
+                        .keys()
+                        .filter(|key| !managed_ours.contains(*key))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            let originals_to_add: BTreeMap<String, Value> = entry
+                .scrubbed_originals
+                .iter()
+                .filter(|(key, _)| !existing_keys.contains(*key))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            let mut all_refs = BTreeMap::new();
+            for value in originals_to_add.values() {
+                collect_refs_value(value, &mut all_refs);
+            }
+            let refs = managed_refs(all_refs, &entry.secret_refs);
+            let replacements = prompt_refill(&refs, &target, request.store, input, output)?;
+            let originals: BTreeMap<String, Value> = originals_to_add
+                .into_iter()
+                .map(|(key, mut value)| {
+                    rewrite_value_refs(&mut value, &replacements);
+                    (key, value)
+                })
+                .collect();
+            if current_servers.is_none() && originals.is_empty() {
+                match &current_text {
+                    Some(text) => (
+                        Some(text.clone()),
+                        "removed Kalari entries and preserved hand edits",
+                    ),
+                    None => (None, "removed Kalari-created config"),
                 }
+            } else {
+                for key in &managed_ours {
+                    doc.remove_server(section, key, &target)?;
+                }
+                for (key, value) in &originals {
+                    doc.set_server(section, key, value, &target)?;
+                }
+                let expected_absent: Vec<String> = managed_ours
+                    .iter()
+                    .filter(|key| !originals.contains_key(*key))
+                    .cloned()
+                    .collect();
+                let rendered =
+                    doc.render_and_verify(section, &target, &originals, &expected_absent)?;
+                let summary = if untouched && entry.edit_mode == EditMode::Additive {
+                    "removed Kalari entry and preserved existing settings"
+                } else {
+                    "removed Kalari entries and preserved hand edits"
+                };
+                (Some(rendered), summary)
             }
-            for (key, value) in &originals {
-                servers.append(key, value_to_input(value));
-            }
-            (
-                Some(root.to_string()),
-                "removed Kalari entries and preserved hand edits",
-            )
         }
     };
 
@@ -358,20 +391,36 @@ pub(super) fn restore_impl(
         );
     }
 
-    match &restored_text {
-        Some(text) => {
-            write_atomic_beneath(&project_root, &target, text.as_bytes())
-                .map_err(|err| format!("failed to write '{}': {err}", target.display()))?;
-        }
-        None => remove_file_beneath(&project_root, &target)?,
-    }
+    let pending = PendingSidecarCommit {
+        version: PENDING_SIDECAR_VERSION,
+        operation: "restore".to_string(),
+        agent: format.name().to_string(),
+        project_root: project_root_str,
+        target_path: target.to_string_lossy().into_owned(),
+        section: format.servers_section().to_string(),
+        managed_keys: entry.managed_keys.clone(),
+        backup_path: backup_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        before_revision: current_sha,
+        after_revision: restored_text
+            .as_ref()
+            .map(|text| sha256_hex(text.as_bytes())),
+    };
 
     sidecar.entries.remove(index);
-    if let Err(err) = write_sidecar(request.state_dir, &sidecar) {
-        // Keep target and sidecar consistent if the sidecar update fails.
-        restore_previous_target(&project_root, &target, current_text.as_deref());
-        return Err(err);
-    }
+    commit_target_and_sidecar(TargetSidecarCommit {
+        state_dir: request.state_dir,
+        project_root: &project_root,
+        target_path: &target,
+        previous_text: current_text.as_deref(),
+        new_text: restored_text.as_deref(),
+        new_backup: None,
+        pending,
+        sidecar: &sidecar,
+        fault,
+    })
+    .map_err(|err| err.message)?;
     if let Some(backup_path) = &backup_path
         && let Err(err) = remove_file_beneath(request.state_dir, backup_path)
     {
