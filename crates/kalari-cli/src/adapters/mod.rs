@@ -55,7 +55,7 @@ pub const MUSE_CODE_AGENT: &str = "muse-code";
 pub const OPENCODE_AGENT: &str = "opencode";
 const ADAPTER_NAMES: [&str; 3] = [CLAUDE_CODE_AGENT, MUSE_CODE_AGENT, OPENCODE_AGENT];
 
-/// Connection request shared by both adapters.
+/// Connection request shared by all adapters.
 pub struct ConnectRequest<'a> {
     pub project_root: &'a Path,
     pub state_dir: &'a Path,
@@ -65,7 +65,7 @@ pub struct ConnectRequest<'a> {
     pub assume_yes: bool,
 }
 
-/// Disconnect/restore request shared by both adapters.
+/// Disconnect/restore request shared by all adapters.
 pub struct RestoreRequest<'a> {
     pub project_root: &'a Path,
     pub state_dir: &'a Path,
@@ -165,6 +165,12 @@ pub(super) trait Format: Sync {
     }
     /// Field of a server entry holding the launch arguments.
     fn arguments_field(&self) -> &'static str;
+    /// One-line caution shown before `connect` applies and in `doctor`,
+    /// for client gates Kalari cannot verify (e.g. Muse workspace trust).
+    /// Reporting only: never blocks or alters the edit.
+    fn connect_note(&self) -> Option<&'static str> {
+        None
+    }
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value;
     /// Extract `(command, args)` from a Kalari-shaped entry, if present.
     fn kalari_command(&self, value: &Value) -> Option<(String, Vec<String>)>;
@@ -199,6 +205,20 @@ fn format_for(name: &str) -> Option<&'static dyn Format> {
 
 fn require_format(name: &str) -> Result<&'static dyn Format, String> {
     format_for(name).ok_or_else(|| "this release does not support the agent".to_string())
+}
+
+pub(crate) fn connect_note_for(agent: &str) -> Option<&'static str> {
+    format_for(agent).and_then(|format| format.connect_note())
+}
+
+/// Whether `agent` owns or consumes a managed record for this project.
+pub(crate) fn agent_connected_for(agent: &str, project_root: &Path, state_dir: &Path) -> bool {
+    read_sidecar(state_dir).is_ok_and(|sidecar| {
+        sidecar.entries.iter().any(|entry| {
+            record_matches_agent(entry, agent)
+                && inventory::same_location(Path::new(&entry.project_root), project_root)
+        })
+    })
 }
 
 pub(super) fn unknown_agent_error(name: &str) -> String {
@@ -269,7 +289,17 @@ pub fn muse_config_dir(
         if path.is_absolute() {
             return Some(path.join("muse"));
         }
-        return home.map(|home| home.join(&path).join("muse"));
+        // Anchor relative overrides at home only when they cannot escape
+        // it: `..`, rooted and drive-relative forms fall back below.
+        let anchorable = path.components().all(|component| {
+            matches!(
+                component,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        });
+        if anchorable {
+            return home.map(|home| home.join(&path).join("muse"));
+        }
     }
     home.map(|home| home.join(".config").join("muse"))
 }
@@ -806,6 +836,14 @@ pub(super) fn detect_bypasses_impl(
             {
                 Some(record)
             }
+            // A sibling format sharing this physical target (Claude Code
+            // and Muse Code on `.mcp.json`) manages the entry once; the
+            // other client's audit must not flag its owner's entry.
+            (BypassScope::Project, _) => sidecar.entries.iter().find(|record| {
+                inventory::same_location(Path::new(&record.target_path), &path)
+                    && validate_managed_record(record)
+                        .is_ok_and(|validation| validation.section == format.servers_section())
+            }),
             _ => None,
         };
         for (key, value) in servers {

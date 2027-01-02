@@ -341,6 +341,9 @@ fn preview_attach(
             candidate.existing_consumers.join(", ")
         ),
     )?;
+    if let Some(note) = format.connect_note() {
+        say(output, &format!("Note: {note}"))?;
+    }
     say(
         output,
         "Note: this shared file may be read by other clients, and clients that read it may still see the Kalari route after one consumer disconnects.",
@@ -591,6 +594,9 @@ pub fn preview_plan(plan: &EditPlan, output: &mut dyn Write) -> Result<(), Strin
         output,
         &format!("Connect {}: {}", plan.agent, plan.target_path.display()),
     )?;
+    if let Some(note) = super::connect_note_for(plan.agent) {
+        say(output, &format!("Note: {note}"))?;
+    }
     if let Some(backup) = &plan.backup_path {
         say(output, &format!("Scrubbed backup: {}", backup.display()))?;
         if plan.backup_comments_omitted {

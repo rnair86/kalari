@@ -854,6 +854,24 @@ fn muse_config_dir_resolves_xdg_overrides_against_home() {
         "absolute XDG_CONFIG_HOME wins over home"
     );
     assert_eq!(
+        muse_config_dir(Some(xdg_abs.path().as_os_str()), None),
+        Some(xdg_abs.path().join("muse")),
+        "absolute XDG_CONFIG_HOME needs no home"
+    );
+    assert_eq!(
+        muse_config_dir(
+            Some(OsString::from("../escape").as_os_str()),
+            Some(home.path())
+        ),
+        Some(home.path().join(".config").join("muse")),
+        "relative XDG_CONFIG_HOME with `..` cannot escape home and falls back"
+    );
+    assert_eq!(
+        muse_config_dir(Some(OsString::from("../escape").as_os_str()), None),
+        None,
+        "escaping relative XDG_CONFIG_HOME without a home cannot be anchored"
+    );
+    assert_eq!(
         muse_config_dir(
             Some(OsString::from("relative-xdg").as_os_str()),
             Some(home.path())
@@ -938,12 +956,110 @@ fn muse_user_settings_direct_entries_are_reported_and_never_modified() {
         "bypass audit modified muse user settings"
     );
 
-    // Connecting the project must not touch user settings either.
-    let (result, _) = run_connect_with(&project, &state, "muse-code", true, "");
+    // Connecting the project must not touch user settings either, and the
+    // preview must surface the unverifiable Muse trust state (issue #47).
+    let (result, output) = run_connect_with(&project, &state, "muse-code", true, "");
     result.unwrap();
+    assert!(
+        output.contains("Muse trust: unknown"),
+        "connect preview missing trust note: {output}"
+    );
     assert_eq!(
         std::fs::read(&settings_path).unwrap(),
         settings_before,
         "project connect modified muse user settings"
+    );
+}
+
+/// Issue #47: with `muse_config_dir` set (the production wiring from
+/// `XDG_CONFIG_HOME`), only that directory is inventoried; the home
+/// fallback file is not scanned.
+#[test]
+fn muse_global_inventory_uses_configured_dir_over_home_fallback() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+
+    let home = TempDir::new().unwrap();
+    let home_dir = home.path().join(".config").join("muse");
+    std::fs::create_dir_all(&home_dir).unwrap();
+    std::fs::write(
+        home_dir.join("settings.json"),
+        json!({ "mcpServers": { "home-only": { "type": "stdio", "command": "home-server" } } })
+            .to_string(),
+    )
+    .unwrap();
+
+    let custom = TempDir::new().unwrap();
+    let custom_dir = custom.path().join("muse");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    let custom_settings = custom_dir.join("settings.json");
+    std::fs::write(
+        &custom_settings,
+        json!({ "mcpServers": { "custom-only": { "type": "stdio", "command": "custom-server" } } })
+            .to_string(),
+    )
+    .unwrap();
+
+    let context = BypassContext {
+        project_root: project.path(),
+        state_dir: &state,
+        home: Some(home.path()),
+        opencode_config_dir: None,
+        muse_config_dir: Some(&custom_dir),
+        db_path: None,
+        exe: None,
+    };
+    let report = adapter_for("muse-code")
+        .unwrap()
+        .detect_bypasses(&context)
+        .unwrap();
+    assert!(
+        report.bypasses.iter().any(|bypass| {
+            bypass.agent == "muse-code"
+                && bypass.scope == BypassScope::Global
+                && bypass.server_key == "custom-only"
+                && bypass.path == custom_settings
+        }),
+        "configured muse dir not inventoried: {report:?}"
+    );
+    assert!(
+        !report
+            .bypasses
+            .iter()
+            .any(|bypass| bypass.server_key == "home-only"),
+        "home fallback settings scanned despite configured dir: {report:?}"
+    );
+}
+
+/// Issue #47: `doctor` reports Muse trust as unknown (a note, not a health
+/// failure) for projects Muse is connected to, because Kalari cannot verify
+/// Muse's interactive trust gate. Projects without Muse stay quiet.
+#[test]
+fn doctor_reports_muse_trust_unknown_without_failing_health() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::MuseCode.write_no_secret_config(&project);
+    let (result, _) = run_connect_with(&project, &state, "muse-code", true, "");
+    result.unwrap();
+    let db_path = state.join("kalari.db");
+    let request = DoctorRequest {
+        project_root: project.path(),
+        db_path: &db_path,
+        home: None,
+        opencode_config_dir: None,
+        muse_config_dir: None,
+    };
+    let mut output = Vec::new();
+    let report = run_doctor(&request, &InMemorySecretStore::default(), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(
+        text.contains("Muse trust: unknown"),
+        "doctor missing muse trust note: {text}"
+    );
+    assert!(
+        report.healthy,
+        "trust note must not fail doctor health: {text}"
     );
 }

@@ -13,7 +13,7 @@ use super::{
     RestoreRequest, ScrubbedServer, claude_code::ClaudeFormat, connect_impl, detect_bypasses_impl,
     restore_impl,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
@@ -65,25 +65,31 @@ impl Format for MuseCodeFormat {
     fn global_configs(&self, context: &BypassContext<'_>) -> Vec<PathBuf> {
         // Read-only inventory of Muse user settings; connect never writes
         // here, so a project conflict can never fall back to a global entry.
+        // Muse user settings use one flat `mcpServers` section (observed in
+        // `muse mcp add` output, Muse 1.5.5); there is no per-project table
+        // to audit, so `per_project_servers` keeps its empty default.
         let dir = context
             .muse_config_dir
             .map(PathBuf::from)
-            .or_else(|| context.home.map(|home| home.join(".config").join("muse")));
+            .or_else(|| super::muse_config_dir(None, context.home));
         match dir {
             Some(dir) => vec![dir.join("settings.json")],
             None => Vec::new(),
         }
     }
 
-    fn servers_section(&self) -> &'static str {
-        ClaudeFormat.servers_section()
+    fn connect_note(&self) -> Option<&'static str> {
+        // Muse loads project `.mcp.json` only in trusted workspaces, and
+        // trust is granted interactively in Muse itself. Kalari cannot
+        // verify or grant it, so it reports unknown instead of implying
+        // the catalog is already visible.
+        Some(
+            "Muse trust: unknown \u{2014} Muse reads this project's .mcp.json only in a trusted workspace; trust the folder in Muse (Kalari never grants trust).",
+        )
     }
 
-    fn per_project_servers<'a>(&self, config: &'a Value) -> Vec<(String, &'a Map<String, Value>)> {
-        // Muse user settings use one flat `mcpServers` section (observed in
-        // `muse mcp add` output); there is no per-project table to audit.
-        let _ = config;
-        Vec::new()
+    fn servers_section(&self) -> &'static str {
+        ClaudeFormat.servers_section()
     }
 
     fn arguments_field(&self) -> &'static str {

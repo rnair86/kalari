@@ -968,6 +968,9 @@ fn muse_connect_conflicts_with_incompatible_entry_without_global_fallback() {
     });
     std::fs::write(&target, serde_json::to_string_pretty(&foreign).unwrap()).unwrap();
     let before = std::fs::read(&target).unwrap();
+    // A would-be Muse user-settings dir, created before connecting so the
+    // no-global-fallback assertion below observes a real path.
+    let muse_config = TempDir::new().unwrap();
 
     let store = kalari_core::InMemorySecretStore::default();
     let (result, output) = run_connect_with_store(&project, &state, "muse-code", true, "", &store);
@@ -992,6 +995,16 @@ fn muse_connect_conflicts_with_incompatible_entry_without_global_fallback() {
     assert!(
         !contains_settings_file(project.path()),
         "connect fell back to muse user settings"
+    );
+    // `connect` has no user-settings input at all (its only target is the
+    // project file), so the would-be Muse config dir must stay untouched.
+    assert!(
+        !muse_config
+            .path()
+            .join("muse")
+            .join("settings.json")
+            .exists(),
+        "connect created muse user settings"
     );
     assert!(
         !sidecar_path(&state).exists(),

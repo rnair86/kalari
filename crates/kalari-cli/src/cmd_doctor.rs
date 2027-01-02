@@ -152,5 +152,17 @@ pub fn run_doctor(
     if !found_bypass && !check_error {
         say(output, "Bypass check: ok")?;
     }
+    // Client gates Kalari cannot verify are reported, never implied healthy:
+    // Muse workspace trust stays unknown until granted inside Muse. Only
+    // projects Muse is actually connected to get the note, so a doctor run
+    // with no Muse involvement stays quiet.
+    if crate::adapters::agent_connected_for(
+        crate::adapters::MUSE_CODE_AGENT,
+        request.project_root,
+        state_dir,
+    ) && let Some(note) = crate::adapters::connect_note_for(crate::adapters::MUSE_CODE_AGENT)
+    {
+        say(output, &format!("Note: {note}"))?;
+    }
     Ok(DoctorReport { healthy })
 }
