@@ -1,0 +1,502 @@
+//! Tests for reversible field-level adapter edits (Issue #45: AC1, AC2, AC3).
+
+use crate::support::*;
+use kalari_cli::adapters::{
+    ApplyFault, ConnectRequest, EditMode, apply_plan, apply_plan_with_fault, pending_sidecar_path,
+    plan_edit, preview_plan,
+};
+use kalari_core::{InMemorySecretStore, sha256_hex};
+use serde_json::Value;
+use tempfile::TempDir;
+
+#[test]
+fn field_edit_additive_plan_preserves_unrelated_settings_comments_and_bom_without_full_backup() {
+    let cases = [
+        (
+            "claude-code",
+            ".mcp.json",
+            format!(
+                "\u{feff}{{\n  \"unrelated\": {{\"nested\": [1, 2, 3]}},\n  \"mcpServers\": {{\n    \"existing\": {{\"type\": \"stdio\", \"command\": \"existing-bin\", \"env\": {{\"API_KEY\": \"{CANARY_ENV}\"}}}}\n  }}\n}}\n"
+            ),
+            "/mcpServers",
+            false,
+        ),
+        (
+            "opencode",
+            ".opencode/opencode.jsonc",
+            format!(
+                "\u{feff}{{\n  // keep this top comment\n  \"theme\": \"dark\",\n  \"mcp\": {{\n    /* keep this block comment */\n    \"servers\": {{\n      \"existing\": {{\"type\": \"local\", \"command\": [\"existing-bin\"], \"environment\": {{\"API_KEY\": \"{CANARY_ENV}\"}}}}\n    }}\n  }}\n}}\n"
+            ),
+            "/mcp/servers",
+            true,
+        ),
+    ];
+
+    for (agent, rel_path, raw, pointer, has_comments) in cases {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        let target = project.path().join(rel_path);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&target, &raw).unwrap();
+
+        let db = state.join("kalari.db");
+        let exe = exe();
+        let store = InMemorySecretStore::default();
+        let request = ConnectRequest {
+            project_root: project.path(),
+            state_dir: &state,
+            db_path: &db,
+            exe: &exe,
+            store: &store,
+            assume_yes: true,
+        };
+
+        let plan = plan_edit(agent, &request, EditMode::Additive)
+            .unwrap_or_else(|err| panic!("{agent} plan_edit failed: {err}"));
+        assert_eq!(plan.agent, agent);
+        assert_eq!(plan.target_path, std::path::absolute(&target).unwrap());
+        assert_eq!(
+            plan.original_revision.as_deref(),
+            Some(sha256_hex(raw.as_bytes()).as_str())
+        );
+        assert!(plan.normalized_entries.contains_key("existing"));
+        assert_eq!(plan.changed_fields.len(), 1);
+        assert_eq!(plan.changed_fields[0].key, "kalari");
+        assert!(plan.changed_fields[0].before.is_none());
+        assert!(plan.changed_fields[0].after.is_some());
+        assert!(
+            plan.backup_path.is_none(),
+            "{agent} additive edit must not require a full mixed-settings backup"
+        );
+
+        let mut preview_buf = Vec::new();
+        preview_plan(&plan, &mut preview_buf).unwrap();
+        let preview_text = String::from_utf8(preview_buf).unwrap();
+        assert_no_canary(&preview_text, &format!("{agent} additive preview"));
+
+        let mut apply_buf = Vec::new();
+        apply_plan(&plan, &request, &mut apply_buf)
+            .unwrap_or_else(|err| panic!("{agent} apply_plan failed: {err}"));
+        let apply_text = String::from_utf8(apply_buf).unwrap();
+        assert_no_canary(&apply_text, &format!("{agent} additive apply output"));
+
+        // No full mixed-settings backup was written.
+        let backups = state.join("backups");
+        assert!(
+            !backups.exists() || std::fs::read_dir(&backups).unwrap().next().is_none(),
+            "{agent} additive edit wrote an unexpected backup"
+        );
+
+        let connected = std::fs::read_to_string(&target).unwrap();
+        assert!(connected.starts_with('\u{feff}'), "{agent} dropped BOM");
+        if has_comments {
+            assert!(
+                connected.contains("// keep this top comment"),
+                "{agent} dropped line comment: {connected}"
+            );
+            assert!(
+                connected.contains("/* keep this block comment */"),
+                "{agent} dropped block comment: {connected}"
+            );
+        }
+        assert!(
+            connected.contains("\"existing\""),
+            "{agent} removed unrelated server in additive mode: {connected}"
+        );
+        assert!(
+            connected.contains("\"kalari\""),
+            "{agent} did not insert kalari entry: {connected}"
+        );
+        let sidecar_text = std::fs::read_to_string(sidecar_path(&state)).unwrap();
+        assert_no_canary(&sidecar_text, &format!("{agent} additive sidecar"));
+
+        // Restoring an additive edit removes only Kalari's owned key and preserves
+        // the file, comments, BOM, unrelated settings, and existing servers.
+        let (restore_res, restore_out) =
+            run_disconnect_with(&project, &state, agent, &store, "n\n");
+        restore_res.unwrap_or_else(|err| panic!("{agent} restore failed: {err}\n{restore_out}"));
+        assert_no_canary(&restore_out, &format!("{agent} additive restore output"));
+
+        assert!(
+            target.is_file(),
+            "{agent} restore deleted pre-existing file"
+        );
+        let restored = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            restored.starts_with('\u{feff}'),
+            "{agent} restore dropped BOM"
+        );
+        if has_comments {
+            assert!(
+                restored.contains("// keep this top comment"),
+                "{agent} restore dropped line comment: {restored}"
+            );
+            assert!(
+                restored.contains("/* keep this block comment */"),
+                "{agent} restore dropped block comment: {restored}"
+            );
+        }
+        assert!(
+            !restored.contains("\"kalari\""),
+            "{agent} restore left kalari entry: {restored}"
+        );
+        assert!(
+            restored.contains("\"existing\""),
+            "{agent} restore dropped existing server: {restored}"
+        );
+        if !has_comments {
+            let parsed: Value =
+                serde_json::from_str(restored.trim_start_matches('\u{feff}')).unwrap();
+            assert_eq!(parsed["unrelated"]["nested"], serde_json::json!([1, 2, 3]));
+            assert!(parsed.pointer(&format!("{pointer}/existing")).is_some());
+            assert!(parsed.pointer(&format!("{pointer}/kalari")).is_none());
+        }
+    }
+}
+
+#[test]
+fn apply_plan_rejects_changed_source_without_replacing_target() {
+    for fixture in ADAPTER_FIXTURES {
+        for mode in [EditMode::ReplaceServers, EditMode::Additive] {
+            let project = TempDir::new().unwrap();
+            let state = state_dir(&project);
+            std::fs::create_dir_all(&state).unwrap();
+            fixture.write_populated(&project);
+            let target = fixture.target_path(&project);
+            let db = state.join("kalari.db");
+            let exe = exe();
+            let store = InMemorySecretStore::default();
+            let request = ConnectRequest {
+                project_root: project.path(),
+                state_dir: &state,
+                db_path: &db,
+                exe: &exe,
+                store: &store,
+                assume_yes: true,
+            };
+
+            let plan = plan_edit(fixture.name(), &request, mode).unwrap();
+
+            // Mutate target after planning (simulates concurrent edit).
+            let mut changed = std::fs::read_to_string(&target).unwrap();
+            changed.push('\n');
+            std::fs::write(&target, &changed).unwrap();
+
+            let mut out = Vec::new();
+            let err = apply_plan(&plan, &request, &mut out)
+                .expect_err("changed source must be rejected before replacing target");
+            assert!(
+                err.contains("changed"),
+                "{} {mode:?}: unexpected error: {err}",
+                fixture.name()
+            );
+            assert_no_canary(&err, "changed source error");
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                changed,
+                "{} {mode:?}: target was overwritten despite revision mismatch",
+                fixture.name()
+            );
+            assert!(!sidecar_path(&state).exists());
+            fixture.assert_store_untouched(&store);
+        }
+    }
+}
+
+#[test]
+fn apply_plan_rejects_unsafe_backup_without_replacing_target() {
+    for fixture in ADAPTER_FIXTURES {
+        // Case 1: backup path on disk is a non-file (directory) under backups/.
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        fixture.write_populated(&project);
+        let target = fixture.target_path(&project);
+        let original = std::fs::read(&target).unwrap();
+        let db = state.join("kalari.db");
+        let exe = exe();
+        let store = InMemorySecretStore::default();
+        let request = ConnectRequest {
+            project_root: project.path(),
+            state_dir: &state,
+            db_path: &db,
+            exe: &exe,
+            store: &store,
+            assume_yes: true,
+        };
+
+        let plan = plan_edit(fixture.name(), &request, EditMode::ReplaceServers).unwrap();
+        let backup_path = plan.backup_path.clone().expect("ReplaceServers has backup");
+        std::fs::create_dir_all(&backup_path).unwrap();
+
+        let mut out = Vec::new();
+        let err = apply_plan(&plan, &request, &mut out)
+            .expect_err("non-file backup path must be rejected before replacing target");
+        assert!(
+            err.contains("non-file") || err.contains("backup"),
+            "{}: unexpected error: {err}",
+            fixture.name()
+        );
+        assert_no_canary(&err, "unsafe backup error");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+        assert!(!sidecar_path(&state).exists());
+        fixture.assert_store_untouched(&store);
+
+        // Case 2: tampered backup path escaping state_dir.
+        let project2 = TempDir::new().unwrap();
+        let state2 = state_dir(&project2);
+        std::fs::create_dir_all(&state2).unwrap();
+        fixture.write_populated(&project2);
+        let target2 = fixture.target_path(&project2);
+        let original2 = std::fs::read(&target2).unwrap();
+        let db2 = state2.join("kalari.db");
+        let store2 = InMemorySecretStore::default();
+        let request2 = ConnectRequest {
+            project_root: project2.path(),
+            state_dir: &state2,
+            db_path: &db2,
+            exe: &exe,
+            store: &store2,
+            assume_yes: true,
+        };
+        let mut tampered_plan =
+            plan_edit(fixture.name(), &request2, EditMode::ReplaceServers).unwrap();
+        tampered_plan.backup_path = Some(project2.path().join("escaped-backup.json"));
+
+        let mut out2 = Vec::new();
+        let err2 = apply_plan(&tampered_plan, &request2, &mut out2)
+            .expect_err("escaped backup path must be rejected before replacing target");
+        assert!(
+            err2.contains("backup") || err2.contains("refusing"),
+            "{}: unexpected error: {err2}",
+            fixture.name()
+        );
+        assert_eq!(std::fs::read(&target2).unwrap(), original2);
+        assert!(!sidecar_path(&state2).exists());
+        fixture.assert_store_untouched(&store2);
+    }
+}
+
+#[test]
+fn plan_edit_refuses_non_scrubbable_secret_fields_without_leaking_credentials() {
+    let cases = [
+        (
+            "claude-code",
+            ".mcp.json",
+            serde_json::json!({
+                "mcpServers": {
+                    "demo": {
+                        "type": "stdio",
+                        "command": "demo-server",
+                        "auth": {
+                            "token": CANARY_ENV
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "opencode",
+            "opencode.json",
+            serde_json::json!({
+                "mcp": {
+                    "servers": {
+                        "demo": {
+                            "type": "local",
+                            "command": ["demo-server"],
+                            "headers": {
+                                "Authorization": format!("Bearer {CANARY_ENV}")
+                            }
+                        }
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (agent, rel_path, config) in cases {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        let target = project.path().join(rel_path);
+        let raw = serde_json::to_string_pretty(&config).unwrap();
+        std::fs::write(&target, &raw).unwrap();
+
+        let db = state.join("kalari.db");
+        let exe = exe();
+        let store = InMemorySecretStore::default();
+        let request = ConnectRequest {
+            project_root: project.path(),
+            state_dir: &state,
+            db_path: &db,
+            exe: &exe,
+            store: &store,
+            assume_yes: true,
+        };
+
+        let err = plan_edit(agent, &request, EditMode::ReplaceServers)
+            .expect_err("non-scrubbable nested secret field must be refused");
+        assert!(
+            err.contains("non-scrubbable") || err.contains("secret"),
+            "{agent}: unexpected error: {err}"
+        );
+        assert_no_canary(&err, &format!("{agent} non-scrubbable error"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), raw);
+        assert!(!sidecar_path(&state).exists());
+    }
+}
+
+#[test]
+fn apply_plan_compensates_failed_sidecar_write_without_exposing_credentials() {
+    for fixture in ADAPTER_FIXTURES {
+        for mode in [EditMode::ReplaceServers, EditMode::Additive] {
+            let project = TempDir::new().unwrap();
+            let state = state_dir(&project);
+            std::fs::create_dir_all(&state).unwrap();
+            fixture.write_populated(&project);
+            let target = fixture.target_path(&project);
+            let original = std::fs::read_to_string(&target).unwrap();
+            let db = state.join("kalari.db");
+            let exe = exe();
+            let store = InMemorySecretStore::default();
+            let request = ConnectRequest {
+                project_root: project.path(),
+                state_dir: &state,
+                db_path: &db,
+                exe: &exe,
+                store: &store,
+                assume_yes: true,
+            };
+
+            let plan = plan_edit(fixture.name(), &request, mode).unwrap();
+            let mut output = Vec::new();
+            let err =
+                apply_plan_with_fault(&plan, &request, Some(ApplyFault::SidecarWrite), &mut output)
+                    .expect_err("simulated sidecar write failure must return an error");
+            let out_text = String::from_utf8(output).unwrap();
+
+            assert!(
+                err.contains("sidecar"),
+                "{} {mode:?}: unexpected error: {err}",
+                fixture.name()
+            );
+            assert_no_canary(
+                &err,
+                &format!("{} {mode:?} sidecar failure error", fixture.name()),
+            );
+            assert_no_canary(
+                &out_text,
+                &format!("{} {mode:?} sidecar failure output", fixture.name()),
+            );
+
+            // Target was compensated back to exact pre-edit contents (previous owned fields restored).
+            assert_eq!(
+                std::fs::read_to_string(&target).unwrap(),
+                original,
+                "{} {mode:?}: target not restored after sidecar write failure",
+                fixture.name()
+            );
+            assert!(!sidecar_path(&state).exists());
+            assert!(!pending_sidecar_path(&state).exists());
+            let backups = state.join("backups");
+            assert!(
+                !backups.exists() || std::fs::read_dir(&backups).unwrap().next().is_none(),
+                "{} {mode:?}: backup not cleaned up on compensation",
+                fixture.name()
+            );
+            fixture.assert_store_untouched(&store);
+        }
+    }
+}
+
+#[test]
+fn incomplete_sidecar_commit_is_detected_on_restart_as_conflict_before_rewriting() {
+    for fixture in ADAPTER_FIXTURES {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        fixture.write_populated(&project);
+        let target = fixture.target_path(&project);
+        let db = state.join("kalari.db");
+        let exe = exe();
+        let store = InMemorySecretStore::default();
+        let request = ConnectRequest {
+            project_root: project.path(),
+            state_dir: &state,
+            db_path: &db,
+            exe: &exe,
+            store: &store,
+            assume_yes: true,
+        };
+
+        let plan = plan_edit(fixture.name(), &request, EditMode::Additive).unwrap();
+        let mut output = Vec::new();
+        let crash_err = apply_plan_with_fault(
+            &plan,
+            &request,
+            Some(ApplyFault::CrashAfterTargetWrite),
+            &mut output,
+        )
+        .expect_err("simulated crash must return an error");
+        assert_no_canary(&crash_err, "crash error");
+
+        let pending_file = pending_sidecar_path(&state);
+        assert!(
+            pending_file.is_file(),
+            "{}: pending sidecar commit marker must exist after crash",
+            fixture.name()
+        );
+        let pending_text = std::fs::read_to_string(&pending_file).unwrap();
+        assert_no_canary(&pending_text, "pending sidecar commit marker");
+
+        let target_after_crash = std::fs::read(&target).unwrap();
+
+        // On restart, planning, applying, connecting, or restoring must detect the
+        // incomplete sidecar commit and report a conflict without rewriting the target.
+        let plan_err = plan_edit(fixture.name(), &request, EditMode::Additive)
+            .expect_err("plan_edit must report conflict on incomplete sidecar commit");
+        assert!(
+            plan_err.contains("conflict") && plan_err.contains("incomplete sidecar commit"),
+            "{}: {plan_err}",
+            fixture.name()
+        );
+
+        let mut out2 = Vec::new();
+        let apply_err = apply_plan(&plan, &request, &mut out2)
+            .expect_err("apply_plan must report conflict on incomplete sidecar commit");
+        assert!(
+            apply_err.contains("conflict") && apply_err.contains("incomplete sidecar commit"),
+            "{}: {apply_err}",
+            fixture.name()
+        );
+
+        let (connect_res, _) =
+            run_connect_with_store(&project, &state, fixture.name(), true, "", &store);
+        let connect_err =
+            connect_res.expect_err("connect must report conflict on incomplete sidecar commit");
+        assert!(
+            connect_err.contains("conflict") && connect_err.contains("incomplete sidecar commit"),
+            "{}: {connect_err}",
+            fixture.name()
+        );
+
+        let (restore_res, _) = run_disconnect_with(&project, &state, fixture.name(), &store, "n\n");
+        let restore_err =
+            restore_res.expect_err("restore must report conflict on incomplete sidecar commit");
+        assert!(
+            restore_err.contains("conflict") && restore_err.contains("incomplete sidecar commit"),
+            "{}: {restore_err}",
+            fixture.name()
+        );
+
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            target_after_crash,
+            "{}: target was rewritten despite incomplete sidecar commit",
+            fixture.name()
+        );
+    }
+}

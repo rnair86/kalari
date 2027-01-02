@@ -1,12 +1,12 @@
 //! Read-only inventory of the agent entries a migration would have to update.
 
+use super::document::ConfigDocument;
 use super::safe_fs::{read_optional_beneath, validate_beneath};
 use super::sidecar::{ManagedConfig, backup_path_for, read_sidecar};
 use super::{
     ADAPTER_NAMES, BypassContext, Format, KalariInvocation, format_for, locations_match,
-    parse_kalari_invocation, parse_root, read_optional, require_format, root_object,
+    parse_kalari_invocation, read_optional, require_format,
 };
-use jsonc_parser::cst::{CstObject, CstObjectProp, CstStringLit};
 use kalari_core::sha256_hex;
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -86,11 +86,18 @@ pub(super) fn inspect_record(
     for key in &record.managed_keys {
         let status = match (&backup, format, &config) {
             (Err(reason), _, _) | (_, _, Err(reason)) => TargetStatus::Blocked(reason.clone()),
-            (_, Some(format), Ok((_, root, servers))) => {
+            (_, Some(format), Ok((_, doc, servers))) => {
                 match entry_status(format, record, key, servers.get(key), source_db) {
                     TargetStatus::Blocked(reason) => TargetStatus::Blocked(reason),
                     // Agents may start the copy that was not looked at.
-                    _ if find_argument(format, root, key).is_none() => {
+                    _ if doc
+                        .find_unique_last_argument_raw(
+                            format.servers_section(),
+                            key,
+                            format.arguments_field(),
+                        )
+                        .is_none() =>
+                    {
                         TargetStatus::Blocked("it is defined more than once".to_string())
                     }
                     status => status,
@@ -134,11 +141,11 @@ fn inspect_backup(record: &ManagedConfig, state_dir: &Path) -> Result<Option<Bac
 
 type Servers = serde_json::Map<String, Value>;
 
-/// Read a recorded agent config, returning its revision, root and server list.
+/// Read a recorded agent config, returning its revision, document and server list.
 fn read_target(
     format: &dyn Format,
     record: &ManagedConfig,
-) -> Result<(String, CstObject, Servers), String> {
+) -> Result<(String, ConfigDocument, Servers), String> {
     let project_root = Path::new(&record.project_root);
     let target = Path::new(&record.target_path);
     if !project_root.is_absolute()
@@ -151,19 +158,11 @@ fn read_target(
     }
     let text = read_optional_beneath(project_root, target)?
         .ok_or_else(|| "the file or its project folder no longer exists".to_string())?;
-    let root = root_object(&parse_root(&text, target)?, target)?;
-    let servers = parse_servers(format, &root, target)?;
-    Ok((sha256_hex(text.as_bytes()), root, servers))
-}
-
-fn parse_servers(format: &dyn Format, root: &CstObject, path: &Path) -> Result<Servers, String> {
-    let Some(servers) = format.servers_cst(root, false)? else {
-        return Ok(Servers::new());
-    };
-    match servers.to_serde_value() {
-        Some(Value::Object(servers)) => Ok(servers),
-        _ => Err(format!("invalid server section in '{}'", path.display())),
-    }
+    let doc = ConfigDocument::parse(format.document_format(), &text, target)?;
+    let servers = doc
+        .servers(format.servers_section(), target)?
+        .unwrap_or_default();
+    Ok((sha256_hex(text.as_bytes()), doc, servers))
 }
 
 fn entry_status(
@@ -194,33 +193,6 @@ fn entry_status(
     TargetStatus::Ready
 }
 
-/// The database path of an entry already known to be a plain Kalari launch,
-/// which always ends with it. A name used twice on the way is refused, since
-/// agents may read the copy that an edit leaves alone.
-pub(super) fn find_argument(
-    format: &dyn Format,
-    root: &CstObject,
-    key: &str,
-) -> Option<CstStringLit> {
-    let mut object = root.clone();
-    for name in format.servers_section().split('.').chain([key]) {
-        object = only_property(&object, name)?.object_value()?;
-    }
-    only_property(&object, format.arguments_field())?
-        .array_value()?
-        .elements()
-        .last()?
-        .as_string_lit()
-}
-
-fn only_property(object: &CstObject, name: &str) -> Option<CstObjectProp> {
-    let mut found = object
-        .properties()
-        .into_iter()
-        .filter(|property| property.decoded_name().as_deref() == Some(name));
-    found.next().filter(|_| found.next().is_none())
-}
-
 fn find_manual_references(
     format: &dyn Format,
     context: &BypassContext<'_>,
@@ -247,9 +219,11 @@ fn find_manual_references(
             Err(err) => Err(err),
         };
         let found = text.and_then(|text| {
-            let root = parse_root(&text, &path)?;
-            let servers = parse_servers(format, &root_object(&root, &path)?, &path)?;
-            let config = root.to_serde_value();
+            let doc = ConfigDocument::parse(format.document_format(), &text, &path)?;
+            let servers = doc
+                .servers(format.servers_section(), &path)?
+                .unwrap_or_default();
+            let config = doc.to_serde_value();
             let unmanaged = servers
                 .iter()
                 .filter(|(key, _)| !record.is_some_and(|r| r.managed_keys.contains(key)))

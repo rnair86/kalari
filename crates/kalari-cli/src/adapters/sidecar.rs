@@ -1,5 +1,6 @@
 //! `managed-configs.json` sidecar state persisted beside `kalari.db`.
 
+use super::safe_fs::{read_optional_beneath, remove_file_beneath, write_atomic_beneath};
 use kalari_core::sha256_hex;
 use kalari_storage::write_atomic;
 use serde::{Deserialize, Serialize};
@@ -11,7 +12,22 @@ use std::path::{Path, PathBuf};
 /// File holding the sidecar state beside `kalari.db`.
 pub const SIDECAR_FILE: &str = "managed-configs.json";
 
-const SIDECAR_VERSION: u32 = 1;
+/// Secret-free marker written while a target file and sidecar commit are in flight.
+pub const PENDING_SIDECAR_FILE: &str = "managed-configs.pending.json";
+
+pub(super) const SIDECAR_VERSION: u32 = 1;
+
+/// How Kalari edits a target configuration file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditMode {
+    /// Replace all entries in the server section with Kalari and keep a scrubbed backup.
+    #[default]
+    ReplaceServers,
+    /// Insert or update only Kalari's owned route without removing unrelated servers
+    /// or creating a full mixed-settings backup.
+    Additive,
+}
 
 /// One connected project/agent target recorded in `managed-configs.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,6 +35,15 @@ pub struct ManagedConfig {
     pub project_root: String,
     pub agent: String,
     pub target_path: String,
+    /// Dotted location of the owned server section (e.g. `"mcpServers"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_section: Option<String>,
+    /// Whether this target was edited in replace-servers or additive mode.
+    #[serde(default)]
+    pub edit_mode: EditMode,
+    /// Whether the target file already existed before Kalari edited it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_existed: Option<bool>,
     pub managed_keys: Vec<String>,
     /// Exact server entries Kalari installed, keyed by managed server key.
     #[serde(default)]
@@ -50,6 +75,64 @@ impl Default for SidecarFile {
 /// Path of the sidecar file under the Kalari state directory.
 pub fn sidecar_path(state_dir: &Path) -> PathBuf {
     state_dir.join(SIDECAR_FILE)
+}
+
+/// Path of the pending sidecar commit marker under the Kalari state directory.
+pub fn pending_sidecar_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(PENDING_SIDECAR_FILE)
+}
+
+/// Secret-free marker persisted before mutating a target file so a crash
+/// before the sidecar write is detected on restart as a conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PendingSidecarCommit {
+    pub version: u32,
+    pub operation: String,
+    pub agent: String,
+    pub project_root: String,
+    pub target_path: String,
+    pub section: String,
+    pub managed_keys: Vec<String>,
+    pub before_revision: Option<String>,
+    pub after_revision: Option<String>,
+}
+
+/// Refuse to rewrite any target if an incomplete sidecar commit marker remains.
+pub(super) fn ensure_no_pending_commit(state_dir: &Path) -> Result<(), String> {
+    let path = pending_sidecar_path(state_dir);
+    let Some(raw) = read_optional_beneath(state_dir, &path)? else {
+        return Ok(());
+    };
+    match serde_json::from_str::<PendingSidecarCommit>(&raw) {
+        Ok(pending) => Err(format!(
+            "conflict: incomplete sidecar commit detected for {} target '{}' (operation '{}'); inspect and resolve '{}' before rewriting",
+            pending.agent,
+            pending.target_path,
+            pending.operation,
+            path.display()
+        )),
+        Err(_) => Err(format!(
+            "conflict: incomplete sidecar commit marker '{}' is present and unreadable; inspect and resolve it before rewriting",
+            path.display()
+        )),
+    }
+}
+
+pub(super) fn write_pending_commit(
+    state_dir: &Path,
+    pending: &PendingSidecarCommit,
+) -> Result<(), String> {
+    let path = pending_sidecar_path(state_dir);
+    let mut text = serde_json::to_string_pretty(pending)
+        .map_err(|err| format!("cannot serialize '{PENDING_SIDECAR_FILE}': {err}"))?;
+    text.push('\n');
+    write_atomic_beneath(state_dir, &path, text.as_bytes())
+        .map_err(|err| format!("failed to write '{}': {err}", path.display()))
+}
+
+pub(super) fn clear_pending_commit(state_dir: &Path) -> Result<(), String> {
+    let path = pending_sidecar_path(state_dir);
+    remove_file_beneath(state_dir, &path)
 }
 
 /// Expected backup path for an agent target under `state_dir/backups`.

@@ -4,6 +4,7 @@
 //! `kalari.db`, guarded by `kalari.lock` and atomic replacement.
 
 pub mod claude_code;
+mod document;
 mod inventory;
 pub mod opencode;
 mod rebind;
@@ -14,18 +15,20 @@ mod sidecar;
 
 use crate::cmd_add::confirm;
 use crate::cmd_review::escape_control_chars;
-use jsonc_parser::ParseOptions;
-use jsonc_parser::cst::{CstInputValue, CstObject, CstRootNode};
+use document::{ConfigDocument, DocumentFormat};
 use kalari_core::{KalariError, SecretRef, SecretStore, sha256_hex};
 use kalari_storage::{AdvisoryLock, Database, LOCK_FILE};
 use restore::restore_impl;
-use safe_fs::{read_optional_beneath, remove_file_beneath, write_atomic_beneath};
+use safe_fs::{read_optional_beneath, remove_file_beneath, validate_beneath, write_atomic_beneath};
 use scrub::{
-    btreemap_to_json, map_strings_to_btree, scrub_env_map, scrub_launch_spec, scrub_server_name,
-    vector_strings,
+    btreemap_to_json, ensure_scrubbed_entry, map_strings_to_btree, scrub_env_map,
+    scrub_launch_spec, scrub_server_name, vector_strings,
 };
 use serde_json::{Map, Value};
-use sidecar::{read_sidecar, write_sidecar};
+use sidecar::{
+    PendingSidecarCommit, SIDECAR_VERSION, clear_pending_commit, ensure_no_pending_commit,
+    read_sidecar, write_pending_commit, write_sidecar,
+};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
@@ -37,7 +40,9 @@ pub use inventory::{Backup, ManagedTarget, RouteInventory, TargetStatus, inspect
 pub use opencode::OpenCodeAdapter;
 pub(crate) use rebind::plan_rebind;
 pub use rebind::{DatabaseEdit, Rebind, TargetPatch};
-pub use sidecar::{ManagedConfig, SIDECAR_FILE, sidecar_path};
+pub use sidecar::{
+    EditMode, ManagedConfig, PENDING_SIDECAR_FILE, SIDECAR_FILE, pending_sidecar_path, sidecar_path,
+};
 pub(crate) use sidecar::{backup_path_for, parse_sidecar};
 
 /// Server key Kalari inserts into project-local agent configs.
@@ -139,6 +144,9 @@ pub trait AgentAdapter {
 /// Format-specific hooks used by the shared connect/restore/audit flows.
 pub(super) trait Format: Sync {
     fn name(&self) -> &'static str;
+    fn document_format(&self) -> DocumentFormat {
+        DocumentFormat::Jsonc
+    }
     fn target_path(&self, project_root: &Path) -> PathBuf;
     fn project_configs(&self, project_root: &Path) -> Vec<PathBuf>;
     fn global_configs(&self, context: &BypassContext<'_>) -> Vec<PathBuf>;
@@ -152,7 +160,6 @@ pub(super) trait Format: Sync {
     }
     /// Field of a server entry holding the launch arguments.
     fn arguments_field(&self) -> &'static str;
-    fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String>;
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value;
     /// Extract `(command, args)` from a Kalari-shaped entry, if present.
     fn kalari_command(&self, value: &Value) -> Option<(String, Vec<String>)>;
@@ -268,40 +275,11 @@ pub fn normalize_project_root(path: &Path) -> Result<PathBuf, String> {
         .map_err(|err| format!("cannot resolve project root '{}': {err}", path.display()))
 }
 
-/// `parse_root` drops this, so edits that must be exact put it back.
-const BYTE_ORDER_MARK: &str = "\u{feff}";
-
-fn parse_root(text: &str, path: &Path) -> Result<CstRootNode, String> {
-    let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
-    CstRootNode::parse(text, &ParseOptions::default())
-        .map_err(|err| format!("invalid JSON in '{}': {err}", path.display()))
-}
-
-fn root_object(root: &CstRootNode, path: &Path) -> Result<CstObject, String> {
-    root.object_value()
-        .ok_or_else(|| format!("expected a JSON object in '{}'", path.display()))
-}
-
 fn read_optional(path: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(format!("cannot read '{}': {err}", path.display())),
-    }
-}
-
-fn value_to_input(value: &Value) -> CstInputValue {
-    match value {
-        Value::Null => CstInputValue::Null,
-        Value::Bool(flag) => CstInputValue::Bool(*flag),
-        Value::Number(number) => CstInputValue::Number(number.to_string()),
-        Value::String(text) => CstInputValue::String(text.clone()),
-        Value::Array(items) => CstInputValue::Array(items.iter().map(value_to_input).collect()),
-        Value::Object(map) => CstInputValue::Object(
-            map.iter()
-                .map(|(key, item)| (key.clone(), value_to_input(item)))
-                .collect(),
-        ),
     }
 }
 
@@ -497,20 +475,14 @@ pub(super) fn detect_bypasses_impl(
                 continue;
             }
         };
-        let root = match parse_root(&text, &path) {
-            Ok(root) => root,
+        let doc = match ConfigDocument::parse(format.document_format(), &text, &path) {
+            Ok(doc) => doc,
             Err(err) => {
                 report.errors.push(err);
                 continue;
             }
         };
-        let Some(root_obj) = root.object_value() else {
-            report
-                .errors
-                .push(format!("expected a JSON object in '{}'", path.display()));
-            continue;
-        };
-        let servers = match format.servers_cst(&root_obj, false) {
+        let servers = match doc.servers(format.servers_section(), &path) {
             Ok(Some(servers)) => servers,
             Ok(None) => continue,
             Err(err) => {
@@ -526,11 +498,7 @@ pub(super) fn detect_bypasses_impl(
             }
             _ => None,
         };
-        for prop in servers.properties() {
-            let Some(key) = prop.decoded_name() else {
-                continue;
-            };
-            let value = prop.to_serde_value().unwrap_or(Value::Null);
+        for (key, value) in servers {
             if let Some(entry_db) = other_database(format, &value, context, &project_root) {
                 report.database_mismatches.push(format!(
                     "{} config '{}' starts '{key}' with database '{}'",
@@ -560,46 +528,6 @@ pub(super) fn detect_bypasses_impl(
         }
     }
     Ok(report)
-}
-
-fn preview(
-    format: &dyn Format,
-    target: &Path,
-    backup_path: Option<&Path>,
-    scrubbed_originals: &BTreeMap<String, Value>,
-    secret_refs: &[String],
-    kalari_entry: &Value,
-    output: &mut dyn Write,
-) -> Result<(), String> {
-    say(
-        output,
-        &format!("Connect {}: {}", format.name(), target.display()),
-    )?;
-    if let Some(backup) = backup_path {
-        say(output, &format!("Scrubbed backup: {}", backup.display()))?;
-    }
-    say(output, "--- existing servers (secrets scrubbed)")?;
-    if scrubbed_originals.is_empty() {
-        say(output, "  (none)")?;
-    }
-    for (key, value) in scrubbed_originals {
-        say(output, &format!("- {key}: {}", pretty(value)))?;
-    }
-    if !secret_refs.is_empty() {
-        say(
-            output,
-            "Keychain entries (written only if missing; existing entries are never overwritten):",
-        )?;
-        for account in secret_refs {
-            say(output, &format!("  + keychain:{account}"))?;
-        }
-    }
-    say(output, "+++ proposed")?;
-    say(
-        output,
-        &format!("+ {KALARI_SERVER_KEY}: {}", pretty(kalari_entry)),
-    )?;
-    Ok(())
 }
 
 struct KeychainRollback<'a> {
@@ -651,23 +579,85 @@ impl Drop for KeychainRollback<'_> {
 }
 
 /// Restore a target file to its pre-change state after a later write fails.
-pub(super) fn restore_previous_target(project_root: &Path, target: &Path, previous: Option<&str>) {
+pub(super) fn restore_previous_target(
+    project_root: &Path,
+    target: &Path,
+    previous: Option<&str>,
+) -> Result<(), String> {
     match previous {
-        Some(text) => {
-            let _ = write_atomic_beneath(project_root, target, text.as_bytes());
-        }
-        None => {
-            let _ = remove_file_beneath(project_root, target);
-        }
+        Some(text) => write_atomic_beneath(project_root, target, text.as_bytes()),
+        None => remove_file_beneath(project_root, target),
     }
 }
 
-pub(super) fn connect_impl(
-    format: &dyn Format,
+/// Deterministic fault points for testing sidecar failure compensation and crash detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyFault {
+    /// Fail the sidecar write after the target has been replaced, triggering compensation.
+    SidecarWrite,
+    /// Abort immediately after replacing the target without compensating, leaving an
+    /// incomplete sidecar commit marker for restart conflict detection.
+    CrashAfterTargetWrite,
+}
+
+/// One reversible field change in an agent config's server section.
+/// Both `before` and `after` are sanitized and never contain plaintext secrets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldChange {
+    pub section: &'static str,
+    pub key: String,
+    /// Scrubbed value before the edit (`None` when adding a new entry).
+    pub before: Option<Value>,
+    /// Proposed value after the edit (`None` when removing an entry).
+    pub after: Option<Value>,
+}
+
+/// Normalized, reparsed, and reversible edit plan for a single agent config target.
+#[derive(Debug, Clone)]
+pub struct EditPlan {
+    pub agent: &'static str,
+    pub project_root: PathBuf,
+    pub target_path: PathBuf,
+    pub section: &'static str,
+    pub mode: EditMode,
+    /// Normalized server entries currently decoded from the target.
+    pub normalized_entries: BTreeMap<String, Value>,
+    /// SHA-256 of the target file before editing (`None` if the file did not exist).
+    pub original_revision: Option<String>,
+    /// SHA-256 of the reparsed proposed target file.
+    pub after_revision: String,
+    /// Reversible field-level changes (secrets scrubbed).
+    pub changed_fields: Vec<FieldChange>,
+    /// Scrubbed full-file backup path (only used in `ReplaceServers` mode on existing files).
+    pub backup_path: Option<PathBuf>,
+    /// Keychain accounts to write (if missing) when applying this plan.
+    pub secret_refs: Vec<String>,
+    db_path: PathBuf,
+    kalari_entry: Value,
+    scrubbed_originals: BTreeMap<String, Value>,
+    pending_secrets: BTreeMap<String, (SecretRef, String)>,
+    rendered_target: String,
+    rendered_backup: Option<String>,
+}
+
+/// Build a validated, reparsed, reversible edit plan without modifying any files.
+pub fn plan_edit(
+    agent: &str,
     request: &ConnectRequest<'_>,
-    input: &mut dyn BufRead,
-    output: &mut dyn Write,
-) -> Result<(), String> {
+    mode: EditMode,
+) -> Result<EditPlan, String> {
+    let format = format_for(agent).ok_or_else(|| {
+        format!("unknown agent '{agent}'; expected '{CLAUDE_CODE_AGENT}' or '{OPENCODE_AGENT}'")
+    })?;
+    plan_edit_for(format, request, mode)
+}
+
+fn plan_edit_for(
+    format: &'static dyn Format,
+    request: &ConnectRequest<'_>,
+    mode: EditMode,
+) -> Result<EditPlan, String> {
+    ensure_no_pending_commit(request.state_dir)?;
     let project_root = normalize_project_root(request.project_root)?;
     let db_path = std::path::absolute(request.db_path).map_err(|err| {
         format!(
@@ -685,24 +675,7 @@ pub(super) fn connect_impl(
             ));
         }
     }
-    let project_root_str = project_root.to_string_lossy().into_owned();
     let target = format.target_path(&project_root);
-    let _lock = AdvisoryLock::acquire(request.state_dir.join(LOCK_FILE))
-        .map_err(|err| format!("failed to lock Kalari state: {err}"))?;
-    let mut sidecar = read_sidecar(request.state_dir)?;
-    if sidecar
-        .entries
-        .iter()
-        .any(|entry| entry.project_root == project_root_str && entry.agent == format.name())
-    {
-        return Err(format!(
-            "{} is already connected for '{}'; run 'kalari disconnect {} --restore' first",
-            format.name(),
-            project_root.display(),
-            format.name()
-        ));
-    }
-
     for other in format.project_configs(&project_root) {
         if other == target {
             continue;
@@ -710,14 +683,8 @@ pub(super) fn connect_impl(
         let Some(text) = read_optional_beneath(&project_root, &other)? else {
             continue;
         };
-        let root = parse_root(&text, &other)?;
-        let root_obj = root_object(&root, &other)?;
-        if let Some(servers) = format.servers_cst(&root_obj, false)?
-            && servers
-                .properties()
-                .iter()
-                .any(|prop| prop.decoded_name().is_some())
-        {
+        let doc = ConfigDocument::parse(format.document_format(), &text, &other)?;
+        if doc.has_any_servers(format.servers_section(), &other)? {
             return Err(format!(
                 "another {} project config '{}' also defines servers; consolidate them before connecting",
                 format.name(),
@@ -727,22 +694,32 @@ pub(super) fn connect_impl(
     }
 
     let original_text = read_optional_beneath(&project_root, &target)?;
-    let original_doc_text = original_text.as_deref().unwrap_or("{}\n");
-    let original_root = parse_root(original_doc_text, &target)?;
-    let original_root_obj = root_object(&original_root, &target)?;
-    let original_servers: Map<String, Value> =
-        match format.servers_cst(&original_root_obj, false)? {
-            Some(servers) => match servers.to_serde_value() {
-                Some(Value::Object(map)) => map,
-                _ => return Err(format!("invalid server section in '{}'", target.display())),
-            },
-            None => Map::new(),
-        };
+    let original_revision = original_text
+        .as_ref()
+        .map(|text| sha256_hex(text.as_bytes()));
+    let original_doc = match &original_text {
+        Some(text) => ConfigDocument::parse(format.document_format(), text, &target)?,
+        None => ConfigDocument::empty(format.document_format(), &target)?,
+    };
+    let section = format.servers_section();
+    let original_servers = original_doc.servers(section, &target)?.unwrap_or_default();
+    let normalized_entries: BTreeMap<String, Value> = original_servers
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
 
     let mut scrubbed_originals = BTreeMap::new();
     let mut pending_secrets: BTreeMap<String, (SecretRef, String)> = BTreeMap::new();
-    for (key, value) in &original_servers {
+    let entries_to_scrub: Vec<(&String, &Value)> = match mode {
+        EditMode::ReplaceServers => original_servers.iter().collect(),
+        EditMode::Additive => original_servers
+            .get_key_value(KALARI_SERVER_KEY)
+            .into_iter()
+            .collect(),
+    };
+    for (key, value) in entries_to_scrub {
         let scrubbed = format.scrub_server_entry(key, value)?;
+        ensure_scrubbed_entry(key, &scrubbed.value)?;
         for (reference, secret) in scrubbed.secrets {
             let account = reference.account();
             if let Some((_, existing)) = pending_secrets.get(&account) {
@@ -758,124 +735,350 @@ pub(super) fn connect_impl(
         scrubbed_originals.insert(key.clone(), scrubbed.value);
     }
 
-    let backup_path = original_text
-        .as_ref()
-        .map(|_| backup_path_for(request.state_dir, format.name(), &target));
-
-    let secret_refs: Vec<String> = pending_secrets.keys().cloned().collect();
     let kalari_entry = format.kalari_entry(request.exe, &project_root, &db_path);
-    preview(
-        format,
-        &target,
-        backup_path.as_deref(),
-        &scrubbed_originals,
-        &secret_refs,
-        &kalari_entry,
+    let mut changed_fields = Vec::new();
+    for (key, value) in &scrubbed_originals {
+        if key == KALARI_SERVER_KEY {
+            changed_fields.push(FieldChange {
+                section,
+                key: key.clone(),
+                before: Some(value.clone()),
+                after: Some(kalari_entry.clone()),
+            });
+        } else {
+            changed_fields.push(FieldChange {
+                section,
+                key: key.clone(),
+                before: Some(value.clone()),
+                after: None,
+            });
+        }
+    }
+    if !scrubbed_originals.contains_key(KALARI_SERVER_KEY) {
+        changed_fields.push(FieldChange {
+            section,
+            key: KALARI_SERVER_KEY.to_string(),
+            before: None,
+            after: Some(kalari_entry.clone()),
+        });
+    }
+
+    let backup_path = match mode {
+        EditMode::ReplaceServers => original_text
+            .as_ref()
+            .map(|_| backup_path_for(request.state_dir, format.name(), &target)),
+        EditMode::Additive => None,
+    };
+
+    let rendered_backup = match (&mode, &original_text) {
+        (EditMode::ReplaceServers, Some(original)) => {
+            let backup_doc = ConfigDocument::parse(format.document_format(), original, &target)?;
+            backup_doc.scrub_servers_in_place(section, &scrubbed_originals, &target)?;
+            Some(backup_doc.render_and_verify(section, &target, &scrubbed_originals, &[])?)
+        }
+        _ => None,
+    };
+
+    let rendered_target = {
+        let doc = match &original_text {
+            Some(original) => ConfigDocument::parse(format.document_format(), original, &target)?,
+            None => ConfigDocument::empty(format.document_format(), &target)?,
+        };
+        match mode {
+            EditMode::ReplaceServers => {
+                let desired =
+                    BTreeMap::from([(KALARI_SERVER_KEY.to_string(), kalari_entry.clone())]);
+                doc.replace_all_servers(section, &desired, &target)?;
+                let removed: Vec<String> = original_servers
+                    .keys()
+                    .filter(|k| k.as_str() != KALARI_SERVER_KEY)
+                    .cloned()
+                    .collect();
+                doc.render_and_verify(section, &target, &desired, &removed)?
+            }
+            EditMode::Additive => {
+                doc.set_server(section, KALARI_SERVER_KEY, &kalari_entry, &target)?;
+                let mut expected_present = normalized_entries.clone();
+                expected_present.insert(KALARI_SERVER_KEY.to_string(), kalari_entry.clone());
+                doc.render_and_verify(section, &target, &expected_present, &[])?
+            }
+        }
+    };
+
+    let after_revision = sha256_hex(rendered_target.as_bytes());
+    let secret_refs: Vec<String> = pending_secrets.keys().cloned().collect();
+
+    Ok(EditPlan {
+        agent: format.name(),
+        project_root,
+        target_path: target,
+        section,
+        mode,
+        normalized_entries,
+        original_revision,
+        after_revision,
+        changed_fields,
+        backup_path,
+        secret_refs,
+        db_path,
+        kalari_entry,
+        scrubbed_originals,
+        pending_secrets,
+        rendered_target,
+        rendered_backup,
+    })
+}
+
+/// Write a sanitized preview of `plan` (never prints plaintext secrets).
+pub fn preview_plan(plan: &EditPlan, output: &mut dyn Write) -> Result<(), String> {
+    say(
         output,
+        &format!("Connect {}: {}", plan.agent, plan.target_path.display()),
     )?;
+    if let Some(backup) = &plan.backup_path {
+        say(output, &format!("Scrubbed backup: {}", backup.display()))?;
+    }
+    match plan.mode {
+        EditMode::ReplaceServers => {
+            say(output, "--- existing servers (secrets scrubbed)")?;
+            if plan.scrubbed_originals.is_empty() {
+                say(output, "  (none)")?;
+            }
+            for (key, value) in &plan.scrubbed_originals {
+                say(output, &format!("- {key}: {}", pretty(value)))?;
+            }
+        }
+        EditMode::Additive => {
+            say(output, "--- owned field changes (unrelated servers kept)")?;
+            for change in &plan.changed_fields {
+                if let Some(before) = &change.before {
+                    say(output, &format!("- {}: {}", change.key, pretty(before)))?;
+                }
+            }
+        }
+    }
+    if !plan.secret_refs.is_empty() {
+        say(
+            output,
+            "Keychain entries (written only if missing; existing entries are never overwritten):",
+        )?;
+        for account in &plan.secret_refs {
+            say(output, &format!("  + keychain:{account}"))?;
+        }
+    }
+    say(output, "+++ proposed")?;
+    say(
+        output,
+        &format!("+ {KALARI_SERVER_KEY}: {}", pretty(&plan.kalari_entry)),
+    )?;
+    Ok(())
+}
+
+/// Apply a prepared `EditPlan` under `kalari.lock` with revision checking,
+/// backup validation, atomic replacement, and sidecar failure compensation.
+pub fn apply_plan(
+    plan: &EditPlan,
+    request: &ConnectRequest<'_>,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    apply_plan_with_fault(plan, request, None, output)
+}
+
+/// Apply a prepared `EditPlan` with an optional deterministic fault point for
+/// verifying compensation and crash-restart conflict detection.
+pub fn apply_plan_with_fault(
+    plan: &EditPlan,
+    request: &ConnectRequest<'_>,
+    fault: Option<ApplyFault>,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    let lock = AdvisoryLock::acquire(request.state_dir.join(LOCK_FILE))
+        .map_err(|err| format!("failed to lock Kalari state: {err}"))?;
+    apply_plan_locked(plan, request, fault, output, &lock)
+}
+
+fn apply_plan_locked(
+    plan: &EditPlan,
+    request: &ConnectRequest<'_>,
+    fault: Option<ApplyFault>,
+    output: &mut dyn Write,
+    _lock: &AdvisoryLock,
+) -> Result<(), String> {
+    ensure_no_pending_commit(request.state_dir)?;
+    let project_root_str = plan.project_root.to_string_lossy().into_owned();
+    let mut sidecar = read_sidecar(request.state_dir)?;
+    if sidecar
+        .entries
+        .iter()
+        .any(|entry| entry.project_root == project_root_str && entry.agent == plan.agent)
+    {
+        return Err(format!(
+            "{} is already connected for '{}'; run 'kalari disconnect {} --restore' first",
+            plan.agent,
+            plan.project_root.display(),
+            plan.agent
+        ));
+    }
+
+    let current_text = read_optional_beneath(&plan.project_root, &plan.target_path)?;
+    let current_revision = current_text
+        .as_ref()
+        .map(|text| sha256_hex(text.as_bytes()));
+    if current_revision != plan.original_revision {
+        return Err(
+            "configuration file changed during confirmation; rerun 'kalari connect'".to_string(),
+        );
+    }
+
+    if let Some(backup_path) = &plan.backup_path {
+        let expected = backup_path_for(request.state_dir, plan.agent, &plan.target_path);
+        if !inventory::same_location(backup_path, &expected) {
+            return Err(format!(
+                "backup path '{}' is not the expected backup path; refusing to apply",
+                backup_path.display()
+            ));
+        }
+        validate_beneath(request.state_dir, &expected)?;
+    }
+
+    // Default selection rejects companion files without a catalog, so the
+    // catalog must exist before the backup and sidecar are written.
+    Database::open(&plan.db_path)
+        .map_err(|err| format!("cannot open '{}': {err}", plan.db_path.display()))?;
+
+    let mut stored_secrets = KeychainRollback::new(request.store, output);
+    for (reference, secret) in plan.pending_secrets.values() {
+        stored_secrets.set(reference, secret).map_err(|err| {
+            format!("cannot store secret '{reference}' in the OS keychain: {err}")
+        })?;
+    }
+
+    let pending = PendingSidecarCommit {
+        version: SIDECAR_VERSION,
+        operation: "connect".to_string(),
+        agent: plan.agent.to_string(),
+        project_root: project_root_str.clone(),
+        target_path: plan.target_path.to_string_lossy().into_owned(),
+        section: plan.section.to_string(),
+        managed_keys: vec![KALARI_SERVER_KEY.to_string()],
+        before_revision: plan.original_revision.clone(),
+        after_revision: Some(plan.after_revision.clone()),
+    };
+    write_pending_commit(request.state_dir, &pending)?;
+
+    if let (Some(path), Some(text)) = (&plan.backup_path, &plan.rendered_backup)
+        && let Err(err) = write_atomic_beneath(request.state_dir, path, text.as_bytes())
+    {
+        let _ = clear_pending_commit(request.state_dir);
+        return Err(format!(
+            "failed to write backup '{}': {err}",
+            path.display()
+        ));
+    }
+    if let Err(err) = write_atomic_beneath(
+        &plan.project_root,
+        &plan.target_path,
+        plan.rendered_target.as_bytes(),
+    ) {
+        if let Some(path) = &plan.backup_path {
+            let _ = remove_file_beneath(request.state_dir, path);
+        }
+        let _ = clear_pending_commit(request.state_dir);
+        return Err(format!(
+            "failed to write '{}': {err}",
+            plan.target_path.display()
+        ));
+    }
+
+    if fault == Some(ApplyFault::CrashAfterTargetWrite) {
+        return Err("simulated crash after target write (incomplete sidecar commit)".to_string());
+    }
+
+    let record = ManagedConfig {
+        project_root: project_root_str,
+        agent: plan.agent.to_string(),
+        target_path: plan.target_path.to_string_lossy().into_owned(),
+        owned_section: Some(plan.section.to_string()),
+        edit_mode: plan.mode,
+        target_existed: Some(plan.original_revision.is_some()),
+        managed_keys: vec![KALARI_SERVER_KEY.to_string()],
+        managed_entries: BTreeMap::from([(
+            KALARI_SERVER_KEY.to_string(),
+            plan.kalari_entry.clone(),
+        )]),
+        scrubbed_originals: plan.scrubbed_originals.clone(),
+        secret_refs: plan.secret_refs.clone(),
+        backup_path: plan
+            .backup_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned()),
+        synced_sha256: plan.after_revision.clone(),
+    };
+    sidecar.entries.push(record);
+    let sidecar_result = match fault {
+        Some(ApplyFault::SidecarWrite) => Err("simulated sidecar write failure".to_string()),
+        _ => write_sidecar(request.state_dir, &sidecar),
+    };
+    if let Err(err) = sidecar_result {
+        let restored = restore_previous_target(
+            &plan.project_root,
+            &plan.target_path,
+            current_text.as_deref(),
+        );
+        if let Some(path) = &plan.backup_path {
+            let _ = remove_file_beneath(request.state_dir, path);
+        }
+        if restored.is_ok() {
+            let _ = clear_pending_commit(request.state_dir);
+        }
+        return Err(err);
+    }
+    stored_secrets.keep();
+    clear_pending_commit(request.state_dir)?;
+
+    say(
+        output,
+        &format!(
+            "Connected {}: {} now starts 'kalari serve --project {}'.",
+            plan.agent,
+            plan.target_path.display(),
+            plan.project_root.display()
+        ),
+    )
+}
+
+pub(super) fn connect_impl(
+    format: &'static dyn Format,
+    request: &ConnectRequest<'_>,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    let project_root = normalize_project_root(request.project_root)?;
+    let project_root_str = project_root.to_string_lossy().into_owned();
+    let lock = AdvisoryLock::acquire(request.state_dir.join(LOCK_FILE))
+        .map_err(|err| format!("failed to lock Kalari state: {err}"))?;
+    ensure_no_pending_commit(request.state_dir)?;
+    let sidecar = read_sidecar(request.state_dir)?;
+    if sidecar
+        .entries
+        .iter()
+        .any(|entry| entry.project_root == project_root_str && entry.agent == format.name())
+    {
+        return Err(format!(
+            "{} is already connected for '{}'; run 'kalari disconnect {} --restore' first",
+            format.name(),
+            project_root.display(),
+            format.name()
+        ));
+    }
+
+    let plan = plan_edit_for(format, request, EditMode::ReplaceServers)?;
+    preview_plan(&plan, output)?;
     confirm(
         "Apply this configuration change?",
         request.assume_yes,
         input,
         output,
     )?;
-    if read_optional_beneath(&project_root, &target)? != original_text {
-        return Err(
-            "configuration file changed during confirmation; rerun 'kalari connect'".to_string(),
-        );
-    }
-
-    let backup_text = match &original_text {
-        Some(original) => {
-            let backup_root = parse_root(original, &target)?;
-            let backup_obj = root_object(&backup_root, &target)?;
-            if let Some(servers) = format.servers_cst(&backup_obj, false)? {
-                for prop in servers.properties() {
-                    if let Some(key) = prop.decoded_name()
-                        && let Some(value) = scrubbed_originals.get(&key)
-                    {
-                        prop.set_value(value_to_input(value));
-                    }
-                }
-            }
-            Some(backup_root.to_string())
-        }
-        None => None,
-    };
-
-    let new_text = {
-        let root = parse_root(original_doc_text, &target)?;
-        let root_obj = root_object(&root, &target)?;
-        let servers = format
-            .servers_cst(&root_obj, true)?
-            .ok_or_else(|| format!("cannot create server section in '{}'", target.display()))?;
-        let keys: Vec<String> = servers
-            .properties()
-            .iter()
-            .filter_map(|prop| prop.decoded_name())
-            .collect();
-        for key in keys {
-            if let Some(prop) = servers.get(&key) {
-                prop.remove();
-            }
-        }
-        servers.append(KALARI_SERVER_KEY, value_to_input(&kalari_entry));
-        root.to_string()
-    };
-
-    // Default selection rejects companion files without a catalog, so the
-    // catalog must exist before the backup and sidecar are written.
-    Database::open(request.db_path)
-        .map_err(|err| format!("cannot open '{}': {err}", request.db_path.display()))?;
-
-    let mut stored_secrets = KeychainRollback::new(request.store, output);
-    for (reference, secret) in pending_secrets.values() {
-        stored_secrets.set(reference, secret).map_err(|err| {
-            format!("cannot store secret '{reference}' in the OS keychain: {err}")
-        })?;
-    }
-
-    if let (Some(path), Some(text)) = (&backup_path, &backup_text) {
-        write_atomic_beneath(request.state_dir, path, text.as_bytes())
-            .map_err(|err| format!("failed to write backup '{}': {err}", path.display()))?;
-    }
-    if let Err(err) = write_atomic_beneath(&project_root, &target, new_text.as_bytes()) {
-        if let Some(path) = &backup_path {
-            let _ = remove_file_beneath(request.state_dir, path);
-        }
-        return Err(format!("failed to write '{}': {err}", target.display()));
-    }
-
-    let record = ManagedConfig {
-        project_root: project_root_str,
-        agent: format.name().to_string(),
-        target_path: target.to_string_lossy().into_owned(),
-        managed_keys: vec![KALARI_SERVER_KEY.to_string()],
-        managed_entries: BTreeMap::from([(KALARI_SERVER_KEY.to_string(), kalari_entry.clone())]),
-        scrubbed_originals,
-        secret_refs,
-        backup_path: backup_path
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned()),
-        synced_sha256: sha256_hex(new_text.as_bytes()),
-    };
-    sidecar.entries.push(record);
-    if let Err(err) = write_sidecar(request.state_dir, &sidecar) {
-        restore_previous_target(&project_root, &target, original_text.as_deref());
-        if let Some(path) = &backup_path {
-            let _ = remove_file_beneath(request.state_dir, path);
-        }
-        return Err(err);
-    }
-    stored_secrets.keep();
-
-    say(
-        output,
-        &format!(
-            "Connected {}: {} now starts 'kalari serve --project {}'.",
-            format.name(),
-            target.display(),
-            project_root.display()
-        ),
-    )
+    apply_plan_locked(&plan, request, None, output, &lock)
 }

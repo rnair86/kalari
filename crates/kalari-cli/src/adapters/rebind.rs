@@ -3,14 +3,11 @@
 //! Nothing here writes. Each edit replaces one string in one agent config and
 //! can be undone exactly, so an interrupted migration can finish or go back.
 
-use super::inventory::{
-    ManagedTarget, RouteInventory, TargetStatus, find_argument, inspect_record,
-};
+use super::document::ConfigDocument;
+use super::inventory::{ManagedTarget, RouteInventory, TargetStatus, inspect_record};
 use super::safe_fs::read_optional_beneath;
 use super::sidecar::{ManagedConfig, backup_path_for, parse_sidecar, sidecar_text_for};
-use super::{
-    BYTE_ORDER_MARK, parse_root, require_format, resolve_location, root_object, state_dir_for,
-};
+use super::{require_format, resolve_location, state_dir_for};
 use kalari_core::sha256_hex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -81,22 +78,25 @@ impl TargetPatch {
         text: &str,
         change: impl Fn(&'a DatabaseEdit) -> (&'a String, &'a String),
     ) -> Result<String, String> {
-        let root = parse_root(text, &self.path)?;
+        let Some(first) = self.edits.first() else {
+            return Ok(text.to_string());
+        };
+        let doc_format = require_format(&first.agent)?.document_format();
+        let doc = ConfigDocument::parse(doc_format, text, &self.path)?;
         for edit in &self.edits {
             let (from, to) = change(edit);
             let format = require_format(&edit.agent)?;
-            let argument = find_argument(format, &root_object(&root, &self.path)?, &edit.key)
-                .filter(|argument| argument.raw_value() == *from)
-                .ok_or_else(|| not_unique(edit.section, &edit.key, &self.path))?;
-            argument.set_raw_value(to.clone());
+            if !doc.replace_unique_last_argument_raw(
+                edit.section,
+                &edit.key,
+                format.arguments_field(),
+                from,
+                to,
+            ) {
+                return Err(not_unique(edit.section, &edit.key, &self.path));
+            }
         }
-        // The parser drops the mark, which would make undoing inexact.
-        let mark = if text.starts_with(BYTE_ORDER_MARK) {
-            BYTE_ORDER_MARK
-        } else {
-            ""
-        };
-        Ok(format!("{mark}{root}"))
+        Ok(doc.render())
     }
 }
 
@@ -232,7 +232,8 @@ fn plan_patch(
     {
         return Err(format!("'{}' is being edited; retry", path.display()));
     }
-    let root = root_object(&parse_root(&text, path)?, path)?;
+    let first_format = require_format(&targets[0].agent)?.document_format();
+    let doc = ConfigDocument::parse(first_format, &text, path)?;
     let mut edits = Vec::new();
     for target in targets {
         let format = require_format(&target.agent)?;
@@ -241,9 +242,9 @@ fn plan_patch(
             agent: target.agent.clone(),
             section,
             key: target.key.clone(),
-            before: find_argument(format, &root, &target.key)
-                .ok_or_else(|| not_unique(section, &target.key, path))?
-                .raw_value(),
+            before: doc
+                .find_unique_last_argument_raw(section, &target.key, format.arguments_field())
+                .ok_or_else(|| not_unique(section, &target.key, path))?,
             after: Value::from(destination_db).to_string(),
         });
     }

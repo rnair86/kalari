@@ -6,7 +6,6 @@ use super::{
     detect_bypasses_impl, map_strings_to_btree, restore_impl, scrub_env_map, scrub_launch_spec,
     scrub_server_name, vector_strings,
 };
-use jsonc_parser::cst::{CstInputValue, CstObject};
 use kalari_core::ServerLaunchSpec;
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, Write};
@@ -84,21 +83,6 @@ impl Format for ClaudeFormat {
 
     fn arguments_field(&self) -> &'static str {
         "args"
-    }
-
-    fn servers_cst(&self, root_obj: &CstObject, create: bool) -> Result<Option<CstObject>, String> {
-        match root_obj.get("mcpServers") {
-            Some(prop) => prop
-                .object_value()
-                .map(Some)
-                .ok_or_else(|| "'mcpServers' must be an object".to_string()),
-            None if create => root_obj
-                .append("mcpServers", CstInputValue::Object(Vec::new()))
-                .object_value()
-                .map(Some)
-                .ok_or_else(|| "cannot create 'mcpServers'".to_string()),
-            None => Ok(None),
-        }
     }
 
     fn kalari_entry(&self, exe: &Path, project_root: &Path, db_path: &Path) -> Value {

@@ -1,15 +1,17 @@
 //! `disconnect --restore`: backup restore, hand-edit merge, and keychain refill.
 
+use super::document::ConfigDocument;
 use super::inventory::same_location;
 use super::safe_fs::{
     read_optional_beneath, remove_file_beneath, validate_beneath, write_atomic_beneath,
 };
-use super::sidecar::{backup_path_for, read_sidecar, write_sidecar};
-use super::{
-    Format, RestoreRequest, normalize_project_root, parse_root, restore_previous_target,
-    root_object, say, value_to_input, write_failed,
+use super::sidecar::{
+    EditMode, PendingSidecarCommit, SIDECAR_VERSION, backup_path_for, clear_pending_commit,
+    ensure_no_pending_commit, read_sidecar, write_pending_commit, write_sidecar,
 };
-use jsonc_parser::cst::CstNode;
+use super::{
+    Format, RestoreRequest, normalize_project_root, restore_previous_target, say, write_failed,
+};
 use kalari_core::{SecretRef, SecretStore, sha256_hex};
 use kalari_storage::{AdvisoryLock, LOCK_FILE};
 use serde_json::Value;
@@ -58,28 +60,6 @@ fn rewrite_value_refs(value: &mut Value, replacements: &BTreeMap<String, String>
             }
         }
         _ => {}
-    }
-}
-
-fn rewrite_cst_refs(node: &CstNode, replacements: &BTreeMap<String, String>) {
-    if let Some(literal) = node.as_string_lit() {
-        if let Ok(decoded) = literal.decoded_value()
-            && let Ok(Some(reference)) = SecretRef::parse(&decoded)
-            && let Some(new_value) = replacements.get(&reference.account())
-            && let Ok(raw) = serde_json::to_string(new_value)
-        {
-            literal.set_raw_value(raw);
-        }
-    } else if let Some(object) = node.as_object() {
-        for prop in object.properties() {
-            if let Some(value) = prop.value() {
-                rewrite_cst_refs(&value, replacements);
-            }
-        }
-    } else if let Some(array) = node.as_array() {
-        for element in array.elements() {
-            rewrite_cst_refs(&element, replacements);
-        }
     }
 }
 
@@ -178,6 +158,7 @@ pub(super) fn restore_impl(
     let project_root_str = project_root.to_string_lossy().into_owned();
     let _lock = AdvisoryLock::acquire(request.state_dir.join(LOCK_FILE))
         .map_err(|err| format!("failed to lock Kalari state: {err}"))?;
+    ensure_no_pending_commit(request.state_dir)?;
     let mut sidecar = read_sidecar(request.state_dir)?;
     let Some(index) = sidecar
         .entries
@@ -227,7 +208,11 @@ pub(super) fn restore_impl(
     let untouched = current_sha.as_deref() == Some(entry.synced_sha256.as_str());
     let mut conflicts: Vec<String> = Vec::new();
 
-    let (restored_text, summary) = if untouched {
+    let use_full_backup = untouched
+        && (backup_path.is_some()
+            || (entry.edit_mode != EditMode::Additive && entry.target_existed != Some(true)));
+
+    let (restored_text, summary) = if use_full_backup {
         match &backup_path {
             Some(backup_path) => {
                 let backup_text = read_optional_beneath(request.state_dir, backup_path)?
@@ -237,10 +222,10 @@ pub(super) fn restore_impl(
                             backup_path.display()
                         )
                     })?;
-                let root = parse_root(&backup_text, backup_path)?;
-                let _ = root_object(&root, backup_path)?;
+                let doc =
+                    ConfigDocument::parse(format.document_format(), &backup_text, backup_path)?;
                 let mut all_refs = BTreeMap::new();
-                if let Some(value) = root.to_serde_value() {
+                if let Some(value) = doc.to_serde_value() {
                     collect_refs_value(&value, &mut all_refs);
                 }
                 let refs = managed_refs(all_refs, &entry.secret_refs);
@@ -248,19 +233,19 @@ pub(super) fn restore_impl(
                 if refs.is_empty() {
                     (Some(backup_text), "restored untouched backup")
                 } else {
-                    if let Some(value) = root.value() {
-                        rewrite_cst_refs(&value, &replacements);
-                    }
-                    (Some(root.to_string()), "restored untouched backup")
+                    doc.rewrite_secret_refs(&replacements);
+                    (Some(doc.render()), "restored untouched backup")
                 }
             }
             None => (None, "removed Kalari-created config"),
         }
     } else {
-        let current = current_text.as_deref().unwrap_or("{}\n");
-        let root = parse_root(current, &target)?;
-        let root_obj = root_object(&root, &target)?;
-        let current_servers = format.servers_cst(&root_obj, false)?;
+        let doc = match &current_text {
+            Some(current) => ConfigDocument::parse(format.document_format(), current, &target)?,
+            None => ConfigDocument::empty(format.document_format(), &target)?,
+        };
+        let section = format.servers_section();
+        let current_servers = doc.servers(section, &target)?;
         let managed_ours: BTreeSet<String> = current_servers
             .as_ref()
             .map(|servers| {
@@ -268,13 +253,12 @@ pub(super) fn restore_impl(
                     .managed_keys
                     .iter()
                     .filter(|key| {
-                        servers
-                            .get(key)
-                            .and_then(|prop| prop.to_serde_value())
-                            .is_some_and(|current| match entry.managed_entries.get(*key) {
-                                Some(expected) => *expected == current,
-                                None => super::is_kalari_entry(format, &current),
-                            })
+                        servers.get(*key).is_some_and(|current| {
+                            match entry.managed_entries.get(*key) {
+                                Some(expected) => expected == current,
+                                None => super::is_kalari_entry(format, current),
+                            }
+                        })
                     })
                     .cloned()
                     .collect()
@@ -286,7 +270,7 @@ pub(super) fn restore_impl(
             .filter(|key| {
                 current_servers
                     .as_ref()
-                    .is_some_and(|servers| servers.get(key).is_some())
+                    .is_some_and(|servers| servers.contains_key(*key))
                     && !managed_ours.contains(*key)
             })
             .cloned()
@@ -295,10 +279,9 @@ pub(super) fn restore_impl(
             .as_ref()
             .map(|servers| {
                 servers
-                    .properties()
-                    .iter()
-                    .filter_map(|prop| prop.decoded_name())
-                    .filter(|key| !managed_ours.contains(key))
+                    .keys()
+                    .filter(|key| !managed_ours.contains(*key))
+                    .cloned()
                     .collect()
             })
             .unwrap_or_default();
@@ -330,24 +313,24 @@ pub(super) fn restore_impl(
                 None => (None, "removed Kalari-created config"),
             }
         } else {
-            let servers = match current_servers {
-                Some(servers) => servers,
-                None => format.servers_cst(&root_obj, true)?.ok_or_else(|| {
-                    format!("cannot create server section in '{}'", target.display())
-                })?,
-            };
             for key in &managed_ours {
-                if let Some(prop) = servers.get(key) {
-                    prop.remove();
-                }
+                doc.remove_server(section, key, &target)?;
             }
             for (key, value) in &originals {
-                servers.append(key, value_to_input(value));
+                doc.set_server(section, key, value, &target)?;
             }
-            (
-                Some(root.to_string()),
-                "removed Kalari entries and preserved hand edits",
-            )
+            let expected_absent: Vec<String> = managed_ours
+                .iter()
+                .filter(|key| !originals.contains_key(*key))
+                .cloned()
+                .collect();
+            let rendered = doc.render_and_verify(section, &target, &originals, &expected_absent)?;
+            let summary = if untouched && entry.edit_mode == EditMode::Additive {
+                "removed Kalari entry and preserved existing settings"
+            } else {
+                "removed Kalari entries and preserved hand edits"
+            };
+            (Some(rendered), summary)
         }
     };
 
@@ -358,20 +341,40 @@ pub(super) fn restore_impl(
         );
     }
 
-    match &restored_text {
-        Some(text) => {
-            write_atomic_beneath(&project_root, &target, text.as_bytes())
-                .map_err(|err| format!("failed to write '{}': {err}", target.display()))?;
-        }
-        None => remove_file_beneath(&project_root, &target)?,
+    let pending = PendingSidecarCommit {
+        version: SIDECAR_VERSION,
+        operation: "restore".to_string(),
+        agent: format.name().to_string(),
+        project_root: project_root_str,
+        target_path: target.to_string_lossy().into_owned(),
+        section: format.servers_section().to_string(),
+        managed_keys: entry.managed_keys.clone(),
+        before_revision: current_sha,
+        after_revision: restored_text
+            .as_ref()
+            .map(|text| sha256_hex(text.as_bytes())),
+    };
+    write_pending_commit(request.state_dir, &pending)?;
+
+    let target_result = match &restored_text {
+        Some(text) => write_atomic_beneath(&project_root, &target, text.as_bytes())
+            .map_err(|err| format!("failed to write '{}': {err}", target.display())),
+        None => remove_file_beneath(&project_root, &target),
+    };
+    if let Err(err) = target_result {
+        let _ = clear_pending_commit(request.state_dir);
+        return Err(err);
     }
 
     sidecar.entries.remove(index);
     if let Err(err) = write_sidecar(request.state_dir, &sidecar) {
         // Keep target and sidecar consistent if the sidecar update fails.
-        restore_previous_target(&project_root, &target, current_text.as_deref());
+        if restore_previous_target(&project_root, &target, current_text.as_deref()).is_ok() {
+            let _ = clear_pending_commit(request.state_dir);
+        }
         return Err(err);
     }
+    clear_pending_commit(request.state_dir)?;
     if let Some(backup_path) = &backup_path
         && let Err(err) = remove_file_beneath(request.state_dir, backup_path)
     {

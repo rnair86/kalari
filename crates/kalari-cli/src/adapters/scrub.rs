@@ -250,6 +250,65 @@ pub(super) fn scrub_env_map(
     (scrubbed.env, secrets)
 }
 
+/// Verify that a scrubbed server entry contains no remaining un-scrubbed secrets
+/// in any field (including unknown or nested fields). Refuses non-scrubbable edits
+/// without leaking the secret value in the error message.
+pub(super) fn ensure_scrubbed_entry(server_key: &str, value: &Value) -> Result<(), String> {
+    let server = scrub_server_name(server_key);
+    check_scrubbed_value(&server, server_key, "", None, value)
+}
+
+fn check_scrubbed_value(
+    server: &ServerName,
+    server_key: &str,
+    path: &str,
+    field_name: Option<&str>,
+    value: &Value,
+) -> Result<(), String> {
+    match value {
+        Value::String(text) => {
+            if text.is_empty() || is_placeholder(text) {
+                return Ok(());
+            }
+            let env_key = field_name.unwrap_or("VALUE").to_string();
+            let (_, env_secrets) =
+                scrub_env_map(server, &BTreeMap::from([(env_key, text.clone())]));
+            let spec = ServerLaunchSpec {
+                command: String::new(),
+                args: vec![text.clone()],
+                env: BTreeMap::new(),
+            };
+            let (_, arg_secrets) = scrub_launch_spec(server, &spec);
+            if !env_secrets.is_empty() || !arg_secrets.is_empty() {
+                let location = if path.is_empty() { "<root>" } else { path };
+                return Err(format!(
+                    "server '{server_key}' contains a non-scrubbable secret in field '{location}'; remove or externalize it before connecting"
+                ));
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                let child = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                check_scrubbed_value(server, server_key, &child, Some(key.as_str()), item)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                let child = format!("{path}[{index}]");
+                check_scrubbed_value(server, server_key, &child, field_name, item)?;
+            }
+            Ok(())
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+    }
+}
+
 pub(super) fn map_strings_to_btree(
     value: Option<&Value>,
     field: &str,
