@@ -40,7 +40,6 @@ pub use opencode::OpenCodeAdapter;
 pub(crate) use rebind::plan_rebind;
 pub use rebind::{DatabaseEdit, Rebind, TargetPatch};
 pub use restore::disconnect_restore_with_fault;
-pub(crate) use restore::disconnect_unregistered_consumer;
 pub use sidecar::{
     EditMode, ManagedConfig, PENDING_SIDECAR_FILE, SIDECAR_FILE, pending_sidecar_path, sidecar_path,
 };
@@ -209,6 +208,20 @@ pub fn adapter_for(name: &str) -> Result<Box<dyn AgentAdapter>, String> {
     new_adapter(name).ok_or_else(|| unknown_agent_error(name))
 }
 
+/// Disconnect a registered adapter, or release an unregistered consumer that
+/// is explicitly listed on a validated shared ownership record.
+pub(crate) fn disconnect_agent(
+    agent: &str,
+    request: &RestoreRequest<'_>,
+    input: &mut dyn BufRead,
+    output: &mut dyn Write,
+) -> Result<(), String> {
+    match new_adapter(agent) {
+        Some(adapter) => adapter.disconnect_restore(request, input, output),
+        None => restore::disconnect_unregistered_consumer(agent, request, input, output),
+    }
+}
+
 /// All adapters in stable order for read-only audits.
 pub fn all_adapters() -> Vec<Box<dyn AgentAdapter>> {
     ADAPTER_NAMES
@@ -354,6 +367,105 @@ fn parse_kalari_invocation(format: &dyn Format, value: &Value) -> Option<KalariI
 
 fn is_kalari_entry(format: &dyn Format, value: &Value) -> bool {
     format.has_standard_kalari_shape(value) && parse_kalari_invocation(format, value).is_some()
+}
+
+/// Classify why a live or stored entry differs from another exact entry.
+pub(super) fn conflicting_entry_reason(
+    format: &dyn Format,
+    actual: &Value,
+    expected: &Value,
+) -> &'static str {
+    let (Some(actual_object), Some(expected_object)) = (actual.as_object(), expected.as_object())
+    else {
+        return "conflicting shape";
+    };
+    if !format.has_standard_kalari_shape(actual)
+        || actual_object.len() != expected_object.len()
+        || expected_object
+            .keys()
+            .any(|key| !actual_object.contains_key(key))
+    {
+        return "conflicting shape";
+    }
+    let (Some(actual_command), Some(expected_command)) = (
+        format.kalari_command(actual),
+        format.kalari_command(expected),
+    ) else {
+        return "conflicting shape";
+    };
+    if actual_command.0 != expected_command.0 {
+        return "conflicting executable";
+    }
+    match (
+        parse_kalari_invocation(format, actual),
+        parse_kalari_invocation(format, expected),
+    ) {
+        (Some(actual), Some(expected)) => {
+            if actual.project != expected.project {
+                "conflicting project"
+            } else if actual.db != expected.db {
+                "conflicting database"
+            } else {
+                "conflicting shape"
+            }
+        }
+        _ => "conflicting shape",
+    }
+}
+
+/// Verify that the live target file still contains the exact stored managed
+/// entry for this record, uniquely defined in the validated section.
+pub(super) fn verify_live_managed_entry(
+    format: &dyn Format,
+    record: &ManagedConfig,
+    target: &Path,
+    target_text: &str,
+) -> Result<(), String> {
+    let doc = ConfigDocument::parse(format.document_format(), target_text, target)?;
+    if doc
+        .find_unique_last_argument_raw(
+            format.servers_section(),
+            KALARI_SERVER_KEY,
+            format.arguments_field(),
+        )
+        .is_none()
+    {
+        return Err(format!(
+            "shared entry '{}' in '{}' is missing or defined more than once",
+            KALARI_SERVER_KEY,
+            escape_control_chars(&target.display().to_string())
+        ));
+    }
+    let servers = doc.servers(format.servers_section(), target)?;
+    let actual = servers
+        .as_ref()
+        .and_then(|servers| servers.get(KALARI_SERVER_KEY))
+        .ok_or_else(|| {
+            format!(
+                "shared entry '{}' in '{}' is missing",
+                KALARI_SERVER_KEY,
+                escape_control_chars(&target.display().to_string())
+            )
+        })?;
+    let stored = record
+        .managed_entries
+        .get(KALARI_SERVER_KEY)
+        .ok_or_else(|| {
+            format!(
+                "record for '{}' does not own the '{}' entry",
+                escape_control_chars(&target.display().to_string()),
+                KALARI_SERVER_KEY
+            )
+        })?;
+    if actual != stored {
+        let reason = conflicting_entry_reason(format, actual, stored);
+        return Err(format!(
+            "shared entry '{}' in '{}' has a {reason} compared with the stored managed entry",
+            KALARI_SERVER_KEY,
+            escape_control_chars(&target.display().to_string())
+        ));
+    }
+    Ok(())
 }
 
 /// Result of validating one sidecar ownership record.

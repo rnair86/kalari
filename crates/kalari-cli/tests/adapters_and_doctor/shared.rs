@@ -185,33 +185,56 @@ fn shared_entry_attach_rejects_conflicting_executable_shape_or_database_without_
     }
 
     // A conflict stored in the ownership record is rejected too.
-    let project = TempDir::new().unwrap();
-    let state = state_dir(&project);
-    std::fs::create_dir_all(&state).unwrap();
-    AdapterFixture::ClaudeCode.write_no_secret_config(&project);
-    let store = kalari_core::InMemorySecretStore::default();
-    let (result, output) =
-        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
-    result.unwrap_or_else(|err| panic!("initial connect failed: {err}\n{output}"));
-    let mut sidecar = read_sidecar(&state);
-    sidecar["entries"][0]["consumers"] = json!(["muse-code"]);
-    sidecar["entries"][0]["managed_entries"]["kalari"]["command"] = json!("other-kalari");
-    write_sidecar_json(&state, &sidecar);
-    let target = project.path().join(".mcp.json");
-    let target_before = std::fs::read(&target).unwrap();
-    let sidecar_before = std::fs::read(sidecar_path(&state)).unwrap();
-    let backup_before = read_backup(&state);
+    for kind in ["executable", "shape", "database"] {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+        let store = kalari_core::InMemorySecretStore::default();
+        let (result, output) =
+            run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+        result.unwrap_or_else(|err| panic!("{kind}: initial connect failed: {err}\n{output}"));
+        let mut sidecar = read_sidecar(&state);
+        sidecar["entries"][0]["consumers"] = json!(["muse-code"]);
+        match kind {
+            "executable" => {
+                sidecar["entries"][0]["managed_entries"]["kalari"]["command"] =
+                    json!("other-kalari");
+            }
+            "shape" => {
+                sidecar["entries"][0]["managed_entries"]["kalari"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("type");
+            }
+            "database" => {
+                let last = sidecar["entries"][0]["managed_entries"]["kalari"]["args"]
+                    .as_array_mut()
+                    .unwrap()
+                    .len()
+                    - 1;
+                sidecar["entries"][0]["managed_entries"]["kalari"]["args"][last] =
+                    json!("other.db");
+            }
+            _ => unreachable!(),
+        }
+        write_sidecar_json(&state, &sidecar);
+        let target = project.path().join(".mcp.json");
+        let target_before = std::fs::read(&target).unwrap();
+        let sidecar_before = std::fs::read(sidecar_path(&state)).unwrap();
+        let backup_before = read_backup(&state);
 
-    let (result, output) =
-        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
-    let error = result.expect_err("conflicting stored executable must be refused");
-    assert!(
-        error.contains("conflict") && error.contains("executable"),
-        "{error}\n{output}"
-    );
-    assert_eq!(std::fs::read(&target).unwrap(), target_before);
-    assert_eq!(std::fs::read(sidecar_path(&state)).unwrap(), sidecar_before);
-    assert_eq!(read_backup(&state), backup_before);
+        let (result, output) =
+            run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+        let error = result.expect_err("conflicting stored entry must be refused");
+        assert!(
+            error.contains("conflict") && error.contains(kind),
+            "{kind}: {error}\n{output}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), target_before);
+        assert_eq!(std::fs::read(sidecar_path(&state)).unwrap(), sidecar_before);
+        assert_eq!(read_backup(&state), backup_before);
+    }
 }
 
 #[test]
@@ -362,4 +385,96 @@ fn shared_entry_stale_consumer_is_flagged_for_review_without_release() {
     assert_eq!(std::fs::read(&target).unwrap(), target_before);
     assert_eq!(std::fs::read(sidecar_path(&state)).unwrap(), sidecar_before);
     assert_eq!(read_backup(&state), backup_before);
+}
+
+#[test]
+fn shared_entry_invalid_consumer_lists_are_refused_for_review() {
+    let cases: [(&str, &[&str]); 4] = [
+        ("attach-empty", &[""]),
+        ("attach-duplicate", &["muse-code", "muse-code"]),
+        ("disconnect-empty", &["claude-code", ""]),
+        ("disconnect-duplicate", &["claude-code", "claude-code"]),
+    ];
+    for (case, consumers) in cases {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+        let store = kalari_core::InMemorySecretStore::default();
+        let (result, output) =
+            run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+        result.unwrap_or_else(|err| panic!("{case}: initial connect failed: {err}\n{output}"));
+        set_consumers(&state, Some(consumers));
+
+        let target = project.path().join(".mcp.json");
+        let target_before = std::fs::read(&target).unwrap();
+        let sidecar_before = std::fs::read(sidecar_path(&state)).unwrap();
+        let backup_before = read_backup(&state);
+
+        let (result, output) = if case.starts_with("attach") {
+            run_connect_with_store(&project, &state, "claude-code", true, "", &store)
+        } else {
+            run_disconnect_with(&project, &state, "claude-code", &store, "n\n")
+        };
+        let error = result.expect_err("invalid consumer list must be refused for review");
+        assert!(
+            error.contains("invalid consumer list"),
+            "{case}: {error}\n{output}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), target_before);
+        assert_eq!(std::fs::read(sidecar_path(&state)).unwrap(), sidecar_before);
+        assert_eq!(read_backup(&state), backup_before);
+    }
+}
+
+#[test]
+fn shared_entry_unknown_ownership_is_refused_before_changes() {
+    for variant in ["missing-managed-key", "missing-managed-entry"] {
+        for action in ["disconnect", "attach"] {
+            let project = TempDir::new().unwrap();
+            let state = state_dir(&project);
+            std::fs::create_dir_all(&state).unwrap();
+            AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+            let store = kalari_core::InMemorySecretStore::default();
+            let (result, output) =
+                run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+            result.unwrap_or_else(|err| {
+                panic!("{variant}/{action}: initial connect failed: {err}\n{output}")
+            });
+
+            let mut sidecar = read_sidecar(&state);
+            match variant {
+                "missing-managed-key" => {
+                    sidecar["entries"][0]["managed_keys"] = json!([]);
+                }
+                "missing-managed-entry" => {
+                    sidecar["entries"][0]["managed_entries"] = json!({});
+                }
+                _ => unreachable!(),
+            }
+            if action == "attach" {
+                sidecar["entries"][0]["consumers"] = json!(["muse-code"]);
+            }
+            write_sidecar_json(&state, &sidecar);
+
+            let target = project.path().join(".mcp.json");
+            let target_before = std::fs::read(&target).unwrap();
+            let sidecar_before = std::fs::read(sidecar_path(&state)).unwrap();
+            let backup_before = read_backup(&state);
+
+            let (result, output) = if action == "attach" {
+                run_connect_with_store(&project, &state, "claude-code", true, "", &store)
+            } else {
+                run_disconnect_with(&project, &state, "claude-code", &store, "n\n")
+            };
+            let error = result.expect_err("record without exact ownership must be refused");
+            assert!(
+                error.contains("does not own the 'kalari' entry"),
+                "{variant}/{action}: {error}\n{output}"
+            );
+            assert_eq!(std::fs::read(&target).unwrap(), target_before);
+            assert_eq!(std::fs::read(sidecar_path(&state)).unwrap(), sidecar_before);
+            assert_eq!(read_backup(&state), backup_before);
+        }
+    }
 }

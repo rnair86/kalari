@@ -216,45 +216,6 @@ struct AttachCandidate {
     warnings: Vec<String>,
 }
 
-fn conflicting_entry_reason(format: &dyn Format, actual: &Value, expected: &Value) -> &'static str {
-    let (Some(actual_object), Some(expected_object)) = (actual.as_object(), expected.as_object())
-    else {
-        return "conflicting shape";
-    };
-    if !format.has_standard_kalari_shape(actual)
-        || actual_object.len() != expected_object.len()
-        || expected_object
-            .keys()
-            .any(|key| !actual_object.contains_key(key))
-    {
-        return "conflicting shape";
-    }
-    let (Some(actual_command), Some(expected_command)) = (
-        format.kalari_command(actual),
-        format.kalari_command(expected),
-    ) else {
-        return "conflicting shape";
-    };
-    if actual_command.0 != expected_command.0 {
-        return "conflicting executable";
-    }
-    match (
-        super::parse_kalari_invocation(format, actual),
-        super::parse_kalari_invocation(format, expected),
-    ) {
-        (Some(actual), Some(expected)) => {
-            if actual.project != expected.project {
-                "conflicting project"
-            } else if actual.db != expected.db {
-                "conflicting database"
-            } else {
-                "conflicting shape"
-            }
-        }
-        _ => "conflicting shape",
-    }
-}
-
 fn find_shared_target_record(
     sidecar: &SidecarFile,
     format: &'static dyn Format,
@@ -324,7 +285,7 @@ fn prepare_attach(
             )
         })?;
     if stored != &desired {
-        let reason = conflicting_entry_reason(format, stored, &desired);
+        let reason = super::conflicting_entry_reason(format, stored, &desired);
         return Err(format!(
             "conflict: shared target '{}' has a {reason} for '{}' (existing consumers: {}); refusing to attach '{}'",
             target.display(),
@@ -341,49 +302,8 @@ fn prepare_attach(
         )
     })?;
     let target_sha256 = sha256_hex(target_text.as_bytes());
-    let doc = ConfigDocument::parse(format.document_format(), &target_text, &target)?;
-    if doc
-        .find_unique_last_argument_raw(
-            format.servers_section(),
-            KALARI_SERVER_KEY,
-            format.arguments_field(),
-        )
-        .is_none()
-    {
-        return Err(format!(
-            "conflict: shared entry '{}' in '{}' is missing or defined more than once; refusing to attach '{}'",
-            KALARI_SERVER_KEY,
-            target.display(),
-            format.name()
-        ));
-    }
-    let servers = doc
-        .servers(format.servers_section(), &target)?
-        .ok_or_else(|| {
-            format!(
-                "conflict: shared target '{}' has no '{}' server section; refusing to attach '{}'",
-                target.display(),
-                format.servers_section(),
-                format.name()
-            )
-        })?;
-    let actual = servers.get(KALARI_SERVER_KEY).ok_or_else(|| {
-        format!(
-            "conflict: shared entry '{}' in '{}' is missing; refusing to attach '{}'",
-            KALARI_SERVER_KEY,
-            target.display(),
-            format.name()
-        )
-    })?;
-    if actual != stored {
-        let reason = conflicting_entry_reason(format, actual, stored);
-        return Err(format!(
-            "conflict: shared target '{}' has a {reason} for '{}'; refusing to attach '{}'",
-            target.display(),
-            KALARI_SERVER_KEY,
-            format.name()
-        ));
-    }
+    super::verify_live_managed_entry(format, record, &target, &target_text)
+        .map_err(|err| format!("conflict: {err}; refusing to attach '{}'", format.name()))?;
     let warnings = validation
         .unrecognized_consumers
         .into_iter()

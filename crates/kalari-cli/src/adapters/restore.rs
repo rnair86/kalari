@@ -8,7 +8,7 @@ use super::sidecar::{
     commit_target_and_sidecar, ensure_no_pending_commit, read_sidecar, write_sidecar,
 };
 use super::{
-    ApplyFault, Format, KALARI_SERVER_KEY, RestoreRequest, format_for, normalize_project_root, say,
+    ApplyFault, Format, RestoreRequest, format_for, normalize_project_root, say,
     unknown_agent_error, write_failed,
 };
 use kalari_core::{SecretRef, SecretStore, sha256_hex};
@@ -296,33 +296,12 @@ fn restore_impl_with_fault(
                 consumer
             )
         })?;
-        let doc = ConfigDocument::parse(format.document_format(), target_text, &target)?;
-        if doc
-            .find_unique_last_argument_raw(
-                format.servers_section(),
-                KALARI_SERVER_KEY,
-                format.arguments_field(),
+        super::verify_live_managed_entry(format, &entry, &target, target_text).map_err(|err| {
+            format!(
+                "conflict: {err}; review before disconnecting '{}'",
+                consumer
             )
-            .is_none()
-        {
-            return Err(format!(
-                "conflict: shared entry '{}' in '{}' is missing or defined more than once; review before disconnecting '{}'",
-                KALARI_SERVER_KEY,
-                target.display(),
-                consumer
-            ));
-        }
-        let servers = doc
-            .servers(format.servers_section(), &target)?
-            .unwrap_or_default();
-        if servers.get(KALARI_SERVER_KEY) != entry.managed_entries.get(KALARI_SERVER_KEY) {
-            return Err(format!(
-                "conflict: shared entry '{}' in '{}' no longer matches the stored managed entry; review before disconnecting '{}'",
-                KALARI_SERVER_KEY,
-                target.display(),
-                consumer
-            ));
-        }
+        })?;
         let remaining: Vec<String> = consumers
             .into_iter()
             .filter(|listed| listed != consumer)
