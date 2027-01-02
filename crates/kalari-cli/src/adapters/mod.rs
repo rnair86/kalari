@@ -305,9 +305,10 @@ pub fn home_dir_from_env() -> Option<PathBuf> {
 /// override is resolved against the actual home (never the process working
 /// directory, which differs per launch on Windows). Relative overrides that
 /// cannot be anchored safely (`..`, rooted, or drive-relative forms) and
-/// empty or absent values fall back to `<home>/.config/muse` — deviating from
-/// the override rather than auditing a path outside the intended config
-/// root, at the cost of possibly missing Muse's own resolution there.
+/// empty or absent values fall back to `<home>/.config/muse` when home is
+/// known (otherwise `None`) — deviating from the override rather than
+/// auditing a path outside the intended config root, at the cost of
+/// possibly missing Muse's own resolution there.
 pub fn muse_config_dir(
     xdg_config_home: Option<&std::ffi::OsStr>,
     home: Option<&Path>,

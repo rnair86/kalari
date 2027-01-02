@@ -1066,7 +1066,7 @@ fn doctor_reports_muse_trust_unknown_without_failing_health() {
     );
 }
 
-/// after Muse (original owner) disconnects and Claude
+/// After Muse (original owner) disconnects and Claude
 /// Code remains the consumer, doctor must no longer print the Muse trust
 /// note — recorded ownership (`agent`) alone is not a live connection.
 #[test]
@@ -1100,7 +1100,7 @@ fn doctor_drops_muse_trust_note_after_muse_releases_shared_entry() {
     );
 }
 
-/// one direct entry in the shared `.mcp.json` is reported
+/// One direct entry in the shared `.mcp.json` is reported
 /// once by doctor, not once per client that shares the file.
 #[test]
 fn doctor_reports_shared_direct_entry_once() {
@@ -1139,7 +1139,7 @@ fn doctor_reports_shared_direct_entry_once() {
     );
 }
 
-/// migration inventory lists a hand-written entry in the
+/// Migration inventory lists a hand-written entry in the
 /// shared `.mcp.json` once, not once per sharing client.
 #[test]
 fn inventory_reports_shared_manual_reference_once() {
@@ -1251,4 +1251,42 @@ fn doctor_reports_shared_database_mismatch_once() {
         mismatches, 1,
         "mismatch reported {mismatches} times: {text}"
     );
+}
+
+/// A corrupt sidecar fails every adapter audit identically; doctor and
+/// serve-startup warnings still report the failure only once.
+#[test]
+fn corrupt_sidecar_is_reported_once_by_doctor_and_serve_warnings() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("managed-configs.json"), "{ corrupt").unwrap();
+
+    let context = bypass_context(&project, &state, None);
+    let warnings = bypass_warnings(&context);
+    let lines = warnings
+        .iter()
+        .filter(|warning| warning.contains("could not check"))
+        .count();
+    assert_eq!(
+        lines, 1,
+        "serve warnings repeated the failure: {warnings:?}"
+    );
+
+    let db_path = state.join("kalari.db");
+    let request = DoctorRequest {
+        project_root: project.path(),
+        db_path: &db_path,
+        home: None,
+        opencode_config_dir: None,
+        muse_config_dir: None,
+    };
+    let mut output = Vec::new();
+    run_doctor(&request, &InMemorySecretStore::default(), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let lines = text
+        .lines()
+        .filter(|line| line.contains("could not check configs:"))
+        .count();
+    assert_eq!(lines, 1, "doctor repeated the failure: {text}");
 }
