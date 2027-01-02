@@ -1,0 +1,30 @@
+GET /muse-code/models
+POST /v1/responses stream=True
+tools offered: ["muse", "mcp__kalari"]
+POST /v1/responses stream=True
+tools offered: ["muse", "mcp__kalari"]
+POST /v1/responses stream=True
+tools offered: ["muse"]
+POST /v1/responses stream=True
+tools offered: ["muse"]
+POST /v1/responses stream=True
+tools offered: ["muse"]
+POST /v1/responses stream=True
+tools offered: ["muse"]
+POST /v1/responses stream=True
+tools offered: ["muse"]
+GET /muse-code/models
+POST /v1/responses stream=True
+tools offered: ["muse", "mcp__kalari"]
+POST /v1/responses stream=True
+tools offered: ["muse", "mcp__kalari"]
+POST /v1/responses stream=True
+tools offered: ["muse"]
+POST /v1/responses stream=True
+tools offered: ["muse"]
+POST /v1/responses stream=True
+tools offered: ["muse"]
+POST /v1/responses stream=True
+tools offered: ["muse"]
+POST /v1/responses stream=True
+tools offered: ["muse"]

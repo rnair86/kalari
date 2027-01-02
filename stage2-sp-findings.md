@@ -1,0 +1,17 @@
+SP1 [Required][regression] crates/kalari-cli/src/recovery/journal.rs:106: The migration journal accepts only `claude-code` and `opencode` (also at lines 477-484), while `plan_rebind` emits edits under `record.agent`, which can now be `muse-code`. Why: after `connect muse-code`, including when Claude attaches later, `prepare_journal` rejects the plan as "corrupt recovery record: unsupported agent section 'muse-code.mcpServers'", so `migrate-data` is blocked; the added tests cover only a Claude-owned record. Fix: accept `muse-code` with `mcpServers` and `.mcp.json` in both matches, and add a migrate-and-rollback test with a Muse-owned record. Spec: "Support trusted Muse projects alongside Claude Code."
+
+SP2 [Optional][regression] crates/kalari-cli/src/adapters/muse_code.rs:61: Both the Claude and Muse audits scan `.mcp.json`, and neither `doctor` nor `serve` startup removes duplicates. Why: one direct server, database mismatch or parse error is reported twice, even for users who never use Muse. Fix: report each project finding once per physical file, naming both clients if useful. Spec: "Register muse-code in help, lookup and audit."
+
+SP3 [Optional][regression] crates/kalari-cli/src/adapters/mod.rs:294: A nonempty override containing `..`, or a Windows rooted or drive-relative value, is silently replaced by `~/.config/muse`. Why: the audit can scan a different file from the one Muse reads and still print "Bypass check: ok". Fix: resolve it as Muse does, or report the location as unverified. Spec: "Resolve nonempty XDG overrides against the actual user home and verify Windows behavior."
+
+SP4 [Optional][regression] crates/kalari-cli/src/adapters/muse_code.rs:65: Neither proof run shows Muse 1.5.5 on Windows reading `settings.json` from the resolved directory, with its `mcpServers` key; the tests only check Kalari's own assumption. Why: Windows discovery is unproven, and a wrong path or shape would miss direct entries without any error. Fix: add a live check that puts a server in a fixture `settings.json` through `muse mcp add` and shows Muse and `kalari doctor` both see it, with absolute and relative XDG values. Spec: "Resolve nonempty XDG overrides against the actual user home and verify Windows behavior."
+
+SP5 [Optional][regression] C:\Users\rohit\AppData\Local\Temp\proof\47\2027-01-02T182023Z\evidence.md:5: The conflict, shared-disconnect and `doctor` runs (P3, P5, P6) used an uncommitted tree from before the review fixes; P3 and P5 lack the trust note the pinned code prints. Why: those artifacts do not demonstrate commit `5547d2f`, and the later trusted run repeats only connect, exec and restore. Fix: rerun P1-P6 at the final SHA. Spec: "A live fixture verifies the exact entry, nested lookup, audit and shared restore without modifying user settings."
+
+SP6 [FYI][pre-existing] docs/design/kalari.md:128: The spec asks for "trusted Muse projects" but does not say that Muse 1.5.5 cannot approve `ask` tools, which the design and compatibility notes record. Why: a successful connect may lead users to expect `ask` tools to work. Fix: consider adding the `allow`-only limit to the connect note or the issue. Spec: "Support trusted Muse projects alongside Claude Code."
+
+Declined to judge:
+- Whether the sibling-record fallback in the audit and inventory (`mod.rs:842`, `inventory.rs:218`) is safe against forged or stale records (Correctness/Security).
+- Comment style and test-structure choices (Standards).
+
+Verdict: Request changes

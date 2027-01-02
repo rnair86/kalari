@@ -1,0 +1,28 @@
+--- muse mcp add (writes user settings):
+Added MCP server `directline` to user settings.
+The change takes effect in new sessions.
+
+--- settings.json:
+{
+  "mcpServers": {
+    "directline": {
+      "type": "stdio",
+      "command": "echo",
+      "args": [
+        "hi"
+      ]
+    }
+  },
+  "schema_version": 1
+}
+--- muse mcp list --user --json:
+{"servers":[{"name":"directline","status":"enabled","enabled":true,"required":false,"type":"stdio","command":"echo","args":["hi"],"env":{},"framing":"auto","cwd":null,"url":null,"headers":{},"startup_timeout_sec":30.0,"tool_timeout_sec":300.0,"enabled_tools":null,"disabled_tools":null,"source":"user","token":[],"auth":"none"}]}
+
+--- kalari doctor:
+Database: 'C:\Users\rohit\AppData\Local\Temp\kalari-47-settings2-d4da388d58054c2e817dc6abe9623c47\state\kalari.db' (from --db, not created yet)
+Note: without --db, Kalari would use 'C:\Users\rohit\AppData\Local\kalari\kalari.db' (legacy location from an earlier release)
+Keychain: ok
+config.toml: ok
+Bypass: bypassing direct MCP server 'directline' in muse-code global config 'C:\Users\rohit\AppData\Local\Temp\kalari-47-settings2-d4da388d58054c2e817dc6abe9623c47\cfg\muse\settings.json'
+
+doctor-exit=1
