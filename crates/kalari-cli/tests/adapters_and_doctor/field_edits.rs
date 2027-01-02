@@ -500,31 +500,80 @@ fn plan_edit_refuses_non_scrubbable_secret_fields_without_leaking_credentials() 
         assert!(!sidecar_path(&state).exists());
     }
 
-    // Commented-out secrets in JSONC must also be refused before writing a full backup.
-    let project = TempDir::new().unwrap();
-    let state = state_dir(&project);
-    std::fs::create_dir_all(&state).unwrap();
-    let target = project.path().join(".opencode").join("opencode.jsonc");
-    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
-    let raw = format!(
-        "{{\n  // \"API_KEY\": \"{CANARY_ENV}\"\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
-    );
-    std::fs::write(&target, &raw).unwrap();
-    let db = state.join("kalari.db");
-    let exe = exe();
-    let store = InMemorySecretStore::default();
-    let request = ConnectRequest {
-        project_root: project.path(),
-        state_dir: &state,
-        db_path: &db,
-        exe: &exe,
-        store: &store,
+    // Commented-out secrets in JSONC (nested objects, flag/value pairs, and comments
+    // after single-quoted strings containing `"`) must be refused without writing files.
+    let commented_cases = [
+        format!(
+            "{{\n  // \"API_KEY\": \"{CANARY_ENV}\"\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+        ),
+        format!(
+            "{{\n  // \"old\": {{\"environment\": {{\"API_KEY\": \"{CANARY_ENV}\"}}}}\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+        ),
+        format!(
+            "{{\n  // \"command\": [\"srv\", \"--token\", \"{CANARY_ARG}\"]\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+        ),
+        format!(
+            "{{\n  // run: srv --token {CANARY_ARG}\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+        ),
+        format!(
+            "{{\n  \"note\": 'a\"b',\n  // \"API_KEY\": \"{CANARY_ENV}\"\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+        ),
+    ];
+    for raw in commented_cases {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        let target = project.path().join(".opencode").join("opencode.jsonc");
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, &raw).unwrap();
+        let db = state.join("kalari.db");
+        let exe = exe();
+        let store = InMemorySecretStore::default();
+        let request = ConnectRequest {
+            project_root: project.path(),
+            state_dir: &state,
+            db_path: &db,
+            exe: &exe,
+            store: &store,
+            assume_yes: true,
+        };
+        let err = plan_edit("opencode", &request, EditMode::ReplaceServers)
+            .expect_err("commented secret must be refused before writing a backup");
+        assert!(err.contains("unsafe backup"), "{err}");
+        assert_no_canary(&err, "commented secret error");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), raw);
+        assert!(!sidecar_path(&state).exists());
+        let backups = state.join("backups");
+        assert!(!backups.exists() || std::fs::read_dir(&backups).unwrap().next().is_none());
+    }
+
+    // Harmless prose comments (like `// auth: see the team wiki`) must be allowed.
+    let prose_project = TempDir::new().unwrap();
+    let prose_state = state_dir(&prose_project);
+    std::fs::create_dir_all(&prose_state).unwrap();
+    let prose_target = prose_project
+        .path()
+        .join(".opencode")
+        .join("opencode.jsonc");
+    std::fs::create_dir_all(prose_target.parent().unwrap()).unwrap();
+    std::fs::write(
+        &prose_target,
+        "{\n  // auth: see the team wiki\n  \"mcp\": {\"servers\": {\"demo\": {\"type\": \"local\", \"command\": [\"demo-server\"]}}}\n}\n",
+    )
+    .unwrap();
+    let prose_db = prose_state.join("kalari.db");
+    let prose_exe = exe();
+    let prose_store = InMemorySecretStore::default();
+    let prose_request = ConnectRequest {
+        project_root: prose_project.path(),
+        state_dir: &prose_state,
+        db_path: &prose_db,
+        exe: &prose_exe,
+        store: &prose_store,
         assume_yes: true,
     };
-    let err = plan_edit("opencode", &request, EditMode::ReplaceServers)
-        .expect_err("commented secret must be refused before writing a backup");
-    assert!(err.contains("unsafe backup"), "{err}");
-    assert_no_canary(&err, "commented secret error");
+    plan_edit("opencode", &prose_request, EditMode::ReplaceServers)
+        .expect("harmless prose comment must not be rejected as a secret");
 
     // Empty and keychain-reference flag assignments must remain accepted.
     let safe_project = TempDir::new().unwrap();
@@ -550,8 +599,8 @@ fn plan_edit_refuses_non_scrubbable_secret_fields_without_leaking_credentials() 
         project_root: safe_project.path(),
         state_dir: &safe_state,
         db_path: &safe_db,
-        exe: &exe,
-        store: &store,
+        exe: &prose_exe,
+        store: &prose_store,
         assume_yes: true,
     };
     plan_edit("claude-code", &safe_request, EditMode::ReplaceServers)
@@ -833,4 +882,67 @@ fn restore_compensates_failed_sidecar_write_and_detects_crash_marker() {
             fixture.name()
         );
     }
+}
+
+#[test]
+fn failed_target_write_cleans_up_marker_and_backup_so_retry_succeeds() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::ClaudeCode.write_populated(&project);
+    let target = AdapterFixture::ClaudeCode.target_path(&project);
+    let original = std::fs::read_to_string(&target).unwrap();
+    let db = state.join("kalari.db");
+    let exe = exe();
+    let store = InMemorySecretStore::default();
+    let request = ConnectRequest {
+        project_root: project.path(),
+        state_dir: &state,
+        db_path: &db,
+        exe: &exe,
+        store: &store,
+        assume_yes: true,
+    };
+    let plan = plan_edit("claude-code", &request, EditMode::ReplaceServers).unwrap();
+
+    // Block target replacement while keeping the file readable (Windows: share_mode(1)
+    // disallows rename/delete; Unix: read-only parent directory disallows temp file/rename).
+    #[cfg(windows)]
+    let _guard = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ only
+            .open(&target)
+            .unwrap()
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(project.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    let err =
+        apply_plan(&plan, &request, &mut Vec::new()).expect_err("blocked target write must fail");
+    assert_no_canary(&err, "blocked target write error");
+
+    // Release the lock/permission block.
+    #[cfg(windows)]
+    drop(_guard);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(project.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // Target is untouched, and marker + backup + keychain entries were cleaned up cleanly.
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), original);
+    assert!(!pending_sidecar_path(&state).exists());
+    let backups = state.join("backups");
+    assert!(!backups.exists() || std::fs::read_dir(&backups).unwrap().next().is_none());
+    AdapterFixture::ClaudeCode.assert_store_untouched(&store);
+
+    // Retrying now succeeds without any manual cleanup.
+    apply_plan(&plan, &request, &mut Vec::new())
+        .expect("retry after transient target write failure must succeed");
 }

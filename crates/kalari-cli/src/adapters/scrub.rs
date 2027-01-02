@@ -257,35 +257,42 @@ pub(super) fn scrub_env_map(
 /// without leaking the secret value in the error message.
 pub(super) fn ensure_scrubbed_entry(server_key: &str, value: &Value) -> Result<(), String> {
     let server = scrub_server_name(server_key);
-    check_scrubbed_value(&server, server_key, "", None, value, false)
+    if let Err(location) = check_scrubbed_value(&server, "", None, value, false) {
+        return Err(format!(
+            "server '{server_key}' contains a non-scrubbable secret in field '{location}'; remove or externalize it before connecting"
+        ));
+    }
+    Ok(())
 }
 
 /// Verify that a full rendered backup document contains no plaintext secrets outside
-/// the scrubbed server section (both in parsed JSON fields and in JSONC comments).
+/// the scrubbed server section (both in parsed JSON fields and in parsed comments).
 pub(super) fn ensure_scrubbed_backup(
     parsed: Option<&Value>,
-    rendered_text: &str,
+    comments: &[String],
     path_display: &str,
 ) -> Result<(), String> {
     let server = scrub_server_name("backup");
-    if let Some(root) = parsed {
-        check_scrubbed_value(&server, "backup", "", None, root, false).map_err(|_| {
-            format!(
-                "refusing unsafe backup for '{path_display}': file contains a non-scrubbable secret outside the managed server section"
-            )
-        })?;
-    }
-    if comments_contain_secret(&server, rendered_text) {
+    if let Some(root) = parsed
+        && let Err(location) = check_scrubbed_value(&server, "", None, root, false)
+    {
         return Err(format!(
-            "refusing unsafe backup for '{path_display}': comments contain a non-scrubbable secret"
+            "refusing unsafe backup for '{path_display}': field '{location}' contains a non-scrubbable secret outside the managed server section"
         ));
+    }
+    for (index, comment) in comments.iter().enumerate() {
+        if comment_fragment_has_secret(&server, comment) {
+            return Err(format!(
+                "refusing unsafe backup for '{path_display}': comment #{} contains a non-scrubbable secret",
+                index + 1
+            ));
+        }
     }
     Ok(())
 }
 
 fn check_scrubbed_value(
     server: &ServerName,
-    server_key: &str,
     path: &str,
     field_name: Option<&str>,
     value: &Value,
@@ -313,9 +320,7 @@ fn check_scrubbed_value(
             let (_, arg_secrets) = scrub_launch_spec(server, &spec);
             if env_has_secret || !arg_secrets.is_empty() {
                 let location = if path.is_empty() { "<root>" } else { path };
-                return Err(format!(
-                    "server '{server_key}' contains a non-scrubbable secret in field '{location}'; remove or externalize it before connecting"
-                ));
+                return Err(location.to_string());
             }
             Ok(())
         }
@@ -326,7 +331,7 @@ fn check_scrubbed_value(
                 } else {
                     format!("{path}.{key}")
                 };
-                check_scrubbed_value(server, server_key, &child, Some(key.as_str()), item, false)?;
+                check_scrubbed_value(server, &child, Some(key.as_str()), item, false)?;
             }
             Ok(())
         }
@@ -346,14 +351,12 @@ fn check_scrubbed_value(
                 let (_, arg_secrets) = scrub_launch_spec(server, &spec);
                 if !arg_secrets.is_empty() {
                     let location = if path.is_empty() { "<root>" } else { path };
-                    return Err(format!(
-                        "server '{server_key}' contains a non-scrubbable secret in field '{location}'; remove or externalize it before connecting"
-                    ));
+                    return Err(location.to_string());
                 }
             }
             for (index, item) in items.iter().enumerate() {
                 let child = format!("{path}[{index}]");
-                check_scrubbed_value(server, server_key, &child, field_name, item, true)?;
+                check_scrubbed_value(server, &child, field_name, item, true)?;
             }
             Ok(())
         }
@@ -361,72 +364,31 @@ fn check_scrubbed_value(
     }
 }
 
-fn comments_contain_secret(server: &ServerName, text: &str) -> bool {
-    let mut comments = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    let mut in_string = false;
-    let mut escaped = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            i += 1;
-        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            let start = i + 2;
-            i = start;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            comments.push(&text[start..i]);
-        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            let start = i + 2;
-            i = start;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            comments.push(&text[start..i]);
-            i = (i + 2).min(bytes.len());
-        } else {
-            i += 1;
-        }
-    }
-    for comment in comments {
-        if comment_fragment_has_secret(server, comment) {
-            return true;
-        }
-    }
-    false
-}
-
 fn comment_fragment_has_secret(server: &ServerName, comment: &str) -> bool {
-    // Check key=value or "key": "value" patterns inside comments.
-    for segment in comment.split([',', ';', '\n', '\r']) {
+    // 1. Check key: value / key=value assignments inside comments (including nested JSON
+    //    objects like `// "old": {"environment": {"API_KEY": "secret"}}`), while ignoring
+    //    multi-word English prose like `// auth: see the team wiki`.
+    for segment in comment.split(['{', '}', '[', ']', ',', ';', '\n', '\r']) {
         let trimmed = segment.trim();
         if trimmed.is_empty() {
             continue;
         }
         if let Some((raw_key, raw_val)) =
-            trimmed.split_once(':').or_else(|| trimmed.split_once('='))
+            trimmed.split_once('=').or_else(|| trimmed.split_once(':'))
         {
             let key = raw_key
                 .trim()
-                .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
-            let val = raw_val
-                .trim()
-                .trim_matches(|c| matches!(c, '"' | '\'' | '{' | '}'));
-            if !key.is_empty() && !val.is_empty() && !is_placeholder(val) {
+                .trim_matches(|c| matches!(c, '"' | '\'' | ' '));
+            let val_trimmed = raw_val.trim();
+            let quoted = (val_trimmed.starts_with('"') && val_trimmed.ends_with('"'))
+                || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\''));
+            let val = val_trimmed.trim_matches(|c| matches!(c, '"' | '\''));
+            let single_token = !val.contains(char::is_whitespace);
+            if !key.is_empty()
+                && !val.is_empty()
+                && (quoted || single_token)
+                && !is_placeholder(val)
+            {
                 let (_, secrets) = scrub_env_map(
                     server,
                     &BTreeMap::from([(key.to_string(), val.to_string())]),
@@ -436,20 +398,26 @@ fn comment_fragment_has_secret(server: &ServerName, comment: &str) -> bool {
                 }
             }
         }
-        for token in trimmed.split_whitespace() {
-            let cleaned = token.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
-            if cleaned.is_empty() || is_placeholder(cleaned) {
-                continue;
-            }
-            let spec = ServerLaunchSpec {
-                command: String::new(),
-                args: vec![cleaned.to_string()],
-                env: BTreeMap::new(),
-            };
-            let (_, secrets) = scrub_launch_spec(server, &spec);
-            if !secrets.is_empty() {
-                return true;
-            }
+    }
+
+    // 2. Check all tokens in the comment as a single CLI argument list so adjacent
+    //    flag/value pairs like `// "command": ["srv", "--token", "secret"]` or
+    //    `// run: srv --token secret` are caught.
+    let tokens: Vec<String> = comment
+        .split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | ',' | ';'))
+        .map(|tok| tok.trim_matches(|c| matches!(c, '"' | '\'')))
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_string)
+        .collect();
+    if !tokens.is_empty() {
+        let spec = ServerLaunchSpec {
+            command: String::new(),
+            args: tokens,
+            env: BTreeMap::new(),
+        };
+        let (_, secrets) = scrub_launch_spec(server, &spec);
+        if !secrets.is_empty() {
+            return true;
         }
     }
     false

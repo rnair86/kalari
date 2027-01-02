@@ -240,11 +240,21 @@ pub(super) fn commit_target_and_sidecar(
 }
 
 fn compensate_after_target_mutation(commit: &TargetSidecarCommit<'_>, err: String) -> CommitError {
-    match super::restore_previous_target(
-        commit.project_root,
-        commit.target_path,
-        commit.previous_text,
-    ) {
+    // If the target still equals the pre-edit text (e.g. a transient file lock
+    // blocked the rename before anything changed), skip rewriting and clean up.
+    let already_unchanged = read_optional_beneath(commit.project_root, commit.target_path)
+        .ok()
+        .is_some_and(|current| current.as_deref() == commit.previous_text);
+    let restored = if already_unchanged {
+        Ok(())
+    } else {
+        super::restore_previous_target(
+            commit.project_root,
+            commit.target_path,
+            commit.previous_text,
+        )
+    };
+    match restored {
         Ok(()) => {
             if let Some((path, _)) = commit.new_backup {
                 let _ = remove_file_beneath(commit.state_dir, path);

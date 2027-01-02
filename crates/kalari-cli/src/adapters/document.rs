@@ -70,6 +70,19 @@ impl ConfigDocument {
         }
     }
 
+    /// Return the text of every comment node in the parsed document syntax tree.
+    pub(super) fn comments(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        match &self.inner {
+            DocumentInner::Jsonc(root) => {
+                for child in root.children() {
+                    collect_jsonc_comments(&child, &mut out);
+                }
+            }
+        }
+        out
+    }
+
     /// Read normalized server entries from the dotted `section` (e.g. `"mcpServers"` or `"mcp.servers"`).
     /// Returns `Ok(None)` when the section does not exist yet.
     pub(super) fn servers(
@@ -412,4 +425,19 @@ fn only_property(object: &CstObject, name: &str) -> Option<CstObjectProp> {
         .into_iter()
         .filter(|property| property.decoded_name().as_deref() == Some(name));
     found.next().filter(|_| found.next().is_none())
+}
+
+fn collect_jsonc_comments(node: &CstNode, out: &mut Vec<String>) {
+    if node.is_comment() {
+        let raw = node.to_string();
+        let trimmed = raw
+            .strip_prefix("//")
+            .or_else(|| raw.strip_prefix("/*").and_then(|s| s.strip_suffix("*/")))
+            .unwrap_or(&raw);
+        out.push(trimmed.to_string());
+        return;
+    }
+    for child in node.children() {
+        collect_jsonc_comments(&child, out);
+    }
 }

@@ -310,7 +310,7 @@ fn plan_edit_for(
                 backup_doc.render_and_verify(section, &target, &scrubbed_originals, &[])?;
             ensure_scrubbed_backup(
                 backup_doc.to_serde_value().as_ref(),
-                &rendered,
+                &backup_doc.comments(),
                 &target.display().to_string(),
             )?;
             Some(rendered)
