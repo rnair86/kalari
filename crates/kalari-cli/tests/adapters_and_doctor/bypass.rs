@@ -1209,6 +1209,23 @@ fn serve_bypass_warnings_report_shared_findings_once() {
         errors, 1,
         "malformed shared config reported {errors} times: {warnings:?}"
     );
+    // Doctor dedupes the same per-report errors on its side too.
+    let db_path = state.join("kalari.db");
+    let request = DoctorRequest {
+        project_root: project.path(),
+        db_path: &db_path,
+        home: None,
+        opencode_config_dir: None,
+        muse_config_dir: None,
+    };
+    let mut output = Vec::new();
+    run_doctor(&request, &InMemorySecretStore::default(), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let lines = text
+        .lines()
+        .filter(|line| line.contains("could not check configs:"))
+        .count();
+    assert_eq!(lines, 1, "doctor repeated the parse failure: {text}");
 }
 
 /// A managed entry repointed at another database in the shared
