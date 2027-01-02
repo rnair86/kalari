@@ -203,17 +203,12 @@ fn restore_impl_with_fault(
         .map_err(|err| format!("failed to lock Kalari state: {err}"))?;
     ensure_no_pending_commit(request.state_dir)?;
     let mut sidecar = read_sidecar(request.state_dir)?;
-    let matching: Vec<usize> = sidecar
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| {
-            entry.has_consumer(consumer)
-                && (entry.project_root == project_root_str
-                    || same_location(Path::new(&entry.project_root), &project_root))
-        })
-        .map(|(index, _)| index)
-        .collect();
+    let matching = super::record_indices_for_consumer(
+        &sidecar.entries,
+        consumer,
+        &project_root,
+        &project_root_str,
+    );
     let format = match explicit_format {
         Some(format) => {
             if matching.is_empty() {

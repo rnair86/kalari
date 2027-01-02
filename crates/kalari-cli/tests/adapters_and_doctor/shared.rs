@@ -722,3 +722,97 @@ fn unknown_consumer_without_sidecar_does_not_create_state() {
     assert!(error.contains("unknown agent"), "{error}\n{output}");
     assert!(!state.exists(), "unknown agent must not create state files");
 }
+
+#[test]
+fn shared_entry_disconnect_prefers_exact_project_root_over_alias_record() {
+    for via_alias in [false, true] {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+        let original = AdapterFixture::ClaudeCode.read_config(&project);
+        let store = kalari_core::InMemorySecretStore::default();
+        let (result, output) =
+            run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+        result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+        let Some((alias, _holder)) = project_path_alias(&project) else {
+            return;
+        };
+        let mut sidecar = read_sidecar(&state);
+        let mut clone = sidecar["entries"][0].clone();
+        clone["project_root"] = json!(alias.to_str().unwrap());
+        clone["target_path"] = json!(alias.join(".mcp.json").to_str().unwrap());
+        clone.as_object_mut().unwrap().remove("backup_path");
+        sidecar["entries"].as_array_mut().unwrap().push(clone);
+        write_sidecar_json(&state, &sidecar);
+
+        let request_root = if via_alias {
+            alias.as_path()
+        } else {
+            project.path()
+        };
+        let request = RestoreRequest {
+            project_root: request_root,
+            state_dir: &state,
+            store: &store,
+        };
+        let mut output = Vec::new();
+        let result = run_disconnect(
+            "claude-code",
+            true,
+            &request,
+            &mut Cursor::new("n\n"),
+            &mut output,
+        );
+        let output = String::from_utf8(output).unwrap();
+        result.unwrap_or_else(|err| panic!("via_alias={via_alias}: {err}\n{output}"));
+        assert_eq!(AdapterFixture::ClaudeCode.read_config(&project), original);
+    }
+}
+
+#[test]
+fn shared_entry_audit_matches_aliased_project_root_and_target() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+    let store = kalari_core::InMemorySecretStore::default();
+    let (result, output) =
+        run_connect_with_store(&project, &state, "claude-code", true, "", &store);
+    result.unwrap_or_else(|err| panic!("connect failed: {err}\n{output}"));
+    let Some((alias, _holder)) = project_path_alias(&project) else {
+        return;
+    };
+
+    let old_kalari = if cfg!(windows) {
+        "C:\\old\\kalari.exe"
+    } else {
+        "/old/kalari.exe"
+    };
+    let target = project.path().join(".mcp.json");
+    let mut config = AdapterFixture::ClaudeCode.read_config(&project);
+    config["mcpServers"]["kalari"]["command"] = json!(old_kalari);
+    std::fs::write(&target, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let mut sidecar = read_sidecar(&state);
+    sidecar["entries"][0]["managed_entries"]["kalari"]["command"] = json!(old_kalari);
+    write_sidecar_json(&state, &sidecar);
+
+    let db = state.join("kalari.db");
+    let exe_path = exe();
+    for root in [project.path(), alias.as_path()] {
+        let context = BypassContext {
+            project_root: root,
+            state_dir: &state,
+            home: None,
+            opencode_config_dir: None,
+            db_path: Some(&db),
+            exe: Some(&exe_path),
+        };
+        let report = adapter_for("claude-code")
+            .unwrap()
+            .detect_bypasses(&context)
+            .unwrap();
+        assert!(report.bypasses.is_empty(), "{root:?}: {report:?}");
+        assert!(report.errors.is_empty(), "{root:?}: {report:?}");
+    }
+}

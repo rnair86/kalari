@@ -468,6 +468,56 @@ pub(super) fn verify_live_managed_entry(
     Ok(())
 }
 
+pub(super) fn record_matches_agent(record: &ManagedConfig, agent: &str) -> bool {
+    record.agent == agent || record.has_consumer(agent)
+}
+
+/// Indices for records consumed by `agent`, preferring an exact recorded
+/// project root before falling back to a physical path match.
+pub(super) fn record_indices_for_consumer(
+    entries: &[ManagedConfig],
+    agent: &str,
+    project_root: &Path,
+    project_root_str: &str,
+) -> Vec<usize> {
+    let exact: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| entry.has_consumer(agent) && entry.project_root == project_root_str)
+        .map(|(index, _)| index)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            entry.has_consumer(agent)
+                && inventory::same_location(Path::new(&entry.project_root), project_root)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// Matching record for read-only audit, preferring an exact project root.
+pub(super) fn find_record_for_audit<'a>(
+    entries: &'a [ManagedConfig],
+    agent: &str,
+    project_root: &Path,
+    project_root_str: &str,
+) -> Option<&'a ManagedConfig> {
+    entries
+        .iter()
+        .find(|entry| record_matches_agent(entry, agent) && entry.project_root == project_root_str)
+        .or_else(|| {
+            entries.iter().find(|entry| {
+                record_matches_agent(entry, agent)
+                    && inventory::same_location(Path::new(&entry.project_root), project_root)
+            })
+        })
+}
+
 /// Result of validating one sidecar ownership record.
 pub(super) struct RecordValidation {
     pub section: String,
@@ -677,11 +727,12 @@ pub(super) fn detect_bypasses_impl(
     let project_root = normalize_project_root(context.project_root)?;
     let project_root_str = project_root.to_string_lossy().into_owned();
     let sidecar = read_sidecar(context.state_dir)?;
-    let managed = sidecar.entries.iter().find(|entry| {
-        (entry.agent == format.name() || entry.has_consumer(format.name()))
-            && (entry.project_root == project_root_str
-                || inventory::same_location(Path::new(&entry.project_root), &project_root))
-    });
+    let managed = find_record_for_audit(
+        &sidecar.entries,
+        format.name(),
+        &project_root,
+        &project_root_str,
+    );
 
     let mut targets: Vec<(PathBuf, BypassScope)> = Vec::new();
     for path in format.project_configs(&project_root) {
@@ -718,7 +769,7 @@ pub(super) fn detect_bypasses_impl(
         };
         let managed_record = match (scope, managed) {
             (BypassScope::Project, Some(record))
-                if Path::new(&record.target_path) == path.as_path() =>
+                if inventory::same_location(Path::new(&record.target_path), &path) =>
             {
                 Some(record)
             }

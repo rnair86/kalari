@@ -162,11 +162,11 @@ fn ensure_not_connected(
     project_root_str: &str,
     agent: &str,
 ) -> Result<(), String> {
-    if sidecar
-        .entries
-        .iter()
-        .any(|entry| entry.project_root == project_root_str && entry.has_consumer(agent))
-    {
+    if sidecar.entries.iter().any(|entry| {
+        entry.has_consumer(agent)
+            && (entry.project_root == project_root_str
+                || inventory::same_location(Path::new(&entry.project_root), project_root))
+    }) {
         return Err(format!(
             "{agent} is already connected for '{}'; run 'kalari disconnect {agent} --restore' first",
             project_root.display(),
@@ -439,24 +439,12 @@ fn plan_edit_for(
                 .kalari_command(existing)
                 .is_some_and(|(_, args)| args.first().map(String::as_str) == Some("serve"));
         if looks_like_kalari_route && existing != &kalari_entry {
-            let owned_here = read_sidecar(request.state_dir)?
-                .entries
-                .iter()
-                .any(|record| {
-                    inventory::same_location(Path::new(&record.target_path), &target)
-                        && record
-                            .managed_keys
-                            .iter()
-                            .any(|key| key == KALARI_SERVER_KEY)
-                });
-            if !owned_here {
-                return Err(format!(
-                    "conflict: '{}' entry '{}' in '{}' already starts a different or unrecorded Kalari route; review and remove it or run the matching 'kalari disconnect --restore' before connecting",
-                    format.name(),
-                    KALARI_SERVER_KEY,
-                    target.display()
-                ));
-            }
+            return Err(format!(
+                "conflict: '{}' entry '{}' in '{}' already starts a different or unrecorded Kalari route; review and remove it or run the matching 'kalari disconnect --restore' before connecting",
+                format.name(),
+                KALARI_SERVER_KEY,
+                target.display()
+            ));
         }
     }
     let normalized_entries: BTreeMap<String, Value> = original_servers
