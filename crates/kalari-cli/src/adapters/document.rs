@@ -327,19 +327,26 @@ fn jsonc_section(
             prefix.push('.');
         }
         prefix.push_str(segment);
-        match current.get(segment) {
-            Some(prop) => {
+        let mut matches = current
+            .properties()
+            .into_iter()
+            .filter(|prop| prop.decoded_name().as_deref() == Some(segment));
+        match (matches.next(), matches.next()) {
+            (Some(_), Some(_)) => {
+                return Err(format!("'{prefix}' is defined more than once"));
+            }
+            (Some(prop), None) => {
                 current = prop
                     .object_value()
                     .ok_or_else(|| format!("'{prefix}' must be an object"))?;
             }
-            None if create => {
+            (None, _) if create => {
                 current = current
                     .append(segment, CstInputValue::Object(Vec::new()))
                     .object_value()
                     .ok_or_else(|| format!("cannot create '{prefix}'"))?;
             }
-            None => return Ok(None),
+            (None, _) => return Ok(None),
         }
     }
     Ok(Some(current))

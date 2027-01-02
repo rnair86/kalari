@@ -2,7 +2,7 @@
 
 use super::document::ConfigDocument;
 use super::safe_fs::{read_optional_beneath, validate_beneath};
-use super::sidecar::{ManagedConfig, backup_path_for, read_sidecar};
+use super::sidecar::{ManagedConfig, backup_path_for, ensure_no_pending_commit, read_sidecar};
 use super::{
     ADAPTER_NAMES, BypassContext, Format, KalariInvocation, format_for, locations_match,
     parse_kalari_invocation, read_optional, require_format,
@@ -58,6 +58,7 @@ pub fn inspect_routes(
     context: &BypassContext<'_>,
     source_db: &Path,
 ) -> Result<RouteInventory, String> {
+    ensure_no_pending_commit(context.state_dir)?;
     let records = read_sidecar(context.state_dir)?.entries;
     let mut inventory = RouteInventory::default();
     for record in &records {

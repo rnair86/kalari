@@ -2,8 +2,8 @@
 
 use crate::support::*;
 use kalari_cli::adapters::{
-    ApplyFault, ConnectRequest, EditMode, apply_plan, apply_plan_with_fault, pending_sidecar_path,
-    plan_edit, preview_plan,
+    ApplyFault, BypassContext, ConnectRequest, EditMode, apply_plan, apply_plan_with_fault,
+    inspect_routes, pending_sidecar_path, plan_edit, preview_plan,
 };
 use kalari_core::{InMemorySecretStore, sha256_hex};
 use serde_json::Value;
@@ -56,6 +56,7 @@ fn field_edit_additive_plan_preserves_unrelated_settings_comments_and_bom_withou
 
         let plan = plan_edit(agent, &request, EditMode::Additive)
             .unwrap_or_else(|err| panic!("{agent} plan_edit failed: {err}"));
+        assert_no_canary(&format!("{plan:?}"), &format!("{agent} EditPlan Debug"));
         assert_eq!(plan.agent, agent);
         assert_eq!(plan.target_path, std::path::absolute(&target).unwrap());
         assert_eq!(
@@ -92,6 +93,28 @@ fn field_edit_additive_plan_preserves_unrelated_settings_comments_and_bom_withou
 
         let connected = std::fs::read_to_string(&target).unwrap();
         assert!(connected.starts_with('\u{feff}'), "{agent} dropped BOM");
+        let expected_unrelated_bytes = if has_comments {
+            "\"theme\": \"dark\""
+        } else {
+            "\"unrelated\": {\"nested\": [1, 2, 3]}"
+        };
+        let expected_existing_bytes = if has_comments {
+            format!(
+                "\"existing\": {{\"type\": \"local\", \"command\": [\"existing-bin\"], \"environment\": {{\"API_KEY\": \"{CANARY_ENV}\"}}}}"
+            )
+        } else {
+            format!(
+                "\"existing\": {{\"type\": \"stdio\", \"command\": \"existing-bin\", \"env\": {{\"API_KEY\": \"{CANARY_ENV}\"}}}}"
+            )
+        };
+        assert!(
+            connected.contains(expected_unrelated_bytes),
+            "{agent} modified unrelated bytes on connect: {connected}"
+        );
+        assert!(
+            connected.contains(&expected_existing_bytes),
+            "{agent} modified existing server bytes on connect: {connected}"
+        );
         if has_comments {
             assert!(
                 connected.contains("// keep this top comment"),
@@ -102,10 +125,6 @@ fn field_edit_additive_plan_preserves_unrelated_settings_comments_and_bom_withou
                 "{agent} dropped block comment: {connected}"
             );
         }
-        assert!(
-            connected.contains("\"existing\""),
-            "{agent} removed unrelated server in additive mode: {connected}"
-        );
         assert!(
             connected.contains("\"kalari\""),
             "{agent} did not insert kalari entry: {connected}"
@@ -129,6 +148,14 @@ fn field_edit_additive_plan_preserves_unrelated_settings_comments_and_bom_withou
             restored.starts_with('\u{feff}'),
             "{agent} restore dropped BOM"
         );
+        assert!(
+            restored.contains(expected_unrelated_bytes),
+            "{agent} modified unrelated bytes on restore: {restored}"
+        );
+        assert!(
+            restored.contains(&expected_existing_bytes),
+            "{agent} modified existing server bytes on restore: {restored}"
+        );
         if has_comments {
             assert!(
                 restored.contains("// keep this top comment"),
@@ -143,10 +170,6 @@ fn field_edit_additive_plan_preserves_unrelated_settings_comments_and_bom_withou
             !restored.contains("\"kalari\""),
             "{agent} restore left kalari entry: {restored}"
         );
-        assert!(
-            restored.contains("\"existing\""),
-            "{agent} restore dropped existing server: {restored}"
-        );
         if !has_comments {
             let parsed: Value =
                 serde_json::from_str(restored.trim_start_matches('\u{feff}')).unwrap();
@@ -154,6 +177,97 @@ fn field_edit_additive_plan_preserves_unrelated_settings_comments_and_bom_withou
             assert!(parsed.pointer(&format!("{pointer}/existing")).is_some());
             assert!(parsed.pointer(&format!("{pointer}/kalari")).is_none());
         }
+    }
+}
+
+#[test]
+fn additive_plan_on_missing_target_removes_created_file_on_restore() {
+    for fixture in ADAPTER_FIXTURES {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        let target = fixture.target_path(&project);
+        assert!(!target.exists());
+        let db = state.join("kalari.db");
+        let exe = exe();
+        let store = InMemorySecretStore::default();
+        let request = ConnectRequest {
+            project_root: project.path(),
+            state_dir: &state,
+            db_path: &db,
+            exe: &exe,
+            store: &store,
+            assume_yes: true,
+        };
+
+        let plan = plan_edit(fixture.name(), &request, EditMode::Additive).unwrap();
+        assert!(plan.original_revision.is_none());
+        let mut out = Vec::new();
+        apply_plan(&plan, &request, &mut out).unwrap();
+        assert!(target.is_file());
+
+        let (restore_res, restore_out) =
+            run_disconnect_with(&project, &state, fixture.name(), &store, "n\n");
+        restore_res.unwrap_or_else(|err| {
+            panic!(
+                "{} additive create restore failed: {err}\n{restore_out}",
+                fixture.name()
+            )
+        });
+        assert!(
+            !target.exists(),
+            "{}: restoring untouched additive edit on newly created file must remove it",
+            fixture.name()
+        );
+    }
+}
+
+#[test]
+fn plan_edit_refuses_duplicate_section_keys_without_writing_files() {
+    let cases = [
+        (
+            "claude-code",
+            ".mcp.json",
+            format!(
+                "{{\n  \"mcpServers\": {{}},\n  \"mcpServers\": {{\n    \"demo\": {{\"type\": \"stdio\", \"command\": \"demo-server\", \"env\": {{\"API_KEY\": \"{CANARY_ENV}\"}}}}\n  }}\n}}\n"
+            ),
+        ),
+        (
+            "opencode",
+            "opencode.json",
+            format!(
+                "{{\n  \"mcp\": {{\"servers\": {{}}}},\n  \"mcp\": {{\"servers\": {{\n    \"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"], \"environment\": {{\"API_KEY\": \"{CANARY_ENV}\"}}}}\n  }}}}\n}}\n"
+            ),
+        ),
+    ];
+
+    for (agent, rel_path, raw) in cases {
+        let project = TempDir::new().unwrap();
+        let state = state_dir(&project);
+        std::fs::create_dir_all(&state).unwrap();
+        let target = project.path().join(rel_path);
+        std::fs::write(&target, &raw).unwrap();
+        let db = state.join("kalari.db");
+        let exe = exe();
+        let store = InMemorySecretStore::default();
+        let request = ConnectRequest {
+            project_root: project.path(),
+            state_dir: &state,
+            db_path: &db,
+            exe: &exe,
+            store: &store,
+            assume_yes: true,
+        };
+
+        let err = plan_edit(agent, &request, EditMode::ReplaceServers)
+            .expect_err("duplicate section keys must be refused");
+        assert!(
+            err.contains("defined more than once"),
+            "{agent}: unexpected error: {err}"
+        );
+        assert_no_canary(&err, &format!("{agent} duplicate section error"));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), raw);
+        assert!(!sidecar_path(&state).exists());
     }
 }
 
@@ -489,6 +603,22 @@ fn incomplete_sidecar_commit_is_detected_on_restart_as_conflict_before_rewriting
         assert!(
             restore_err.contains("conflict") && restore_err.contains("incomplete sidecar commit"),
             "{}: {restore_err}",
+            fixture.name()
+        );
+
+        let routes_ctx = BypassContext {
+            project_root: project.path(),
+            state_dir: &state,
+            home: None,
+            opencode_config_dir: None,
+            db_path: Some(&db),
+            exe: Some(&exe),
+        };
+        let routes_err = inspect_routes(&routes_ctx, &db)
+            .expect_err("inspect_routes must report conflict on incomplete sidecar commit");
+        assert!(
+            routes_err.contains("conflict") && routes_err.contains("incomplete sidecar commit"),
+            "{}: {routes_err}",
             fixture.name()
         );
 

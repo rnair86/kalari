@@ -6,7 +6,9 @@
 use super::document::ConfigDocument;
 use super::inventory::{ManagedTarget, RouteInventory, TargetStatus, inspect_record};
 use super::safe_fs::read_optional_beneath;
-use super::sidecar::{ManagedConfig, backup_path_for, parse_sidecar, sidecar_text_for};
+use super::sidecar::{
+    ManagedConfig, backup_path_for, ensure_no_pending_commit, parse_sidecar, sidecar_text_for,
+};
 use super::{require_format, resolve_location, state_dir_for};
 use kalari_core::sha256_hex;
 use serde_json::Value;
@@ -116,6 +118,7 @@ pub(crate) fn plan_rebind(
     destination_db: &str,
     expected: &[ManagedTarget],
 ) -> Result<Rebind, String> {
+    ensure_no_pending_commit(state_dir)?;
     let mut sidecar = parse_sidecar(sidecar_text, state_dir)?;
     let inspected: Vec<_> = sidecar
         .entries

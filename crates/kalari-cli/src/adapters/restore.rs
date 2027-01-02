@@ -210,7 +210,8 @@ pub(super) fn restore_impl(
 
     let use_full_backup = untouched
         && (backup_path.is_some()
-            || (entry.edit_mode != EditMode::Additive && entry.target_existed != Some(true)));
+            || entry.target_existed == Some(false)
+            || (entry.edit_mode != EditMode::Additive && entry.target_existed.is_none()));
 
     let (restored_text, summary) = if use_full_backup {
         match &backup_path {
@@ -234,7 +235,16 @@ pub(super) fn restore_impl(
                     (Some(backup_text), "restored untouched backup")
                 } else {
                     doc.rewrite_secret_refs(&replacements);
-                    (Some(doc.render()), "restored untouched backup")
+                    let rendered = doc.render();
+                    ConfigDocument::parse(format.document_format(), &rendered, &target).map_err(
+                        |err| {
+                            format!(
+                                "reparse check failed for restored '{}': {err}",
+                                target.display()
+                            )
+                        },
+                    )?;
+                    (Some(rendered), "restored untouched backup")
                 }
             }
             None => (None, "removed Kalari-created config"),
