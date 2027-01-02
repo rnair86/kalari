@@ -145,12 +145,7 @@ fn contract_preview_cancellation_leaves_fixture_untouched() {
             "{} wrote a backup after cancellation",
             fixture.name()
         );
-        assert_eq!(
-            stored(&store, "demo/API_KEY"),
-            None,
-            "{} wrote a keychain entry after cancellation",
-            fixture.name()
-        );
+        fixture.assert_store_untouched(&store);
     }
 }
 
@@ -194,12 +189,7 @@ fn contract_invalid_files_are_refused_without_changes_or_secret_leaks() {
                 "{} wrote a backup for an invalid config",
                 fixture.name()
             );
-            assert_eq!(
-                stored(&store, "demo/API_KEY"),
-                None,
-                "{} stored a secret for an invalid config",
-                fixture.name()
-            );
+            fixture.assert_store_untouched(&store);
         }
     }
 }
@@ -529,9 +519,6 @@ fn contract_cli_connect_and_restore_survive_missing_home_variables() {
 #[test]
 fn contract_migration_path_reports_ready_and_rebinds_only_database() {
     for fixture in ADAPTER_FIXTURES {
-        if !fixture.supports_migration_rebind() {
-            continue;
-        }
         let project = TempDir::new().unwrap();
         let (state, _store) = connect_populated_fixture(fixture, &project);
         let source_db = state.join("kalari.db");

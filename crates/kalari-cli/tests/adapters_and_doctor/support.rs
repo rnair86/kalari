@@ -138,15 +138,15 @@ impl AdapterFixture {
     }
 
     /// A populated config without synthetic credentials, for CLI round trips
-    /// that use the host OS keychain.
+    /// that use the host OS keychain. The server carries no arguments or
+    /// environment, so there is nothing a future scrub rule could store.
     pub(crate) fn write_no_secret_config(self, project: &TempDir) {
         let config = match self {
             Self::ClaudeCode => json!({
                 "mcpServers": {
                     "demo": {
                         "type": "stdio",
-                        "command": "demo-server",
-                        "env": { "MODE": "fast" }
+                        "command": "demo-server"
                     }
                 },
                 "otherSetting": true
@@ -157,8 +157,7 @@ impl AdapterFixture {
                     "servers": {
                         "demo": {
                             "type": "local",
-                            "command": ["demo-server"],
-                            "environment": { "MODE": "fast" }
+                            "command": ["demo-server"]
                         }
                     }
                 },
@@ -201,6 +200,17 @@ impl AdapterFixture {
                 stored(store, account).as_deref(),
                 Some(value.as_str()),
                 "{} keychain account {account}",
+                self.name()
+            );
+        }
+    }
+
+    pub(crate) fn assert_store_untouched(self, store: &InMemorySecretStore) {
+        for (account, _) in self.secret_pairs() {
+            assert_eq!(
+                stored(store, account),
+                None,
+                "{} wrote keychain account {account}",
                 self.name()
             );
         }
@@ -260,11 +270,11 @@ impl AdapterFixture {
         }
         let (command, args) = self.decode_entry(entry);
         let expected_exe = exe();
-        assert_eq!(
-            Path::new(&command),
-            expected_exe.as_path(),
-            "{} command",
-            self.name()
+        assert!(
+            same_executable(Path::new(&command), &expected_exe),
+            "{} command was {command}, expected {}",
+            self.name(),
+            expected_exe.display()
         );
         let project = std::path::absolute(project_root).unwrap();
         let db = std::path::absolute(db_path).unwrap();
@@ -401,8 +411,9 @@ impl AdapterFixture {
         }
     }
 
-    /// Malformed or structurally invalid files paired with the error text each
-    /// adapter should report. Every case embeds synthetic secrets.
+    /// Malformed, structurally invalid and semantically invalid files paired
+    /// with the error text each adapter should report. Every case embeds
+    /// synthetic secrets.
     pub(crate) fn invalid_configs(self) -> Vec<(&'static str, String)> {
         match self {
             Self::ClaudeCode => vec![
@@ -416,6 +427,19 @@ impl AdapterFixture {
                     "must be an object",
                     format!("{{\"mcpServers\": [\"{CANARY_ENV}\", \"{CANARY_ARG}\"]}}"),
                 ),
+                (
+                    "not a local",
+                    serde_json::to_string(&json!({
+                        "mcpServers": {
+                            "remote": {
+                                "type": "http",
+                                "url": "https://example.test/mcp",
+                                "headers": { "Authorization": format!("Bearer {CANARY_ENV}") }
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                ),
             ],
             Self::OpenCode => vec![
                 (
@@ -428,14 +452,40 @@ impl AdapterFixture {
                     "must be an object",
                     format!("{{\"mcp\": {{\"servers\": [\"{CANARY_ENV}\", \"{CANARY_ARG}\"]}}}}"),
                 ),
+                (
+                    "non-empty list of strings",
+                    serde_json::to_string(&json!({
+                        "mcp": {
+                            "servers": {
+                                "demo": {
+                                    "type": "local",
+                                    "command": [],
+                                    "environment": { "API_KEY": CANARY_ENV }
+                                }
+                            }
+                        }
+                    }))
+                    .unwrap(),
+                ),
             ],
         }
     }
+}
 
-    /// Whether the fixture exposes its managed entry to the migration rebind
-    /// path. Both original adapters do.
-    pub(crate) fn supports_migration_rebind(self) -> bool {
-        matches!(self, Self::ClaudeCode | Self::OpenCode)
+fn same_executable(actual: &Path, expected: &Path) -> bool {
+    let canonical =
+        |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let actual = canonical(actual);
+    let expected = canonical(expected);
+    #[cfg(windows)]
+    {
+        actual
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&expected.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        actual == expected
     }
 }
 
