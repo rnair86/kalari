@@ -1,0 +1,20 @@
+REVISION=921b9e4596933d34564887313accb51b6c8a362d
+   Compiling kalari-cli v0.1.0 (D:\Projects\Kalari\.worktrees\45-reversible-field-edits\crates\kalari-cli)
+    Finished `test` profile [optimized + debuginfo] target(s) in 18.19s
+     Running tests\adapters_and_doctor.rs (.worktrees\45-reversible-field-edits\target\debug\build\kalari-cli/dd7260456ca188cb\out\adapters_and_doctor-dd7260456ca188cb.exe)
+
+running 11 tests
+test field_edits::plan_edit_refuses_duplicate_section_keys_without_writing_files ... ok
+test field_edits::apply_plan_rejects_unsafe_backup_without_replacing_target ... ok
+test field_edits::apply_plan_rejects_changed_source_without_replacing_target ... ok
+test field_edits::failed_target_write_cleans_up_marker_and_backup_so_retry_succeeds ... ok
+test field_edits::untouched_replace_servers_restore_preserves_jsonc_comments_key_order_and_unrelated_bytes ... ok
+test field_edits::additive_plan_on_missing_target_removes_created_file_on_restore ... ok
+test field_edits::field_edit_additive_plan_preserves_unrelated_settings_comments_and_bom_without_full_backup ... ok
+test field_edits::restore_compensates_failed_sidecar_write_and_detects_crash_marker ... ok
+test field_edits::apply_plan_compensates_failed_sidecar_write_without_exposing_credentials ... ok
+test field_edits::incomplete_sidecar_commit_is_detected_on_restart_as_conflict_before_rewriting ... ok
+test field_edits::plan_edit_refuses_non_scrubbable_secret_fields_without_leaking_credentials ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 64 filtered out; finished in 0.64s
+
