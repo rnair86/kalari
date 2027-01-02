@@ -132,6 +132,7 @@ pub struct EditPlan {
     pending_secrets: BTreeMap<String, (SecretRef, String)>,
     rendered_target: String,
     rendered_backup: Option<String>,
+    backup_comments_omitted: bool,
 }
 
 impl fmt::Debug for EditPlan {
@@ -302,20 +303,25 @@ fn plan_edit_for(
         EditMode::Additive => None,
     };
 
-    let rendered_backup = match (&mode, &original_text) {
+    let (rendered_backup, backup_comments_omitted) = match (&mode, &original_text) {
         (EditMode::ReplaceServers, Some(original)) => {
             let backup_doc = ConfigDocument::parse(format.document_format(), original, &target)?;
+            let had_comments = backup_doc.has_comments();
             backup_doc.scrub_servers_in_place(section, &scrubbed_originals, &target)?;
-            let rendered =
-                backup_doc.render_and_verify(section, &target, &scrubbed_originals, &[])?;
             ensure_scrubbed_backup(
                 backup_doc.to_serde_value().as_ref(),
-                &backup_doc.comments(),
                 &target.display().to_string(),
             )?;
-            Some(rendered)
+            // Strip comments from the persisted backup so commented-out credentials
+            // can never leak into `state/backups`; comments remain intact in the live target.
+            let rendered = backup_doc.render_without_comments_and_verify(
+                section,
+                &target,
+                &scrubbed_originals,
+            )?;
+            (Some(rendered), had_comments)
         }
-        _ => None,
+        _ => (None, false),
     };
 
     let rendered_target = {
@@ -365,6 +371,7 @@ fn plan_edit_for(
         pending_secrets,
         rendered_target,
         rendered_backup,
+        backup_comments_omitted,
     })
 }
 
@@ -376,6 +383,12 @@ pub fn preview_plan(plan: &EditPlan, output: &mut dyn Write) -> Result<(), Strin
     )?;
     if let Some(backup) = &plan.backup_path {
         say(output, &format!("Scrubbed backup: {}", backup.display()))?;
+        if plan.backup_comments_omitted {
+            say(
+                output,
+                "Note: comments are preserved in the active config but omitted from the scrubbed backup.",
+            )?;
+        }
     }
     let removals_header = match plan.mode {
         EditMode::ReplaceServers => "--- existing servers (secrets scrubbed)",

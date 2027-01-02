@@ -500,23 +500,30 @@ fn plan_edit_refuses_non_scrubbable_secret_fields_without_leaking_credentials() 
         assert!(!sidecar_path(&state).exists());
     }
 
-    // Commented-out secrets in JSONC (nested objects, flag/value pairs, and comments
-    // after single-quoted strings containing `"`) must be refused without writing files.
+    // Commented-out secrets in JSONC (base64 ==, Bearer, trailing text, multi-line arrays,
+    // nested objects, and single-quoted strings containing `"`) must NEVER reach the scrubbed
+    // backup or sidecar, while harmless prose comments connect cleanly without false positives.
     let commented_cases = [
         format!(
-            "{{\n  // \"API_KEY\": \"{CANARY_ENV}\"\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+            "{{\n  // \"API_KEY\": \"{CANARY_ENV}==\"\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+        ),
+        format!(
+            "{{\n  // Authorization: Bearer {CANARY_ENV}\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+        ),
+        format!(
+            "{{\n  // \"API_KEY\": \"{CANARY_ENV}\" (old key)\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
         ),
         format!(
             "{{\n  // \"old\": {{\"environment\": {{\"API_KEY\": \"{CANARY_ENV}\"}}}}\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
         ),
         format!(
-            "{{\n  // \"command\": [\"srv\", \"--token\", \"{CANARY_ARG}\"]\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
-        ),
-        format!(
-            "{{\n  // run: srv --token {CANARY_ARG}\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+            "{{\n  // \"command\": [\n  //   \"--token\",\n  //   \"{CANARY_ARG}\"\n  // ]\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
         ),
         format!(
             "{{\n  \"note\": 'a\"b',\n  // \"API_KEY\": \"{CANARY_ENV}\"\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
+        ),
+        format!(
+            "{{\n  \"x\": {{\"apiKey\": \"{CANARY_ENV}\"}},\n  \"x\": {{}},\n  \"mcp\": {{\"servers\": {{\"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"]}}}}}}\n}}\n"
         ),
     ];
     for raw in commented_cases {
@@ -537,17 +544,28 @@ fn plan_edit_refuses_non_scrubbable_secret_fields_without_leaking_credentials() 
             store: &store,
             assume_yes: true,
         };
-        let err = plan_edit("opencode", &request, EditMode::ReplaceServers)
-            .expect_err("commented secret must be refused before writing a backup");
-        assert!(err.contains("unsafe backup"), "{err}");
-        assert_no_canary(&err, "commented secret error");
-        assert_eq!(std::fs::read_to_string(&target).unwrap(), raw);
-        assert!(!sidecar_path(&state).exists());
-        let backups = state.join("backups");
-        assert!(!backups.exists() || std::fs::read_dir(&backups).unwrap().next().is_none());
+        let plan = plan_edit("opencode", &request, EditMode::ReplaceServers)
+            .expect("commented JSONC should plan with comments stripped from backup");
+        let mut preview_buf = Vec::new();
+        preview_plan(&plan, &mut preview_buf).unwrap();
+        let preview_text = String::from_utf8(preview_buf).unwrap();
+        if raw.contains("//") {
+            assert!(
+                preview_text.contains("omitted from the scrubbed backup"),
+                "preview should note omitted backup comments: {preview_text}"
+            );
+        }
+        assert_no_canary(&preview_text, "commented JSONC preview");
+        apply_plan(&plan, &request, &mut Vec::new()).unwrap();
+        let backup_path = plan.backup_path.as_ref().unwrap();
+        let backup_text = std::fs::read_to_string(backup_path).unwrap();
+        assert_no_canary(&backup_text, "commented JSONC backup");
+        let sidecar_text = std::fs::read_to_string(sidecar_path(&state)).unwrap();
+        assert_no_canary(&sidecar_text, "commented JSONC sidecar");
     }
 
-    // Harmless prose comments (like `// auth: see the team wiki`) must be allowed.
+    // Harmless prose comments (like `// auth: gateway` or `// the --token flag is set elsewhere`)
+    // must connect cleanly without false positives.
     let prose_project = TempDir::new().unwrap();
     let prose_state = state_dir(&prose_project);
     std::fs::create_dir_all(&prose_state).unwrap();
@@ -558,7 +576,7 @@ fn plan_edit_refuses_non_scrubbable_secret_fields_without_leaking_credentials() 
     std::fs::create_dir_all(prose_target.parent().unwrap()).unwrap();
     std::fs::write(
         &prose_target,
-        "{\n  // auth: see the team wiki\n  \"mcp\": {\"servers\": {\"demo\": {\"type\": \"local\", \"command\": [\"demo-server\"]}}}\n}\n",
+        "{\n  // auth: gateway\n  // the --token flag is set elsewhere\n  \"mcp\": {\"servers\": {\"demo\": {\"type\": \"local\", \"command\": [\"demo-server\"]}}}\n}\n",
     )
     .unwrap();
     let prose_db = prose_state.join("kalari.db");

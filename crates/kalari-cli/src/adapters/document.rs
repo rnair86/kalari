@@ -70,17 +70,45 @@ impl ConfigDocument {
         }
     }
 
-    /// Return the text of every comment node in the parsed document syntax tree.
-    pub(super) fn comments(&self) -> Vec<String> {
-        let mut out = Vec::new();
+    /// Whether the parsed document contains any comments.
+    pub(super) fn has_comments(&self) -> bool {
         match &self.inner {
-            DocumentInner::Jsonc(root) => {
-                for child in root.children() {
-                    collect_jsonc_comments(&child, &mut out);
-                }
+            DocumentInner::Jsonc(root) => root.children().iter().any(jsonc_node_has_comment),
+        }
+    }
+
+    /// Render a clean, comment-free serialized copy of the parsed document and verify
+    /// that it reparses cleanly with every `expected_present` server entry intact.
+    /// Used for scrubbed backups so commented-out credentials can never leak to disk.
+    pub(super) fn render_without_comments_and_verify(
+        &self,
+        section: &str,
+        path: &Path,
+        expected_present: &BTreeMap<String, Value>,
+    ) -> Result<String, String> {
+        let value = self
+            .to_serde_value()
+            .ok_or_else(|| format!("cannot serialize '{}'", path.display()))?;
+        let mut rendered = serde_json::to_string_pretty(&value)
+            .map_err(|err| format!("cannot serialize '{}': {err}", path.display()))?;
+        rendered.push('\n');
+        let rendered = if self.has_bom {
+            format!("{BYTE_ORDER_MARK}{rendered}")
+        } else {
+            rendered
+        };
+        let reparsed = Self::parse(self.format, &rendered, path)
+            .map_err(|err| format!("reparse check failed for '{}': {err}", path.display()))?;
+        let servers = reparsed.servers(section, path)?.unwrap_or_default();
+        for (key, expected) in expected_present {
+            if servers.get(key) != Some(expected) {
+                return Err(format!(
+                    "reparse check failed for '{}': entry '{key}' did not round-trip",
+                    path.display()
+                ));
             }
         }
-        out
+        Ok(rendered)
     }
 
     /// Read normalized server entries from the dotted `section` (e.g. `"mcpServers"` or `"mcp.servers"`).
@@ -427,17 +455,6 @@ fn only_property(object: &CstObject, name: &str) -> Option<CstObjectProp> {
     found.next().filter(|_| found.next().is_none())
 }
 
-fn collect_jsonc_comments(node: &CstNode, out: &mut Vec<String>) {
-    if node.is_comment() {
-        let raw = node.to_string();
-        let trimmed = raw
-            .strip_prefix("//")
-            .or_else(|| raw.strip_prefix("/*").and_then(|s| s.strip_suffix("*/")))
-            .unwrap_or(&raw);
-        out.push(trimmed.to_string());
-        return;
-    }
-    for child in node.children() {
-        collect_jsonc_comments(&child, out);
-    }
+fn jsonc_node_has_comment(node: &CstNode) -> bool {
+    node.is_comment() || node.children().iter().any(jsonc_node_has_comment)
 }

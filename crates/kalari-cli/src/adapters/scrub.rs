@@ -266,10 +266,10 @@ pub(super) fn ensure_scrubbed_entry(server_key: &str, value: &Value) -> Result<(
 }
 
 /// Verify that a full rendered backup document contains no plaintext secrets outside
-/// the scrubbed server section (both in parsed JSON fields and in parsed comments).
+/// the scrubbed server section. Comments are stripped from backups before writing so
+/// commented-out credentials can never reach `state/backups`.
 pub(super) fn ensure_scrubbed_backup(
     parsed: Option<&Value>,
-    comments: &[String],
     path_display: &str,
 ) -> Result<(), String> {
     let server = scrub_server_name("backup");
@@ -279,14 +279,6 @@ pub(super) fn ensure_scrubbed_backup(
         return Err(format!(
             "refusing unsafe backup for '{path_display}': field '{location}' contains a non-scrubbable secret outside the managed server section"
         ));
-    }
-    for (index, comment) in comments.iter().enumerate() {
-        if comment_fragment_has_secret(&server, comment) {
-            return Err(format!(
-                "refusing unsafe backup for '{path_display}': comment #{} contains a non-scrubbable secret",
-                index + 1
-            ));
-        }
     }
     Ok(())
 }
@@ -362,65 +354,6 @@ fn check_scrubbed_value(
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
     }
-}
-
-fn comment_fragment_has_secret(server: &ServerName, comment: &str) -> bool {
-    // 1. Check key: value / key=value assignments inside comments (including nested JSON
-    //    objects like `// "old": {"environment": {"API_KEY": "secret"}}`), while ignoring
-    //    multi-word English prose like `// auth: see the team wiki`.
-    for segment in comment.split(['{', '}', '[', ']', ',', ';', '\n', '\r']) {
-        let trimmed = segment.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some((raw_key, raw_val)) =
-            trimmed.split_once('=').or_else(|| trimmed.split_once(':'))
-        {
-            let key = raw_key
-                .trim()
-                .trim_matches(|c| matches!(c, '"' | '\'' | ' '));
-            let val_trimmed = raw_val.trim();
-            let quoted = (val_trimmed.starts_with('"') && val_trimmed.ends_with('"'))
-                || (val_trimmed.starts_with('\'') && val_trimmed.ends_with('\''));
-            let val = val_trimmed.trim_matches(|c| matches!(c, '"' | '\''));
-            let single_token = !val.contains(char::is_whitespace);
-            if !key.is_empty()
-                && !val.is_empty()
-                && (quoted || single_token)
-                && !is_placeholder(val)
-            {
-                let (_, secrets) = scrub_env_map(
-                    server,
-                    &BTreeMap::from([(key.to_string(), val.to_string())]),
-                );
-                if !secrets.is_empty() {
-                    return true;
-                }
-            }
-        }
-    }
-
-    // 2. Check all tokens in the comment as a single CLI argument list so adjacent
-    //    flag/value pairs like `// "command": ["srv", "--token", "secret"]` or
-    //    `// run: srv --token secret` are caught.
-    let tokens: Vec<String> = comment
-        .split(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | ',' | ';'))
-        .map(|tok| tok.trim_matches(|c| matches!(c, '"' | '\'')))
-        .filter(|tok| !tok.is_empty())
-        .map(str::to_string)
-        .collect();
-    if !tokens.is_empty() {
-        let spec = ServerLaunchSpec {
-            command: String::new(),
-            args: tokens,
-            env: BTreeMap::new(),
-        };
-        let (_, secrets) = scrub_launch_spec(server, &spec);
-        if !secrets.is_empty() {
-            return true;
-        }
-    }
-    false
 }
 
 pub(super) fn map_strings_to_btree(
