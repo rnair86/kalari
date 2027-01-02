@@ -236,15 +236,18 @@ fn restore_impl_with_fault(
     let untouched = current_sha.as_deref() == Some(entry.synced_sha256.as_str());
     let mut conflicts: Vec<String> = Vec::new();
 
-    let strategy = if !untouched {
-        RestoreStrategy::EditInPlace
-    } else if backup_path.is_some() {
-        RestoreStrategy::RestoreBackup
-    } else if entry.target_existed == Some(false)
-        || (entry.edit_mode != EditMode::Additive && entry.target_existed.is_none())
+    let strategy = if untouched
+        && backup_path.is_none()
+        && (entry.target_existed == Some(false)
+            || (entry.edit_mode != EditMode::Additive && entry.target_existed.is_none()))
     {
         RestoreStrategy::RemoveCreatedFile
+    } else if current_text.is_none() && backup_path.is_some() {
+        RestoreStrategy::RestoreBackup
     } else {
+        // Edit the live config in place (whether untouched or hand-edited) so
+        // comments, key order, BOM, and unrelated formatting are preserved while
+        // the comment-free backup remains available for manual recovery.
         RestoreStrategy::EditInPlace
     };
 

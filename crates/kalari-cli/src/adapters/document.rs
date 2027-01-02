@@ -97,17 +97,7 @@ impl ConfigDocument {
         } else {
             rendered
         };
-        let reparsed = Self::parse(self.format, &rendered, path)
-            .map_err(|err| format!("reparse check failed for '{}': {err}", path.display()))?;
-        let servers = reparsed.servers(section, path)?.unwrap_or_default();
-        for (key, expected) in expected_present {
-            if servers.get(key) != Some(expected) {
-                return Err(format!(
-                    "reparse check failed for '{}': entry '{key}' did not round-trip",
-                    path.display()
-                ));
-            }
-        }
+        verify_rendered(self.format, section, path, &rendered, expected_present, &[])?;
         Ok(rendered)
     }
 
@@ -328,27 +318,46 @@ impl ConfigDocument {
         expected_absent: &[String],
     ) -> Result<String, String> {
         let rendered = self.render();
-        let reparsed = Self::parse(self.format, &rendered, path)
-            .map_err(|err| format!("reparse check failed for '{}': {err}", path.display()))?;
-        let servers = reparsed.servers(section, path)?.unwrap_or_default();
-        for (key, expected) in expected_present {
-            if servers.get(key) != Some(expected) {
-                return Err(format!(
-                    "reparse check failed for '{}': entry '{key}' did not round-trip",
-                    path.display()
-                ));
-            }
-        }
-        for key in expected_absent {
-            if servers.contains_key(key) {
-                return Err(format!(
-                    "reparse check failed for '{}': removed entry '{key}' is still present",
-                    path.display()
-                ));
-            }
-        }
+        verify_rendered(
+            self.format,
+            section,
+            path,
+            &rendered,
+            expected_present,
+            expected_absent,
+        )?;
         Ok(rendered)
     }
+}
+
+fn verify_rendered(
+    format: DocumentFormat,
+    section: &str,
+    path: &Path,
+    rendered: &str,
+    expected_present: &BTreeMap<String, Value>,
+    expected_absent: &[String],
+) -> Result<(), String> {
+    let reparsed = ConfigDocument::parse(format, rendered, path)
+        .map_err(|err| format!("reparse check failed for '{}': {err}", path.display()))?;
+    let servers = reparsed.servers(section, path)?.unwrap_or_default();
+    for (key, expected) in expected_present {
+        if servers.get(key) != Some(expected) {
+            return Err(format!(
+                "reparse check failed for '{}': entry '{key}' did not round-trip",
+                path.display()
+            ));
+        }
+    }
+    for key in expected_absent {
+        if servers.contains_key(key) {
+            return Err(format!(
+                "reparse check failed for '{}': removed entry '{key}' is still present",
+                path.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn jsonc_root_object(root: &CstRootNode, path: &Path) -> Result<CstObject, String> {

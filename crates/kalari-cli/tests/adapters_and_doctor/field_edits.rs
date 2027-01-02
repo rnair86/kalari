@@ -964,3 +964,47 @@ fn failed_target_write_cleans_up_marker_and_backup_so_retry_succeeds() {
     apply_plan(&plan, &request, &mut Vec::new())
         .expect("retry after transient target write failure must succeed");
 }
+
+#[test]
+fn untouched_replace_servers_restore_preserves_jsonc_comments_key_order_and_unrelated_bytes() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    let target = project.path().join(".opencode").join("opencode.jsonc");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let raw = format!(
+        "\u{feff}{{\n  // keep header comment\n  \"zebra\": true,\n  \"alpha\": {{\"keep\": [3, 2, 1]}},\n  \"mcp\": {{\n    /* keep servers comment */\n    \"servers\": {{\n      \"demo\": {{\"type\": \"local\", \"command\": [\"demo-server\"], \"environment\": {{\"API_KEY\": \"{CANARY_ENV}\"}}}}\n    }}\n  }}\n}}\n"
+    );
+    std::fs::write(&target, &raw).unwrap();
+
+    let store = InMemorySecretStore::default();
+    let (conn_res, conn_out) =
+        run_connect_with_store(&project, &state, "opencode", true, "", &store);
+    conn_res.unwrap_or_else(|err| panic!("connect failed: {err}\n{conn_out}"));
+    assert_no_canary(&conn_out, "replace-servers connect output");
+
+    // Restore immediately without any hand edits.
+    let (rest_res, rest_out) = run_disconnect_with(&project, &state, "opencode", &store, "n\n");
+    rest_res.unwrap_or_else(|err| panic!("restore failed: {err}\n{rest_out}"));
+    assert_no_canary(&rest_out, "replace-servers restore output");
+
+    let restored = std::fs::read_to_string(&target).unwrap();
+    assert!(restored.starts_with('\u{feff}'), "restore dropped BOM");
+    assert!(restored.contains("// keep header comment"), "{restored}");
+    assert!(
+        restored.contains("/* keep servers comment */"),
+        "{restored}"
+    );
+    assert!(restored.contains("\"zebra\": true"), "{restored}");
+    assert!(
+        restored.contains("\"alpha\": {\"keep\": [3, 2, 1]}"),
+        "{restored}"
+    );
+    assert!(
+        restored.find("\"zebra\"").unwrap() < restored.find("\"alpha\"").unwrap(),
+        "restore reordered unrelated keys: {restored}"
+    );
+    assert!(restored.contains("\"demo\""), "{restored}");
+    assert!(!restored.contains("\"kalari\""), "{restored}");
+    assert_no_canary(&restored, "untouched restore without refill");
+}
