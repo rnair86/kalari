@@ -588,7 +588,7 @@ fn failed_verification_blocks_ordinary_opens_until_safe_recovery() {
     assert!(stderr.contains("source marker"), "{stderr}");
 }
 
-/// Stage-2 CS1/SP1: a record owned by `muse-code` (connected first, so
+/// a record owned by `muse-code` (connected first, so
 /// Muse is the recorded agent) must survive journal preparation and the
 /// switch; the recovery journal accepts `muse-code` + `mcpServers` +
 /// `.mcp.json` like the other `.mcp.json` client.

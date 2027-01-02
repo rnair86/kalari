@@ -303,8 +303,11 @@ pub fn home_dir_from_env() -> Option<PathBuf> {
 /// Resolve Muse's config directory from an `XDG_CONFIG_HOME` value and the
 /// user's home. A nonempty absolute override wins; a nonempty relative
 /// override is resolved against the actual home (never the process working
-/// directory, which differs per launch on Windows). Empty or absent values
-/// fall back to `<home>/.config/muse`.
+/// directory, which differs per launch on Windows). Relative overrides that
+/// cannot be anchored safely (`..`, rooted, or drive-relative forms) and
+/// empty or absent values fall back to `<home>/.config/muse` — deviating from
+/// the override rather than auditing a path outside the intended config
+/// root, at the cost of possibly missing Muse's own resolution there.
 pub fn muse_config_dir(
     xdg_config_home: Option<&std::ffi::OsStr>,
     home: Option<&Path>,
@@ -375,10 +378,14 @@ pub fn bypass_warnings(context: &BypassContext<'_>) -> Vec<String> {
                     ));
                 }
             }
-            Err(err) => warnings.push(format!(
-                "could not check {} configs for bypasses: {err}",
-                adapter.name()
-            )),
+            Err(err) => {
+                if seen_errors.insert(err.clone()) {
+                    warnings.push(format!(
+                        "could not check {} configs for bypasses: {err}",
+                        adapter.name()
+                    ));
+                }
+            }
         }
     }
     warnings

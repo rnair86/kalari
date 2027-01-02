@@ -163,6 +163,11 @@ pub fn run_doctor(
             Err(err) => {
                 check_error = true;
                 healthy = false;
+                // Whole-audit failures (e.g. corrupt sidecar) repeat per
+                // adapter; report each distinct message once.
+                if !seen_errors.insert(err.clone()) {
+                    continue;
+                }
                 say(output, &format!("{agent}: could not check configs: {err}"))?;
             }
         }

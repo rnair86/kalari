@@ -1,7 +1,9 @@
 //! Doctor/serve bypass audit tests.
 
 use crate::support::*;
-use kalari_cli::adapters::{BypassContext, BypassScope, adapter_for, inspect_routes};
+use kalari_cli::adapters::{
+    BypassContext, BypassScope, adapter_for, bypass_warnings, inspect_routes,
+};
 use kalari_cli::cmd_doctor::{DoctorRequest, run_doctor};
 use kalari_core::{InMemorySecretStore, LockedSecretStore};
 use serde_json::{Value, json};
@@ -1064,7 +1066,7 @@ fn doctor_reports_muse_trust_unknown_without_failing_health() {
     );
 }
 
-/// Stage-2 CS4/ST1: after Muse (original owner) disconnects and Claude
+/// after Muse (original owner) disconnects and Claude
 /// Code remains the consumer, doctor must no longer print the Muse trust
 /// note — recorded ownership (`agent`) alone is not a live connection.
 #[test]
@@ -1098,7 +1100,7 @@ fn doctor_drops_muse_trust_note_after_muse_releases_shared_entry() {
     );
 }
 
-/// Stage-2 CS2: one direct entry in the shared `.mcp.json` is reported
+/// one direct entry in the shared `.mcp.json` is reported
 /// once by doctor, not once per client that shares the file.
 #[test]
 fn doctor_reports_shared_direct_entry_once() {
@@ -1137,7 +1139,7 @@ fn doctor_reports_shared_direct_entry_once() {
     );
 }
 
-/// Stage-2 CS3: migration inventory lists a hand-written entry in the
+/// migration inventory lists a hand-written entry in the
 /// shared `.mcp.json` once, not once per sharing client.
 #[test]
 fn inventory_reports_shared_manual_reference_once() {
@@ -1178,5 +1180,75 @@ fn inventory_reports_shared_manual_reference_once() {
         hand, 1,
         "manual reference reported {hand} times: {:?}",
         inventory.manual_references
+    );
+}
+
+/// Serve-startup warnings report a shared `.mcp.json` direct entry (and a
+/// malformed shared file) once, not once per sharing client.
+#[test]
+fn serve_bypass_warnings_report_shared_findings_once() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+    let context = bypass_context(&project, &state, None);
+    let warnings = bypass_warnings(&context);
+    let demo = warnings
+        .iter()
+        .filter(|warning| warning.contains("'demo'"))
+        .count();
+    assert_eq!(demo, 1, "direct entry warned {demo} times: {warnings:?}");
+
+    std::fs::write(project.path().join(".mcp.json"), "{ malformed").unwrap();
+    let warnings = bypass_warnings(&context);
+    let errors = warnings
+        .iter()
+        .filter(|warning| warning.contains("could not check"))
+        .count();
+    assert_eq!(
+        errors, 1,
+        "malformed shared config reported {errors} times: {warnings:?}"
+    );
+}
+
+/// A managed entry repointed at another database in the shared
+/// `.mcp.json` produces exactly one doctor mismatch line.
+#[test]
+fn doctor_reports_shared_database_mismatch_once() {
+    let project = TempDir::new().unwrap();
+    let state = state_dir(&project);
+    std::fs::create_dir_all(&state).unwrap();
+    AdapterFixture::ClaudeCode.write_no_secret_config(&project);
+    let (result, _) = run_connect_with(&project, &state, "claude-code", true, "");
+    result.unwrap();
+    let target = project.path().join(".mcp.json");
+    let mut config: Value =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    let other_db = state.join("other.db");
+    let args = config["mcpServers"]["kalari"]["args"]
+        .as_array_mut()
+        .unwrap();
+    let last = args.len() - 1;
+    args[last] = json!(other_db.to_string_lossy());
+    std::fs::write(&target, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+
+    let db_path = state.join("kalari.db");
+    let request = DoctorRequest {
+        project_root: project.path(),
+        db_path: &db_path,
+        home: None,
+        opencode_config_dir: None,
+        muse_config_dir: None,
+    };
+    let mut output = Vec::new();
+    run_doctor(&request, &InMemorySecretStore::default(), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let mismatches = text
+        .lines()
+        .filter(|line| line.contains("Database mismatch:"))
+        .count();
+    assert_eq!(
+        mismatches, 1,
+        "mismatch reported {mismatches} times: {text}"
     );
 }
